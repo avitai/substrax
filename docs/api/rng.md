@@ -12,6 +12,7 @@ from substrax.rng import (
     STANDARD_STREAMS,
     fold_in_name,
     key_from,
+    require_key,
     rngs_from_seed,
     split_key,
     stream_key,
@@ -21,6 +22,9 @@ rngs = rngs_from_seed(42, streams=STANDARD_STREAMS)
 
 # A method that draws takes the caller's Rngs and asks one stream for its next key.
 draw_key = stream_key(rngs, SAMPLE_STREAM)
+
+# A pure function takes `key` by keyword and refuses anything but one key.
+checked = require_key(draw_key)
 
 # A sampler accepts an Rngs with a `sample` stream, or a key given directly.
 key = key_from(rngs, streams=("sample", "default"), context="sampling")
@@ -34,6 +38,7 @@ noise_key = fold_in_name(key, "observation_noise")
 | --- | --- |
 | `key_from(rng, *, streams, context)` | With an `nnx.Rngs`, calls the first of `streams` it holds, in the order given; a typed key or a raw `uint32` key of shape `(2,)` is returned as given. A missing stream raises `MissingRngStreamError` naming `context` and the streams; `None`, a Python integer or any other array raises `TypeError` |
 | `stream_key(rngs, stream)` | The next key of one stream of an `nnx.Rngs`, by flax's own lookup `rngs[stream]()`: a name the `nnx.Rngs` does not hold falls back to its `default` stream, and with neither flax raises `KeyError`. Anything that is not an `nnx.Rngs` (a typed or raw key, an `nnx.RngStream`, `None`, an integer) raises `TypeError` naming what it got |
+| `require_key(key, *, name="key")` | Returns `key` when it is one typed key or one legacy `uint32` key, and raises one `TypeError` naming what was passed for anything else: `None`, an integer, another array, a batch of keys (map over it with `jax.vmap`), an `nnx.Rngs` (draw a key from it) or an `nnx.RngStream` (call it). The guard for a pure function's `key`, as `stream_key` is for a method's `rngs`; it reads shape and dtype only, so it holds under `jax.jit` and `jax.vmap` |
 | `legacy_key_shape()`, `is_legacy_key(value)` | The shape of one legacy `uint32` key under the default PRNG implementation (`(2,)` for threefry, `(4,)` under `rbg`), read from the implementation each time; and whether a value is `uint32` data ending in that shape, one key or a batch |
 | `rngs_from_seed(seed, streams=("default",))` | One stream per name, each the seed's key folded by the name, so adding or reordering streams leaves the others unchanged |
 | `split_key(key, num)` | `jax.random.split` with `num` at least one; asking for no keys is a defect |

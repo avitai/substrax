@@ -153,6 +153,36 @@ def stream_key(rngs: nnx.Rngs, stream: str) -> jax.Array:
     return rngs[stream]()
 
 
+def require_key(key: jax.Array, *, name: str = "key") -> jax.Array:
+    """Return ``key`` if it is one JAX key, and refuse anything else by name.
+
+    The guard a pure function puts on the key it takes by keyword, the counterpart of
+    :func:`stream_key` for a method that takes an ``nnx.Rngs``. One typed key
+    (``jax.random.key``) or one legacy ``uint32`` key is returned as given, so it costs nothing
+    in a compiled function, where the key is a tracer of the same shape and dtype. Everything
+    else gets one ``TypeError`` that says what was passed and, where the mistake is a familiar
+    one, what to pass instead. ``jax.random`` refuses the same arguments itself, in different
+    words and with two exception types (``TypeError`` for what is not a key, ``ValueError`` for
+    a batch of keys), and only where the key is first used.
+
+    Args:
+        key: The caller's key.
+        name: The argument's name in the caller's signature, used in the message.
+
+    Returns:
+        ``key``, unchanged.
+
+    Raises:
+        TypeError: If ``key`` is not exactly one key.
+    """
+    if not _is_single_key(key):
+        raise TypeError(
+            f"{name} must be one JAX key (jax.random.key(seed), or one drawn from an nnx.Rngs "
+            f"stream), got {_describe_key_argument(key)}"
+        )
+    return key
+
+
 def rngs_from_seed(seed: int, streams: Sequence[str] = ("default",)) -> nnx.Rngs:
     """Build an ``nnx.Rngs`` whose every stream is the seed's key folded by the stream's name.
 
@@ -246,6 +276,22 @@ def _describe_rngs_argument(value: object) -> str:
         return "a typed key"
     if isinstance(value, nnx.RngStream):
         return "an nnx.RngStream (pass the nnx.Rngs that holds it)"
+    return _describe(value)
+
+
+def _describe_key_argument(value: object) -> str:
+    """What a caller passed where one key belongs, named so the mistake is recognisable."""
+    if isinstance(value, nnx.Rngs):
+        return "an nnx.Rngs (pass a key drawn from it, such as rngs.sample())"
+    if isinstance(value, nnx.RngStream):
+        return "an nnx.RngStream (call it to draw a key)"
+    if isinstance(value, jax.Array) and (
+        jnp.issubdtype(value.dtype, jax.dtypes.prng_key) or is_legacy_key(value)
+    ):
+        batch = (
+            value.shape if value.dtype != jnp.uint32 else value.shape[: -len(legacy_key_shape())]
+        )
+        return f"a batch of keys of shape {batch} (map the function over them with jax.vmap)"
     return _describe(value)
 
 
