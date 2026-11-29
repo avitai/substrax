@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-11-28
+
 ### Added
 
 - `substrax.testing.accuracy`: accuracy assertions whose bound is the dtype's unit roundoff `u`
@@ -1504,7 +1506,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.39...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.40...HEAD
+[0.1.40]: https://github.com/avitai/substrax/compare/v0.1.39...v0.1.40
 [0.1.39]: https://github.com/avitai/substrax/compare/v0.1.38...v0.1.39
 [0.1.38]: https://github.com/avitai/substrax/compare/v0.1.37...v0.1.38
 [0.1.37]: https://github.com/avitai/substrax/compare/v0.1.36...v0.1.37
