@@ -237,6 +237,77 @@ class TestStreamKey:
             stream_key(value, "sample")  # type: ignore[arg-type]
 
 
+class TestRequireKey:
+    """The guard a pure function puts on its ``key`` argument."""
+
+    @pytest.mark.parametrize(
+        "key",
+        [jax.random.key(3), jax.random.PRNGKey(3)],
+        ids=["typed", "legacy"],
+    )
+    def test_one_key_is_returned_as_given(self, key: jax.Array) -> None:
+        from substrax.rng import require_key  # noqa: PLC0415
+
+        assert require_key(key) is key
+
+    def test_a_typed_key_of_another_implementation_is_a_key(self) -> None:
+        from substrax.rng import require_key  # noqa: PLC0415
+
+        key = jax.random.key(3, impl="rbg")
+
+        assert require_key(key) is key
+
+    def test_uint32_data_that_is_no_key_is_named_as_an_array_not_as_a_batch(self) -> None:
+        from substrax.rng import require_key  # noqa: PLC0415
+
+        with pytest.raises(TypeError, match=r"got an array of dtype uint32 and shape \(3,\)$"):
+            require_key(jnp.zeros(3, dtype=jnp.uint32))
+
+    @pytest.mark.parametrize(
+        ("value", "named"),
+        [
+            (None, "NoneType"),
+            (0, "int"),
+            (jnp.zeros(2), r"an array of dtype float32 and shape \(2,\)"),
+            (jax.random.split(jax.random.key(0), 3), r"a batch of keys of shape \(3,\)"),
+            (jax.random.split(jax.random.PRNGKey(0), 3), r"a batch of keys of shape \(3,\)"),
+            (nnx.Rngs(sample=1), r"an nnx\.Rngs \(pass a key drawn from it"),
+            (nnx.Rngs(sample=1).sample, r"an nnx\.RngStream \(call it"),
+        ],
+        ids=["none", "int", "float-array", "typed-batch", "legacy-batch", "rngs", "stream"],
+    )
+    def test_anything_but_one_key_is_refused_by_name(self, value: object, named: str) -> None:
+        from substrax.rng import require_key  # noqa: PLC0415
+
+        with pytest.raises(TypeError, match=rf"key must be one JAX key.*got {named}"):
+            require_key(value)  # type: ignore[arg-type]
+
+    def test_the_refusal_names_the_argument_it_guards(self) -> None:
+        from substrax.rng import require_key  # noqa: PLC0415
+
+        with pytest.raises(TypeError, match="step_key must be one JAX key"):
+            require_key(None, name="step_key")  # type: ignore[arg-type]
+
+    def test_a_key_passes_inside_jit_and_as_one_row_of_a_vmap(self) -> None:
+        from substrax.rng import require_key  # noqa: PLC0415
+
+        def draw(key: jax.Array) -> jax.Array:
+            return jax.random.normal(require_key(key))
+
+        keys = jax.random.split(jax.random.key(0), 4)
+        mapped = jax.jit(jax.vmap(draw))(keys)
+
+        assert mapped.shape == (4,)
+        assert np.array_equal(np.asarray(mapped[2]), np.asarray(draw(keys[2])))
+
+    def test_a_batch_is_refused_inside_jit_too(self) -> None:
+        from substrax.rng import require_key  # noqa: PLC0415
+
+        keys = jax.random.split(jax.random.key(0), 4)
+        with pytest.raises(TypeError, match="a batch of keys"):
+            jax.jit(lambda batch: jax.random.key_data(require_key(batch)))(keys)
+
+
 class TestLegacyKeys:
     def test_the_shape_is_the_default_implementation_s(self) -> None:
         from substrax.rng import legacy_key_shape  # noqa: PLC0415

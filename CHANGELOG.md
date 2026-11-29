@@ -7,6 +7,17 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.rng.require_key(key, *, name="key")`: the guard a pure function puts on the key it
+  takes by keyword. One typed key or one legacy `uint32` key is returned as given; anything
+  else raises one `TypeError` that names what was passed and what to pass instead: `None`, an
+  integer, an array that is no key, a batch of keys, an `nnx.Rngs` or an `nnx.RngStream`.
+  `jax.random` refuses the same arguments in different words and with two exception types
+  (`TypeError` for what is not a key, `ValueError` for a batch), and only where the key is
+  first used. The guard reads shape and dtype only, so it holds under `jax.jit` and for each
+  row of a `jax.vmap`. It is the counterpart of `stream_key`, which guards a method's `rngs`.
+
 ## [0.1.38] - 2026-11-27
 
 ### Added
