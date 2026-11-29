@@ -202,6 +202,39 @@ computes in float32. The caller's module keeps its dtype and values. A gradient 
 ignores what is differentiated passes a finite-difference check. A function with a
 `jax.custom_vjp` has no forward mode; check it with `modes=("rev",)`.
 
+## Checking accuracy
+
+A tolerance picked for one test, or built from the tested method's own stopping tolerance, step
+count or operation count, says nothing about whether the result is as accurate as its dtype
+allows. `substrax.testing.accuracy` states the bound in the format's unit roundoff `u`, scaled by a
+property of the problem, as LAPACK's test suite does (`TESTING/LIN`):
+
+```python
+from substrax.testing.accuracy import (
+    assert_backward_error,
+    assert_forward_error,
+    assert_ulp_against_reference,
+)
+
+assert_backward_error(lambda v: a @ v, x, b, norm_a=float(np.linalg.norm(a, 1)), what="solve")
+assert_forward_error(x32, x64_reference, condition=1e3, what="float32 solve")
+assert_ulp_against_reference(y32, y_exact, max_ulp=1, what="kernel value")
+```
+
+`backward_error_ratio` is LAPACK `dget02`'s `‖b − A x‖₁ / (‖A‖₁ ‖x‖₁ u)` and needs no exact
+solution. `forward_error_ratio` is `dget04`'s `‖x − x_ref‖₁ / (κ ‖x_ref‖₁ u)`, against a solution
+known exactly or computed at higher precision, with `κ` known from how the test problem was built,
+never read back from the result. Both are compared with `THRESHOLD`, LAPACK's `THRESH` of 30, one
+value for every check. `u` is half the machine epsilon (`unit_roundoff`), as in LAPACK's
+`dlamch`.
+
+`assert_ulp_against_reference` rounds the reference once to the result's dtype before counting
+units in the last place with `chex.assert_trees_all_close_ulp`. Without that rounding the count is
+in the wider type's units: a float32 value one unit from a float64 reference reads as about 5e8.
+
+The ratios are taken in NumPy on the host, after the computation, so a float64 reference keeps its
+precision whatever jax's x64 setting is.
+
 ## Example tests
 
 A repository's example tests are a pytest plugin, configured in its pyproject and written nowhere
@@ -548,6 +581,8 @@ drawn per row give different samples); a case built otherwise is refused.
 ::: substrax.testing.jax_calls
 
 ::: substrax.testing.gradients
+
+::: substrax.testing.accuracy
 
 ::: substrax.testing.source_scans
 

@@ -24,6 +24,7 @@ classifiers = [
   "Topic :: Scientific/Engineering"
 ]
 dependencies = [
+  "chex>=0.1.90",
   # The checkpoint store passes Orbax's per-array metadata reader the epath.Path it declares;
   # Orbax itself requires etils[epath].
   "etils[epath]>=1.14.0",

@@ -7,6 +7,21 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.testing.accuracy`: accuracy assertions whose bound is the dtype's unit roundoff `u`
+  scaled by the problem, never by the tested method's tolerances, steps or operation counts.
+  `backward_error_ratio` and `forward_error_ratio` are LAPACK's `dget02` and `dget04` test
+  ratios, `‖b − A x‖₁ / (‖A‖₁ ‖x‖₁ u)` and `‖x − x_ref‖₁ / (κ ‖x_ref‖₁ u)`, with
+  `assert_backward_error` and `assert_forward_error` comparing them with `THRESHOLD`, LAPACK's
+  `THRESH` of 30. `unit_roundoff(dtype)` is half the machine epsilon, as in LAPACK's `dlamch`.
+  `assert_ulp_against_reference` counts units in the last place of the result against a wider
+  reference, rounding the reference to the result's dtype first: `chex.assert_trees_all_close_ulp`
+  alone counts in the common type, so one float32 unit against a float64 reference reads as about
+  5e8. The ratios are taken in NumPy, so a float64 reference keeps its precision with jax's x64
+  off. `chex` (>= 0.1.90, the first release whose ULP assertion handles bfloat16) is a new
+  dependency.
+
 ## [0.1.39] - 2026-11-28
 
 ### Added
