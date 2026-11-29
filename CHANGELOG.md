@@ -7,6 +7,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- `forward_error_ratio`'s docstring says when a computed condition number may be clamped to 1:
+  only when it fell short of 1 by rounding, since a larger shortfall is an error in computing it.
+
 ## [0.1.40] - 2026-11-28
 
 ### Added

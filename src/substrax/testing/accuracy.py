@@ -133,7 +133,11 @@ def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
     Args:
         x: The computed result, a pytree of arrays in its working precision.
         x_ref: The exact or higher-precision solution, with the same structure.
-        condition: The problem's condition number ``κ ≥ 1``, known from its construction.
+        condition: The problem's condition number ``κ ≥ 1``, known from its construction. A
+            condition computed in floating point can round to just below 1, for example a
+            sum's ``Σ‖tᵢ‖ / ‖Σ tᵢ‖`` with one dominant term. Clamp it with ``max(1.0, κ)`` only
+            after checking that the shortfall is that small: a value well below 1 means ``κ``
+            was computed wrongly, and the clamp would hide it.
 
     Returns:
         The ratio. A result at the dtype's limit for the problem gives a value of order one.
