@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import textwrap
-import time
 from pathlib import Path
 
 import pytest
@@ -24,11 +23,11 @@ import pytest
 from substrax.compute.backend import ComputeBackend, RunHandle, RunState, RunStore
 from substrax.compute.spec import JobSpec, Task
 from substrax.compute.worker import MANIFEST_NAME, read_manifest, STDOUT_LOG, TaskStatus
+from substrax.testing.waiting import wait_until
 
 
 _TASK_BUDGET = 120.0
 _WAIT_SECONDS = 180.0
-_POLL_SECONDS = 0.2
 
 
 def wait_until_final(
@@ -47,13 +46,18 @@ def wait_until_final(
     Raises:
         TimeoutError: If the run has not ended after ``timeout`` seconds.
     """
-    deadline = time.monotonic() + timeout
-    while (state := backend.status(handle)) and not state.is_final:
-        if time.monotonic() > deadline:
-            msg = f"run {handle.run_id} still {state} after {timeout:g} s"
-            raise TimeoutError(msg)
-        time.sleep(_POLL_SECONDS)
-    return state
+    states: list[RunState] = []
+
+    def ended() -> bool:
+        states.append(backend.status(handle))
+        return states[-1].is_final
+
+    try:
+        wait_until(ended, seconds=timeout, what=f"the end of run {handle.run_id}")
+    except TimeoutError as error:
+        msg = f"run {handle.run_id} still {states[-1]} after {timeout:g} s"
+        raise TimeoutError(msg) from error
+    return states[-1]
 
 
 class BackendContract:
@@ -227,9 +231,8 @@ def _job(*scripts: str) -> JobSpec:
 
 
 def _wait_for_line(backend: ComputeBackend, handle: RunHandle, wanted: str) -> None:
-    deadline = time.monotonic() + _WAIT_SECONDS
-    while wanted not in backend.logs(handle, follow=False):
-        if time.monotonic() > deadline:
-            msg = f"run {handle.run_id} never logged {wanted!r}"
-            raise TimeoutError(msg)
-        time.sleep(_POLL_SECONDS)
+    wait_until(
+        lambda: wanted in backend.logs(handle, follow=False),
+        seconds=_WAIT_SECONDS,
+        what=f"run {handle.run_id} logging {wanted!r}",
+    )

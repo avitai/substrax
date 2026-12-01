@@ -584,6 +584,8 @@ drawn per row give different samples); a case built otherwise is refused.
 
 ::: substrax.testing.accuracy
 
+::: substrax.testing.waiting
+
 ::: substrax.testing.source_scans
 
 ::: substrax.testing.nnx_rules

@@ -6,13 +6,13 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
 from substrax.compute import JobSpec, Task
 from substrax.compute.local import LocalBackend
+from substrax.testing.waiting import wait_until
 
 
 def test_timeout_reaps_the_task_process_group(tmp_path: Path) -> None:
@@ -44,9 +44,11 @@ def test_timeout_reaps_the_task_process_group(tmp_path: Path) -> None:
     try:
         # Import/instrumentation startup has its own bound; the task still gets
         # 0.5 seconds and the pipe-drain assertion still gets 12 seconds.
-        deadline = time.monotonic() + 30
-        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
+        wait_until(
+            lambda: ready.exists() or process.poll() is not None,
+            seconds=30,
+            what="the worker's imports, or its exit",
+        )
         assert ready.exists(), "worker imports did not complete within the startup budget"
         _stdout, stderr = process.communicate(timeout=12)
         assert process.returncode == 0, stderr.decode()
@@ -82,16 +84,14 @@ def test_local_cancel_stops_task_and_descendant(tmp_path: Path, ignore_term: boo
     handle = backend.submit(spec, project=tmp_path)
     pids = []
     try:
-        deadline = time.monotonic() + 10
-        while not marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert marker.exists(), "task did not start"
+        wait_until(marker.exists, seconds=10, what="the task's start")
         pids = json.loads(marker.read_text())
         backend.cancel(handle)
-        deadline = time.monotonic() + 3
-        while any(_running(pid) for pid in pids) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not any(_running(pid) for pid in pids), "task tree survived cancellation"
+        wait_until(
+            lambda: not any(_running(pid) for pid in pids),
+            seconds=3,
+            what="the end of the cancelled task's process tree",
+        )
     finally:
         for pid in [*pids, int(handle.details["pid"])]:
             with contextlib.suppress(ProcessLookupError):
