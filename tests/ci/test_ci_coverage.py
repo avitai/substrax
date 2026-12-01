@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 CAP_OVERRIDES = ("--no-cov", "-o addopts", "--override-ini")
 # The test job in python-gates.yml stands down only for a tree its pull request already proved,
-# or on the weekly audit, which runs nothing but the dependency audit.
+# or on the daily audit, which runs nothing but the dependency audit.
 GATE_CONDITION = "${{ !inputs.only-security && inputs.already-tested != 'true' }}"
 
 

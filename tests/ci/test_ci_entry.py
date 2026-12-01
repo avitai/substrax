@@ -48,13 +48,23 @@ def test_the_folded_workflows_are_gone() -> None:
     assert {path.name for path in WORKFLOWS.glob("*.yml")} == WORKFLOW_FILES
 
 
-def test_ci_runs_on_every_change_the_weekly_audit_on_demand_and_for_a_release() -> None:
+def test_ci_runs_on_every_change_the_daily_audit_on_demand_and_for_a_release() -> None:
     """``workflow_call`` lets publish.yml run the whole of CI on the commit it releases."""
     on = _load("ci.yml")["on"]
 
     assert set(on) == {"push", "pull_request", "schedule", "workflow_dispatch", "workflow_call"}
     assert on["push"] == {"branches": ["main"]}
     assert on["pull_request"] == {"branches": ["main"]}
+
+
+def test_the_scheduled_audit_runs_every_day() -> None:
+    """A new advisory fails no code change: only a scheduled audit can meet it before a pull
+    request does. A weekly schedule left up to seven days in which an unrelated pull request was
+    the first run to see one (CVE-2026-53995 failed a pull request the day after the Monday audit
+    passed on the same lock); a daily one leaves at most one."""
+    schedule = _load("ci.yml")["on"]["schedule"]
+
+    assert schedule == [{"cron": "0 0 * * *"}]
 
 
 def test_a_scheduled_run_and_a_merge_never_cancel_each_other() -> None:
@@ -137,7 +147,7 @@ def _evaluate(expression: str, event: str) -> str:
 
 
 def test_a_pull_request_may_skip_nothing() -> None:
-    """Only a proven merge or the weekly audit stands jobs down; a pull request allows no skip."""
+    """Only a proven merge or the daily audit stands jobs down; a pull request allows no skip."""
     allowed = _ci_jobs()["required"]["steps"][0]["with"]["allowed-skips"]
 
     assert _evaluate(allowed, "pull_request") == ""

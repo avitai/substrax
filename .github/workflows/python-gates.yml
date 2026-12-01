@@ -53,7 +53,7 @@ on:
         type: string
         default: ""
       only-security:
-        description: Run only the dependency audit, for a caller's weekly schedule.
+        description: Run only the dependency audit, for a caller's daily schedule.
         type: boolean
         default: false
       uv-version:
