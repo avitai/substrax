@@ -269,8 +269,10 @@ jobs:
               --randomly-seed="$SEED" "$@" > "$work/raw"
             grep '::' "$work/raw" || true
           }
+          # BSD's wc right-aligns its count; the arithmetic leaves the bare number on any system.
+          lines() { echo $(( $(wc -l) )); }
           collect > "$work/all"
-          total=$(wc -l < "$work/all")
+          total=$(lines < "$work/all")
           # Two empty id lists agree, so a collection this small is refused before comparing.
           if [ "$total" -lt "$FLOOR" ]; then
             echo "collected $total test ids, fewer than the floor of $FLOOR"
@@ -280,10 +282,10 @@ jobs:
           for group in $(jq -r '.[]' <<< "$SHARDS"); do
             collect --splits "$splits" --group "$group" --splitting-algorithm least_duration
           done > "$work/shards"
-          twice=$(sort "$work/shards" | uniq -d | wc -l)
-          missing=$(comm -23 <(sort "$work/all") <(sort -u "$work/shards") | wc -l)
-          extra=$(comm -13 <(sort "$work/all") <(sort -u "$work/shards") | wc -l)
-          echo "$total tests; $(wc -l < "$work/shards") across the shards;" \
+          twice=$(sort "$work/shards" | uniq -d | lines)
+          missing=$(comm -23 <(sort "$work/all") <(sort -u "$work/shards") | lines)
+          extra=$(comm -13 <(sort "$work/all") <(sort -u "$work/shards") | lines)
+          echo "$total tests; $(lines < "$work/shards") across the shards;" \
             "$twice in two shards, $missing in none, $extra not in the collection"
           [ "$twice" -eq 0 ] && [ "$missing" -eq 0 ] && [ "$extra" -eq 0 ]
 
