@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-11-30
+
 ### Added
 
 - `substrax.control_flow`: loops whose number of steps depends on the data, differentiable under
@@ -1547,7 +1549,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.40...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.41...HEAD
+[0.1.41]: https://github.com/avitai/substrax/compare/v0.1.40...v0.1.41
 [0.1.40]: https://github.com/avitai/substrax/compare/v0.1.39...v0.1.40
 [0.1.39]: https://github.com/avitai/substrax/compare/v0.1.38...v0.1.39
 [0.1.38]: https://github.com/avitai/substrax/compare/v0.1.37...v0.1.38
