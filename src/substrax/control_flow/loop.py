@@ -1,0 +1,231 @@
+"""``while_loop`` and ``scan`` with a choice of differentiable lowering, buffers and checkpoints.
+
+Ported from ``patrick-kidger/equinox`` (``b112222``, Apache-2.0,
+``equinox/internal/_loop/loop.py:1-236``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any, Literal
+
+import jax
+import jax.numpy as jnp
+import jax.tree_util as jtu
+from jax import lax
+
+from substrax.control_flow.bounded import bounded_while_loop
+from substrax.control_flow.checkpointed import checkpointed_while_loop
+from substrax.control_flow.common import common_rewrite
+from substrax.typing import PyTree
+
+
+def while_loop[Carry](
+    cond_fun: Callable[[Carry], Any],
+    body_fun: Callable[[Carry], Carry],
+    init_val: Carry,
+    *,
+    max_steps: int | None = None,
+    buffers: Callable[[Carry], Any] | None = None,
+    kind: Literal["lax", "checkpointed", "bounded"],
+    checkpoints: int | None = None,
+    base: int = 16,
+) -> Carry:
+    """Run a while loop that is reverse-mode differentiable, checkpointed and writes in place.
+
+    Supports (1) reverse-mode autodifferentiation, (2) online checkpointing schemes and (3)
+    efficient in-place scatters, where XLA would otherwise tend to make copies.
+
+    With ``kind="lax"`` the loop is efficiently forward-mode autodifferentiable but not
+    reverse-mode. With ``kind="checkpointed"`` it is efficiently reverse-mode
+    autodifferentiable but not forward-mode, and all ``buffers`` are write-only inside the
+    loop. With ``kind="bounded"`` it is differentiable in both modes, but needs an ``int``
+    ``max_steps``, and time and memory grow with ``max_steps``.
+
+    Buffers are subject to two restrictions, which are not checked: never write to the same
+    location twice (not even before the loop: ``xs.at[0].set(x).at[0].set(y)`` followed by
+    ``while_loop(cond, body, xs, buffers=lambda xs: xs)`` is not allowed), and only read
+    (``buf[i]``) from locations already written (``buf.at[i].set(...)``). Violating either
+    gives incorrect gradients.
+
+    Args:
+        cond_fun: As ``lax.while_loop``.
+        body_fun: As ``lax.while_loop``.
+        init_val: As ``lax.while_loop``.
+        max_steps: A bound on the number of steps, after which the loop stops
+            unconditionally; ``None`` for arbitrarily many.
+        buffers: Selects the buffers of a value: every leaf of
+            ``tree_leaves(buffers(init_val))`` must be an array, and becomes a buffer
+            supporting only ``[]`` and ``.at[].set()``, written without spurious copies. Avoid
+            in-place updates to anything that is not a buffer.
+        kind: The loop lowered to: ``"lax"``, ``"checkpointed"`` or ``"bounded"``.
+        checkpoints: Only for ``kind="checkpointed"``: the number of checkpoints, or ``None``
+            to derive it from ``max_steps``.
+        base: Only for ``kind="bounded"``: run time increases slightly as ``base`` increases,
+            and compilation time decreases substantially as
+            ``math.ceil(math.log(max_steps, base))`` decreases.
+
+    Returns:
+        The final value, as ``lax.while_loop``.
+
+    Raises:
+        ValueError: If ``kind`` is not one of the three, or is ``"bounded"`` without
+            ``max_steps``.
+    """
+    if kind == "lax":
+        del kind, checkpoints, base
+        cond_fun_, body_fun_, init_val_, _ = common_rewrite(
+            cond_fun, body_fun, init_val, max_steps, buffers, makes_false_steps=False
+        )
+        del cond_fun, body_fun, init_val
+        _, _, _, final_val = lax.while_loop(cond_fun_, body_fun_, init_val_)
+        return final_val
+    if kind == "checkpointed":
+        del kind, base
+        return checkpointed_while_loop(
+            cond_fun,
+            body_fun,
+            init_val,
+            max_steps=max_steps,
+            buffers=buffers,
+            checkpoints=checkpoints,
+        )
+    if kind == "bounded":
+        del kind, checkpoints
+        if max_steps is None:
+            raise ValueError("kind='bounded' requires `max_steps` to be specified")
+        return bounded_while_loop(
+            cond_fun,
+            body_fun,
+            init_val,
+            max_steps=max_steps,
+            buffers=buffers,
+            base=base,
+        )
+    raise ValueError(f"Unrecognised kind of while loop '{kind}'")
+
+
+def scan[Carry, X, Y](  # noqa: DOC502  # raised by _scan_length
+    f: Callable[[Carry, X], tuple[Carry, Y]],
+    init: Carry,
+    xs: X,
+    length: int | None = None,
+    *,
+    buffers: Callable[[Carry], Any] | None = None,
+    kind: Literal["lax", "checkpointed"],
+    checkpoints: int | Literal["all"] | None = None,
+) -> tuple[Carry, Y]:
+    """Run ``jax.lax.scan``, optionally checkpointed to reduce memory.
+
+    With ``kind="lax"`` this is ``lax.scan``. With ``kind="checkpointed"`` the scan is a
+    checkpointed ``while_loop``, which reduces memory and is not forward-mode
+    autodifferentiable. ``buffers`` is subject to the restrictions of ``while_loop``.
+
+    Args:
+        f: As ``jax.lax.scan``.
+        init: As ``jax.lax.scan``.
+        xs: As ``jax.lax.scan``.
+        length: As ``jax.lax.scan``.
+        buffers: Selects the buffers of a carry: every leaf of ``tree_leaves(buffers(init))``
+            must be an array, and becomes a buffer supporting only ``[]`` and ``.at[].set()``,
+            written without spurious copies. Avoid in-place updates to anything that is not a
+            buffer.
+        kind: The scan lowered to: ``"lax"`` or ``"checkpointed"``.
+        checkpoints: Only for ``kind="checkpointed"``: the number of checkpoints, ``None`` for
+            a number proportional to ``sqrt(length)``, or ``"all"`` to checkpoint every step.
+
+    Returns:
+        As ``jax.lax.scan``.
+
+    Raises:
+        ValueError: If the leading axes of ``xs`` and ``length`` disagree.
+    """
+    init, xs = jtu.tree_map(jnp.asarray, (init, xs))
+
+    if kind == "lax":
+        return lax.scan(f, init, xs, length)
+
+    length = _scan_length(xs, length)
+
+    if checkpoints == "all":
+        checkpoints = length
+
+    def cond_fun(val: PyTree) -> bool:
+        """Always continue; ``max_steps`` ends the scan."""
+        del val
+        return True
+
+    def body_fun(val: PyTree) -> PyTree:
+        """Apply ``f`` at index ``i`` and write its output into ``ys``."""
+        i, carry, ys = val
+        x = jtu.tree_map(lambda z: z[i], xs)
+        carry, y = f(carry, x)
+        ys = jtu.tree_map(lambda z, zs: zs.at[i].set(z), y, ys)
+        return i + 1, carry, ys
+
+    x0 = jtu.tree_map(lambda z: z[0], xs)
+    _, y0_shape = jax.eval_shape(f, init, x0)
+    ys = jtu.tree_map(lambda z: jnp.empty((length, *z.shape), z.dtype), y0_shape)
+    init_val = (0, init, ys)
+
+    _, carry, ys = checkpointed_while_loop(
+        cond_fun,
+        body_fun,
+        init_val,
+        buffers=_scan_buffers(buffers, init),
+        max_steps=length,
+        checkpoints=checkpoints,
+    )
+    return carry, ys
+
+
+def _scan_length(xs: PyTree, length: int | None) -> int:
+    """The scan's length, from ``xs`` and ``length``, which must agree."""
+    lengths = {jnp.shape(x)[0] for x in jtu.tree_leaves(xs)}
+    if length is not None:
+        lengths.add(length)
+    if len(lengths) == 1:
+        return lengths.pop()
+    raise ValueError(f"Got inconsistent lengths in scan: {lengths}.")
+
+
+def _scan_buffers(
+    buffers: Callable[[PyTree], Any] | None, init: PyTree
+) -> Callable[[PyTree], PyTree]:
+    """The checkpointed loop's buffers: the outputs and the carry's own."""
+    # The loop's buffers are the scan's outputs `ys`, plus the carry's own buffers if any.
+    if buffers is None:
+
+        def _buffers(val: PyTree) -> PyTree:
+            """The outputs."""
+            return val[2]
+
+        return _buffers
+
+    node_or_nodes = buffers(init)
+    is_tuple = True
+
+    def is_leaf(node: PyTree) -> bool:
+        """Whether ``node`` is the node ``buffers`` selected."""
+        return node is node_or_nodes
+
+    def _find(node: PyTree) -> None:
+        """Note that ``buffers`` selected a single node."""
+        nonlocal is_tuple
+        if is_leaf(node):
+            is_tuple = False
+
+    jtu.tree_map(_find, init, is_leaf=is_leaf)
+    if is_tuple:
+
+        def _tuple_buffers(val: PyTree) -> PyTree:
+            """The carry's selected buffers and the outputs."""
+            return (*tuple(buffers(val[1])), val[2])
+
+        return _tuple_buffers
+
+    def _node_buffers(val: PyTree) -> PyTree:
+        """The carry's selected buffer and the outputs."""
+        return (buffers(val[1]), val[2])
+
+    return _node_buffers
