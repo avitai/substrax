@@ -18,6 +18,10 @@ and uses semantic versioning while the public API stabilizes.
 - `python-gates.yml`: a `derive-status` input. When true, the lint job runs
   `scripts/derive_status.py --check`; substrax's own `ci.yml` passes it in place of its
   separate `derive-status` job.
+- `python-gates.yml`: a `shards` job for a sharded caller. It compares the pytest-split groups
+  with the whole collection for the run's seed and fails on a test in two shards, in none, or in
+  a shard but not the collection. A `min-collected-tests` input is the fewest ids the collection
+  may hold; substrax's `ci.yml` sets it to 2000.
 
 ## [0.1.41] - 2026-11-30
 
