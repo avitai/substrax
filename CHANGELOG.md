@@ -15,6 +15,9 @@ and uses semantic versioning while the public API stabilizes.
 - `python-gates.yml`: a `bandit-targets` input, the space-separated paths Bandit scans in its one
   `-ll` run. It defaults to `src/<package>`, so a caller that passes nothing runs the same
   command as before.
+- `python-gates.yml`: a `derive-status` input. When true, the lint job runs
+  `scripts/derive_status.py --check`; substrax's own `ci.yml` passes it in place of its
+  separate `derive-status` job.
 
 ## [0.1.41] - 2026-11-30
 

@@ -47,6 +47,7 @@ jobs:
       import-modules: substrax substrax.devices substrax.mesh substrax.spmd substrax.checkpoint substrax.callbacks substrax.tracking
       already-tested: ${{ needs.already_tested.outputs.skip }}
       only-security: ${{ github.event_name == 'schedule' }}
+      derive-status: true
 
   checkpoint-orbax-floor:
     name: Checkpoint tests on the Orbax floor
@@ -84,36 +85,12 @@ jobs:
       - name: Run the checkpoint tests
         run: uv run --no-sync pytest tests/checkpoint --no-cov -p no:randomly
 
-  derive-status:
-    name: Derived status matches the README
-    needs: already_tested
-    if: needs.already_tested.outputs.skip != 'true' && github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
-        with:
-          version: "0.13.1"
-          enable-cache: true
-          prune-cache: true
-
-      - name: Install the environment from the lock
-        run: |
-          uv python install 3.12
-          uv venv --python 3.12
-          uv sync --locked --extra dev --extra test
-
-      - name: Derived status matches the README
-        run: uv run --no-sync python scripts/derive_status.py --check
-
   required:
     name: required
     # Runs whatever the jobs above did, and fails unless each succeeded or was skipped on purpose:
     # a proven merge and the weekly audit stand work down, a pull request may skip nothing.
     if: always()
-    needs: [already_tested, gates, checkpoint-orbax-floor, derive-status]
+    needs: [already_tested, gates, checkpoint-orbax-floor]
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
@@ -121,4 +98,4 @@ jobs:
           jobs: ${{ toJSON(needs) }}
           # `&&` and `||` return an operand and '' is falsy, so the non-empty value is the middle one:
           # `cond && '' || 'list'` would give 'list' on a pull request too.
-          allowed-skips: ${{ github.event_name != 'pull_request' && 'gates, checkpoint-orbax-floor, derive-status' || '' }}
+          allowed-skips: ${{ github.event_name != 'pull_request' && 'gates, checkpoint-orbax-floor' || '' }}

@@ -37,6 +37,7 @@ INPUTS = {
     "uv-version",
     "test-shards",
     "bandit-targets",
+    "derive-status",
 }
 JOBS = {"lint", "test", "coverage", "security", "build", "docs"}
 # Two runners at a time on macOS, scarce for every repository; elsewhere 256, the most jobs a
@@ -124,6 +125,21 @@ def test_lint_validates_the_pre_commit_configuration_before_running_its_hooks() 
 
     assert "uv run --no-sync pre-commit validate-config .pre-commit-config.yaml" in runs
     assert runs.index("pre-commit validate-config") < runs.index("pre-commit run --all-files")
+
+
+def test_lint_checks_the_derived_status_only_for_a_caller_that_asks() -> None:
+    """Repositories that carry ``scripts/derive_status.py`` run its check in the lint job.
+
+    The input is explicit and off by default: a step that ran "when the file exists" would pass
+    silently in a repository that lost the file.
+    """
+    declared = _workflow()["on"]["workflow_call"]["inputs"]["derive-status"]
+    step = next(step for step in _steps("lint") if "derive_status.py" in str(step.get("run", "")))
+
+    assert declared["type"] == "boolean"
+    assert declared["default"] == "false"
+    assert step["if"] == "${{ inputs.derive-status }}"
+    assert step["run"] == "uv run --no-sync python scripts/derive_status.py --check"
 
 
 def test_pre_commit_leaves_the_suite_bandit_and_pyright_to_the_jobs_that_run_them() -> None:

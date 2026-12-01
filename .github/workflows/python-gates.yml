@@ -70,6 +70,10 @@ on:
         description: Space-separated paths Bandit scans in its one run; src/<package> when empty.
         type: string
         default: ""
+      derive-status:
+        description: Check scripts/derive_status.py against the README, for a repository that carries it.
+        type: boolean
+        default: false
 
 jobs:
   lint:
@@ -106,6 +110,12 @@ jobs:
 
       - name: Pyright
         run: uv run --no-sync pyright --warnings
+
+      # Asked for, never inferred from the file being there: a repository that lost the script
+      # would otherwise pass without the check.
+      - name: Derived status matches the README
+        if: ${{ inputs.derive-status }}
+        run: uv run --no-sync python scripts/derive_status.py --check
 
       - name: Restore the pre-commit hook environments
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6

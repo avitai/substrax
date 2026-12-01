@@ -75,6 +75,14 @@ def test_the_gates_are_called_with_the_merge_gate_and_the_audit_switch() -> None
     assert "if" not in gates, "the called jobs decide what stands down"
 
 
+def test_the_derived_status_is_checked_by_the_gates_not_by_a_job_of_its_own() -> None:
+    """The lint job of the shared gates runs the check for every repository that asks for it."""
+    jobs = _ci_jobs()
+
+    assert jobs["gates"]["with"]["derive-status"] == "true"
+    assert "derive-status" not in jobs
+
+
 def test_a_pull_request_runs_the_suite_in_four_shards_per_python() -> None:
     """Each leg took 6.5 to 11 minutes, nearly all of it pytest; four shards a leg, as datarax's
     (OWN-1109-SUBSTRAX-CI-SHARDS)."""
