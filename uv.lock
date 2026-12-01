@@ -5161,7 +5161,7 @@ wheels = [
 
 [[package]]
 name = "substrax"
-version = "0.1.40"
+version = "0.1.41"
 source = { editable = "." }
 dependencies = [
     { name = "chex" },
