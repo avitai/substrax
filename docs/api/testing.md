@@ -186,6 +186,12 @@ finite-difference step is a length in parameter space whatever the number of par
 `check_grads` applied to the parameters directly draws a direction of norm about `sqrt(n)`, and on
 a module with thousands of parameters its truncation error fails a correct gradient.
 
+`modes` names the autodiff modes to check, `("fwd", "rev")` by default. A function with a
+`jax.custom_vjp` has no forward mode and is checked with `modes=("rev",)`; one JAX differentiates
+in forward mode only, such as a `lax.while_loop`, with `modes=("fwd",)`. The gradient returned is
+computed in a mode that was checked: in reverse mode when `"rev"` is among them, and with
+`jax.jacfwd` otherwise, which takes one pass per component of what is differentiated.
+
 The step is 1e-6, PyTorch `gradcheck`'s default, not `check_grads`' own 1e-4. A central
 difference's truncation error grows as the step squared: at 1e-4 it failed correct gradients of
 modules with strong curvature along the direction, and of modules with a parameter within a step of
