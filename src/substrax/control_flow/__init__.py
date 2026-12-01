@@ -1,0 +1,42 @@
+"""Loops whose number of steps depends on the data, differentiable under ``jit`` and ``vmap``.
+
+``while_loop(cond_fun, body_fun, init_val, *, max_steps, buffers, kind, checkpoints, base)``
+lowers to one of three loops: ``kind="lax"`` is ``lax.while_loop`` (forward-mode
+differentiable), ``kind="checkpointed"`` is reverse-mode differentiable with bounded memory by
+online treeverse checkpointing (Stumm and Walther 2010, Wang and Moin 2009), and
+``kind="bounded"`` is a tree of nested scans, differentiable in both modes up to ``max_steps``.
+``scan`` is ``lax.scan`` with the checkpointed lowering available. ``buffers`` marks arrays the
+body writes once per location, so the write happens in place; outside a loop
+``buffer_at_set`` performs the same write on a plain array. ``unvmap_any``, ``unvmap_all`` and
+``unvmap_max`` reduce over batch dimensions as well. ``nondifferentiable``,
+``nondifferentiable_backward``, ``nonbatchable`` and ``nontraceable`` are identities that refuse
+a transform.
+
+Ported from ``patrick-kidger/equinox`` (``b112222``, Apache-2.0), ``equinox/internal/_loop/`` and
+the parts of ``equinox`` it uses; each module names its source lines.
+"""
+
+from substrax.control_flow.ad import nondifferentiable
+from substrax.control_flow.common import buffer_at_set, MaybeBuffer
+from substrax.control_flow.loop import scan, while_loop
+from substrax.control_flow.nontraceable import (
+    nonbatchable,
+    nondifferentiable_backward,
+    nontraceable,
+)
+from substrax.control_flow.unvmap import unvmap_all, unvmap_any, unvmap_max
+
+
+__all__ = [
+    "MaybeBuffer",
+    "buffer_at_set",
+    "nonbatchable",
+    "nondifferentiable",
+    "nondifferentiable_backward",
+    "nontraceable",
+    "scan",
+    "unvmap_all",
+    "unvmap_any",
+    "unvmap_max",
+    "while_loop",
+]

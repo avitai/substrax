@@ -1,0 +1,75 @@
+# Control flow
+
+`substrax.control_flow` runs loops whose number of steps depends on the data, and keeps them
+differentiable under `jax.jit` and `jax.vmap`. `jax.lax.while_loop` has no reverse-mode
+derivative. The `checkpointed` loop here has one, with memory bounded by a fixed number of
+checkpoints.
+
+```python
+import jax
+import jax.numpy as jnp
+
+from substrax.control_flow import while_loop
+
+
+def cond_fun(carry):
+    step, x = carry
+    return x < 10.0
+
+
+def body_fun(carry):
+    step, x = carry
+    return step + 1, 1.5 * x
+
+
+@jax.grad
+def final_value(x0):
+    _, x = while_loop(cond_fun, body_fun, (0, x0), kind="checkpointed", max_steps=100)
+    return x
+
+
+final_value(jnp.array(1.0))  # 1.5 ** 6: six steps from 1.0 reach 11.39
+```
+
+| `kind` | Forward mode | Reverse mode | Cost |
+| --- | --- | --- | --- |
+| `"lax"` | yes | no | `lax.while_loop` |
+| `"checkpointed"` | no | yes | `checkpoints` copies of the carry; steps between checkpoints are recomputed on the backward pass (online treeverse, Stumm and Walther 2010, Wang and Moin 2009) |
+| `"bounded"` | yes | yes | needs `max_steps`; a tree of nested `lax.scan`s of `base` steps each, so time and memory grow with `max_steps` |
+
+`checkpoints=None` derives the count from `max_steps`, about `sqrt(2 * max_steps)`, which keeps
+recomputation optimal for that many steps. `checkpoints=max_steps` stores every step.
+
+`scan(f, init, xs, length, *, buffers, kind, checkpoints)` is `lax.scan` with `kind="lax"`, and
+with `kind="checkpointed"` the same scan run as a checkpointed loop. `checkpoints="all"` stores
+every step.
+
+## Buffers
+
+`buffers` selects arrays in the carry that the body writes once per location, such as a
+solution saved at output times. Inside the loop they support only `buf[i]` and
+`buf.at[i].set(x, pred=...)`. Under `vmap`, the select that holds a finished batch element in
+place moves inside the write, so XLA updates the buffer in place instead of copying it on every
+step. The checkpointed loop also leaves buffers out of its checkpoints.
+
+Two rules hold for buffers, and the loop does not check them. Never write a location twice,
+including before the loop. Only read a location already written. Breaking either gives wrong
+gradients without an error. `buffer_at_set(buffer, i, x, pred=...)` performs the same write on a
+plain array, for running a body function outside a loop.
+
+## Batching and transforms
+
+The loop's predicate is `unvmap_any(cond_fun(carry))`, so under `vmap` the loop runs until every
+batch element is done and each finished element stays unchanged. `unvmap_any`, `unvmap_all` and
+`unvmap_max` are `jnp.any`, `jnp.all` and `jnp.max` that also reduce over the batch.
+
+`nondifferentiable` raises if its argument is differentiated, `nondifferentiable_backward` if it
+is differentiated in reverse mode, `nonbatchable` if it is batched, and `nontraceable` under any
+transform. The checkpointed loop's backward pass respects `nondifferentiable` and
+`nondifferentiable_backward` inside the body, and does not differentiate a carry entry no input
+perturbs.
+
+The loop family is ported from `patrick-kidger/equinox` at `b112222` (Apache-2.0); each module's
+docstring names its source lines.
+
+::: substrax.control_flow

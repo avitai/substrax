@@ -7,6 +7,21 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.control_flow`: loops whose number of steps depends on the data, differentiable under
+  `jax.jit` and `jax.vmap`, ported from `patrick-kidger/equinox` at `b112222` (Apache-2.0).
+  `while_loop(cond_fun, body_fun, init_val, *, max_steps, buffers, kind, checkpoints, base)`
+  lowers to `kind="lax"` (`lax.while_loop`, forward mode only), `kind="checkpointed"` (reverse
+  mode with `checkpoints` copies of the carry, by online treeverse after Stumm and Walther 2010
+  and Wang and Moin 2009) or `kind="bounded"` (nested `lax.scan`s up to `max_steps`, both modes).
+  `scan` runs `lax.scan` or the checkpointed loop. `buffers` marks arrays written once per
+  location, read as `buf[i]` and written as `buf.at[i].set(x, pred=...)` in place;
+  `buffer_at_set` performs the same write on a plain array. `unvmap_any`, `unvmap_all` and
+  `unvmap_max` also reduce over batch dimensions. `nondifferentiable`,
+  `nondifferentiable_backward`, `nonbatchable` and `nontraceable` are identities that raise under
+  the transform they name.
+
 ### Changed
 
 - `forward_error_ratio`'s docstring says when a computed condition number may be clamped to 1:

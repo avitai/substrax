@@ -24,10 +24,11 @@ forbidden_modules =
     substrax.spmd
 
 [importlinter:contract:process_setup]
-name = runtime, artifacts, examples, recipes, notebooks, rng, optim and nnx_typing are leaves that import no other subpackage
+name = runtime, artifacts, examples, recipes, notebooks, rng, optim, control_flow and nnx_typing are leaves that import no other subpackage
 type = forbidden
 source_modules =
     substrax.artifacts
+    substrax.control_flow
     substrax.examples
     substrax.nnx_typing
     substrax.notebooks
@@ -52,6 +53,7 @@ source_modules =
     substrax.callbacks
     substrax.checkpoint
     substrax.compute
+    substrax.control_flow
     substrax.devices
     substrax.mesh
     substrax.nnx_typing

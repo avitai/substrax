@@ -86,6 +86,7 @@ nav:
       - Artifacts: api/artifacts.md
       - Rng: api/rng.md
       - Optim: api/optim.md
+      - Control flow: api/control_flow.md
       - Testing: api/testing.md
       - Notebooks: api/notebooks.md
       - Records: api/records.md
