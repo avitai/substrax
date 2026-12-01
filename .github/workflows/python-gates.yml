@@ -109,6 +109,10 @@ jobs:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-${{ fromJSON(inputs.python-versions)[0] }}-${{ hashFiles('.pre-commit-config.yaml') }}
 
+      # The file is named: with no file name the command validates nothing and exits 0.
+      - name: Validate the pre-commit configuration
+        run: uv run --no-sync pre-commit validate-config .pre-commit-config.yaml
+
       - name: Pre-commit
         env:
           # The test job runs the suite, Security runs Bandit with its report, and pyright ran above.

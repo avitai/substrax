@@ -113,6 +113,18 @@ def test_lint_runs_the_lock_check_pyright_and_every_hook() -> None:
         assert command in runs, command
 
 
+def test_lint_validates_the_pre_commit_configuration_before_running_its_hooks() -> None:
+    """The engineering guide's Pre-commit gate is two commands, and the first is the config's own.
+
+    The file is named: ``pre-commit validate-config`` with no file name validates nothing and
+    exits 0 (pre-commit 4.6.2), in a directory whose configuration lacks a required key too.
+    """
+    runs = _runs("lint")
+
+    assert "uv run --no-sync pre-commit validate-config .pre-commit-config.yaml" in runs
+    assert runs.index("pre-commit validate-config") < runs.index("pre-commit run --all-files")
+
+
 def test_pre_commit_leaves_the_suite_bandit_and_pyright_to_the_jobs_that_run_them() -> None:
     step = next(step for step in _steps("lint") if "pre-commit run" in str(step.get("run", "")))
 

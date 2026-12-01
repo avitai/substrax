@@ -7,6 +7,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `python-gates.yml`: the lint job validates `.pre-commit-config.yaml` with
+  `pre-commit validate-config` before it runs the hooks. The file is named, since the command
+  with no file name validates nothing and exits 0.
+
 ## [0.1.41] - 2026-11-30
 
 ### Added
