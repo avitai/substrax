@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sys
 import textwrap
-import time
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -15,6 +14,7 @@ from substrax.compute import cli
 from substrax.compute.backend import new_run, RunHandle, RunState, RunStore, STATE_DIR_ENV
 from substrax.compute.cli import main
 from substrax.compute.spec import JobSpec, Task
+from substrax.testing.waiting import wait_until
 from substrax.typing import JsonValue
 
 
@@ -110,13 +110,11 @@ def test_cancel_stops_a_detached_run(project: Path, capsys: pytest.CaptureFixtur
 
 
 def _wait_for_log_line(run_id: str, wanted: str, capsys: pytest.CaptureFixture[str]) -> None:
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
+    def logged() -> bool:
         main(["logs", run_id])
-        if wanted in capsys.readouterr().out.splitlines():
-            return
-        time.sleep(0.2)
-    raise AssertionError(f"{run_id} never logged {wanted!r}")
+        return wanted in capsys.readouterr().out.splitlines()
+
+    wait_until(logged, seconds=120, what=f"{run_id} logging {wanted!r}")
 
 
 def test_an_unknown_job_names_the_configured_ones(

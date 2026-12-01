@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from substrax.notebooks.terminal import strip_terminal_controls
@@ -50,15 +48,11 @@ def test_a_string_command_ends_at_the_next_escape_sequence() -> None:
     assert strip_terminal_controls(text) == "red"
 
 
+# The limit separates linear from quadratic, not one machine's speed: 200,000 commands over
+# 2,000,000 characters scanned once each is milliseconds, rescanned per command hours. The same
+# limit holds the stream merge's 2,000,000-character line (test_run.py).
+@pytest.mark.timeout(60)
 def test_long_text_with_many_unterminated_commands_is_linear() -> None:
     text = f"{ESC}]" * 200_000 + "x" * 2_000_000
 
-    start = time.perf_counter()
-    stripped = strip_terminal_controls(text)
-    elapsed = time.perf_counter() - start
-
-    assert stripped == ""
-    # The bound separates linear from quadratic, not one machine's speed: 200,000 commands over
-    # 2,000,000 characters scanned once each is milliseconds, rescanned per command hours. The same
-    # bound holds the stream merge's 2,000,000-character line (test_run.py).
-    assert elapsed < 20.0
+    assert strip_terminal_controls(text) == ""

@@ -21,6 +21,11 @@ and uses semantic versioning while the public API stabilizes.
   `unvmap_max` also reduce over batch dimensions. `nondifferentiable`,
   `nondifferentiable_backward`, `nonbatchable` and `nontraceable` are identities that raise under
   the transform they name.
+- `substrax.testing.waiting.wait_until(condition, seconds=..., what=...)`, the one deadline loop
+  for a test that waits for a file, a log line or a process: it returns once the condition
+  holds and raises `TimeoutError` naming what was awaited. The delays are those of CPython's
+  `test.support.sleeping_retry` (10 ms, doubling to 1 s). Seven hand-written loops in this
+  repository use it, two of them in `substrax.testing.compute`.
 
 ### Changed
 

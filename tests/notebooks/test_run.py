@@ -10,7 +10,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable
 from importlib import metadata
 from pathlib import Path
@@ -33,6 +32,7 @@ from substrax.notebooks.run import (
     script_sha256,
 )
 from substrax.notebooks.text import NotUtf8Error
+from substrax.testing.waiting import wait_until
 from substrax.typing import JsonValue
 
 
@@ -343,24 +343,22 @@ def _endless(statement: str) -> str:
     return GOOD.replace("    print(sort_records(make_records()))", f"    {statement}")
 
 
+# Kernel shutdown comes on top of the 3 s budget; a run that waited for the loop would never end,
+# so the test is stopped at 60 s instead of at the session's limit.
+@pytest.mark.timeout(60)
 def test_a_cell_that_never_ends_is_stopped_at_the_budget(tmp_path: Path) -> None:
     repo, script = write_example(tmp_path, _endless("while True:\n        pass"))
 
-    started = time.perf_counter()
     with pytest.raises(RunError, match=r"budget of 3\.0 s"):
         execute_example(
             script, repo_root=repo, distribution=CONFIG.distribution, budget_seconds=3.0
         )
 
-    # Kernel shutdown comes on top of the budget; a run that waited for the loop would never end,
-    # and pytest's own timeout would stop it instead.
-    assert time.perf_counter() - started < 60
 
-
+@pytest.mark.timeout(60)
 def test_a_kernel_that_dies_ends_the_run(tmp_path: Path) -> None:
     repo, script = write_example(tmp_path, _endless("import os\n\n    os._exit(3)"))
 
-    started = time.perf_counter()
     with pytest.raises(RunError, match="kernel"):
         execute_example(
             script,
@@ -368,8 +366,6 @@ def test_a_kernel_that_dies_ends_the_run(tmp_path: Path) -> None:
             distribution=CONFIG.distribution,
             budget_seconds=CONFIG.budget_seconds,
         )
-
-    assert time.perf_counter() - started < 60
 
 
 @pytest.mark.parametrize("budget", [math.inf, math.nan])
@@ -406,15 +402,6 @@ execute_example(
 """
 
 
-def _wait_for(predicate: Callable[[], bool], seconds: float) -> bool:
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.2)
-    return predicate()
-
-
 def _is_running(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -440,7 +427,11 @@ def test_an_interrupt_stops_the_run_and_shuts_its_kernel_down(tmp_path: Path) ->
         text=True,
     )
     try:
-        assert _wait_for(lambda: marker.exists() and marker.read_text() != "", 120)
+        wait_until(
+            lambda: marker.exists() and marker.read_text() != "",
+            seconds=120,
+            what="the kernel's process id",
+        )
         kernel = int(marker.read_text())
 
         child.send_signal(signal.SIGINT)
@@ -451,7 +442,7 @@ def test_an_interrupt_stops_the_run_and_shuts_its_kernel_down(tmp_path: Path) ->
             child.communicate()
 
     assert "KeyboardInterrupt" in stderr
-    assert _wait_for(lambda: not _is_running(kernel), 15), f"kernel {kernel} outlived the run"
+    wait_until(lambda: not _is_running(kernel), seconds=15, what=f"the end of kernel {kernel}")
 
 
 def test_text_printed_at_two_moments_is_one_output(tmp_path: Path) -> None:
