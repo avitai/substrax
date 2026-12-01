@@ -23,6 +23,11 @@ and uses semantic versioning while the public API stabilizes.
   a shard but not the collection. A `min-collected-tests` input is the fewest ids the collection
   may hold; substrax's `ci.yml` sets it to 2000.
 
+### Changed
+
+- The scheduled dependency audit in `ci.yml` runs every day at 00:00 UTC, where it ran on
+  Mondays.
+
 ## [0.1.41] - 2026-11-30
 
 ### Added

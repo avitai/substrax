@@ -10,13 +10,13 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: "0 0 * * 1" # the weekly dependency audit
+    - cron: "0 0 * * *" # the daily dependency audit
   workflow_dispatch:
   # publish.yml runs the whole of CI on the commit it releases, then ships the gates' artifact.
   workflow_call:
 
 concurrency:
-  # The event is part of the group, so the weekly audit and a merge's run never cancel each other.
+  # The event is part of the group, so the daily audit and a merge's run never cancel each other.
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
@@ -90,7 +90,7 @@ jobs:
   required:
     name: required
     # Runs whatever the jobs above did, and fails unless each succeeded or was skipped on purpose:
-    # a proven merge and the weekly audit stand work down, a pull request may skip nothing.
+    # a proven merge and the daily audit stand work down, a pull request may skip nothing.
     if: always()
     needs: [already_tested, gates, checkpoint-orbax-floor]
     runs-on: ubuntu-latest
