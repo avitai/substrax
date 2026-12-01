@@ -444,7 +444,8 @@ it ran on as well as the code. Four things replace the clock:
   `counted_calls` and `per_iteration` (Python work per step), `expect_compiles` (compilations),
   `TraceCounter` (traces). A counted block has starts of its own, so a count is always the
   difference between two passes, which `per_iteration` takes.
-- Speed itself is measured by benchmarks on named hardware.
+- Speed itself is measured by benchmarks on named hardware: the reusable workflow
+  `.github/workflows/codspeed.yml` times a repository's benchmark target on CodSpeed's runner.
 - A wait for a file, a log line or a process goes through
   `substrax.testing.waiting.wait_until(condition, seconds=..., what=...)`; where the code under
   test can signal the test, `threading.Condition.wait_for` or `Popen.wait(timeout=...)` needs no

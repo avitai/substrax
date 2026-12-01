@@ -32,6 +32,11 @@ and uses semantic versioning while the public API stabilizes.
   on a ratio of two timings, measures the machine as well as the code. A read that belongs in a
   test carries `# noqa: TID251` and its reason. `docs/api/testing.md` gives the table for other
   repositories to carry.
+- A reusable `codspeed.yml` workflow: a stack repository's benchmarks timed in walltime mode on
+  CodSpeed's bare-metal runner and compared with the base commit, with the token and OIDC
+  uploads, the fork guard, and a run of the benchmarks as tests when no credentials are set. A
+  caller names its benchmark target, pins the workflow by commit and grants `id-token: write`.
+  calibrax and artifex each carry a copy of these steps today.
 
 ### Changed
 

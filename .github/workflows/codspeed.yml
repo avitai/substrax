@@ -1,0 +1,127 @@
+name: CodSpeed
+
+# A stack repository's benchmarks, timed on one named machine, defined once. A test asserts counts
+# and reads no clock (docs/api/testing.md, "No clock in tests"); speed is measured here and
+# compared with the base commit's measurement. A repository calls this workflow pinned by commit,
+# from a workflow that runs on pushes to main and on pull requests, and grants the job
+# `id-token: write`, which CodSpeed's OIDC upload needs:
+#
+#   benchmarks:
+#     permissions:
+#       contents: read
+#       id-token: write
+#     uses: avitai/substrax/.github/workflows/codspeed.yml@<commit>
+#     with:
+#       benchmarks: tests/performance/
+#     secrets: inherit
+#
+# The repository is enabled in CodSpeed and sets the variable CODSPEED_OIDC_ENABLED=true, or the
+# secret CODSPEED_TOKEN. With neither, the benchmarks run as tests and nothing is uploaded.
+# Concurrency is the caller's: a push to main should get a group of its own commit, so every main
+# commit keeps its measurement.
+
+on:
+  workflow_call:
+    inputs:
+      benchmarks:
+        description: The pytest target that holds the benchmarks, such as tests/performance/.
+        type: string
+        required: true
+      pytest-args:
+        description: Arguments every pytest run takes after the target.
+        type: string
+        default: --no-cov
+      python-version:
+        description: The Python the benchmarks run on.
+        type: string
+        default: "3.12"
+      sync-args:
+        description: The extras and groups that install pytest-codspeed from the lock.
+        type: string
+        default: --extra test --extra performance
+      uv-version:
+        description: The uv the job installs, one version across the stack.
+        type: string
+        default: "0.13.1"
+    secrets:
+      CODSPEED_TOKEN:
+        description: A CodSpeed upload token, for a repository that does not use OIDC.
+        required: false
+
+jobs:
+  benchmarks:
+    name: Run Benchmarks
+    # One machine type for every run: CodSpeed compares a run with its baseline only as far as
+    # both were measured on the same machine, and ubuntu-latest assigns different CPUs (artifex's
+    # benchmarks read up to 2.25 times apart between runs of unchanged code there). The macro
+    # runner is CodSpeed's bare-metal arm64 Graviton machine, measured in walltime mode.
+    runs-on: codspeed-macro-arm64-graviton-ubuntu-22-04
+    # The runner is self-hosted, so a pull request from a fork never runs on it.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      UV_PYTHON: ${{ inputs.python-version }}
+      # Only whether a token exists, never the token itself: the CodSpeed runner reads
+      # CODSPEED_TOKEN from the environment, and a set-but-empty value counts as a static token,
+      # so it would skip OIDC and upload with an empty key.
+      HAS_CODSPEED_TOKEN: ${{ secrets.CODSPEED_TOKEN != '' }}
+      CODSPEED_OIDC_ENABLED: ${{ vars.CODSPEED_OIDC_ENABLED }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # The machine each measurement came from, so a changed benchmark can be read against it.
+      - name: Record the machine
+        run: |
+          lscpu
+          nproc
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ inputs.uv-version }}
+          enable-cache: true
+          prune-cache: true
+
+      - name: Install the environment from the lock
+        env:
+          SYNC_ARGS: ${{ inputs.sync-args }}
+        run: |
+          uv python install "$UV_PYTHON"
+          uv venv
+          # SYNC_ARGS is a list of flags, split on purpose.
+          # shellcheck disable=SC2086
+          uv sync --locked $SYNC_ARGS
+
+      # Without CodSpeed credentials the benchmarks still run, as tests of what they assert.
+      - name: Run the benchmarks as tests
+        if: env.HAS_CODSPEED_TOKEN != 'true' && env.CODSPEED_OIDC_ENABLED != 'true'
+        env:
+          BENCHMARKS: ${{ inputs.benchmarks }}
+          PYTEST_ARGS: ${{ inputs.pytest-args }}
+        run: |
+          # BENCHMARKS and PYTEST_ARGS are lists of arguments, split on purpose.
+          # shellcheck disable=SC2086
+          uv run --no-sync pytest $BENCHMARKS $PYTEST_ARGS
+
+      - name: Measure the benchmarks, uploading with the token
+        if: env.HAS_CODSPEED_TOKEN == 'true'
+        uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
+        with:
+          mode: walltime
+          token: ${{ secrets.CODSPEED_TOKEN }}
+          run: uv run --no-sync pytest ${{ inputs.benchmarks }} --codspeed ${{ inputs.pytest-args }}
+
+      - name: Measure the benchmarks, uploading with OIDC
+        if: env.HAS_CODSPEED_TOKEN != 'true' && env.CODSPEED_OIDC_ENABLED == 'true'
+        uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
+        with:
+          mode: walltime
+          run: uv run --no-sync pytest ${{ inputs.benchmarks }} --codspeed ${{ inputs.pytest-args }}
+
+      - name: Explain the skipped CodSpeed upload
+        if: env.HAS_CODSPEED_TOKEN != 'true' && env.CODSPEED_OIDC_ENABLED != 'true'
+        run: |
+          echo "CodSpeed upload skipped: neither CODSPEED_TOKEN nor CODSPEED_OIDC_ENABLED=true is configured."
+          echo "The benchmarks still ran as tests."
