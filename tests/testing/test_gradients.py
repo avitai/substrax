@@ -109,6 +109,65 @@ def test_a_wrong_custom_vjp_fails_the_reverse_mode_check() -> None:
         check_parameter_gradients(_Affine(), loss, modes=("rev",))
 
 
+def _cubed_by_a_while_loop(value: jax.Array) -> jax.Array:
+    """``value ** 3`` through ``lax.while_loop``, which JAX differentiates in forward mode only."""
+
+    def multiply(state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+        count, product = state
+        return count + 1, product * value
+
+    start = (jnp.zeros((), jnp.int32), jnp.ones_like(value))
+    return jax.lax.while_loop(lambda state: state[0] < 3, multiply, start)[1]
+
+
+def _forward_only_loss_in_parameters(module: _Affine) -> jax.Array:
+    return jnp.sum(_cubed_by_a_while_loop(module.w[...]))
+
+
+def _forward_only_loss_in_input(module: _Affine, x: jax.Array) -> jax.Array:
+    return jnp.sum(_cubed_by_a_while_loop(module(x)) * _C)
+
+
+def test_a_forward_only_loss_has_no_reverse_mode() -> None:
+    """The control for the forward-only tests: JAX itself refuses this loss in reverse mode."""
+    with pytest.raises(ValueError, match="Reverse-mode differentiation does not work"):
+        check_parameter_gradients(_Affine(), _forward_only_loss_in_parameters, modes=("rev",))
+
+
+def test_a_forward_only_loss_is_checked_and_its_parameter_gradient_returned() -> None:
+    """With ``modes=("fwd",)`` the returned gradient is computed in forward mode too."""
+    module = _Affine()
+
+    gradient = check_parameter_gradients(module, _forward_only_loss_in_parameters, modes=("fwd",))
+
+    weights = np.asarray(module.w[...], np.float64)
+    np.testing.assert_allclose(_value(gradient, "w"), 3 * weights**2, rtol=1e-12)
+    np.testing.assert_array_equal(_value(gradient, "b"), np.zeros(2))
+
+
+def test_a_forward_only_loss_is_checked_and_its_input_gradient_returned() -> None:
+    module = _Affine()
+
+    gradient = check_input_gradients(module, _forward_only_loss_in_input, _X, modes=("fwd",))
+
+    weights = np.asarray(module.w[...], np.float64)
+    output = _X @ weights + np.asarray(module.b[...], np.float64)
+    np.testing.assert_allclose(gradient, weights @ (3 * output**2 * _C), rtol=1e-12)
+
+
+def test_the_gradient_returned_in_forward_mode_equals_the_reverse_mode_one() -> None:
+    forward = check_parameter_gradients(_Affine(), _loss_in_parameters, modes=("fwd",))
+    reverse = check_parameter_gradients(_Affine(), _loss_in_parameters, modes=("rev",))
+
+    for name in ("w", "b"):
+        np.testing.assert_allclose(_value(forward, name), _value(reverse, name), rtol=1e-12)
+    np.testing.assert_allclose(
+        check_input_gradients(_Affine(), _loss_in_input, _X, modes=("fwd",)),
+        check_input_gradients(_Affine(), _loss_in_input, _X, modes=("rev",)),
+        rtol=1e-12,
+    )
+
+
 def test_an_all_zero_gradient_is_refused_unless_allowed() -> None:
     def loss(module: _Affine) -> jax.Array:
         return jnp.sum(module.w[...] * 0.0)

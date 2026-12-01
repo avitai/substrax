@@ -28,6 +28,13 @@ and uses semantic versioning while the public API stabilizes.
 - The scheduled dependency audit in `ci.yml` runs every day at 00:00 UTC, where it ran on
   Mondays.
 
+### Fixed
+
+- `substrax.testing.gradients`: `check_parameter_gradients` and `check_input_gradients` return a
+  gradient computed in a mode they checked. With `modes=("fwd",)` it is `jax.jacfwd`'s, so a loss
+  JAX differentiates in forward mode only, such as one through `lax.while_loop`, is checked and
+  returned; before, the return value was always `jax.grad`'s and raised for such a loss.
+
 ## [0.1.41] - 2026-11-30
 
 ### Added

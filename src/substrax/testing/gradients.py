@@ -3,7 +3,11 @@
 A test that only checks a gradient exists, is finite or is non-zero passes on a wrong gradient.
 These checks compare the gradient of a loss, in a module's ``nnx.Param`` leaves or in its input,
 with finite differences through ``jax.test_util.check_grads`` (forward and reverse mode; a function
-with a ``jax.custom_vjp`` has no forward mode, so it is checked with ``modes=("rev",)``).
+with a ``jax.custom_vjp`` has no forward mode, so it is checked with ``modes=("rev",)``, and one
+JAX differentiates in forward mode only, such as a ``lax.while_loop``, with ``modes=("fwd",)``).
+The gradient each check returns is computed in a mode it checked: reverse when ``"rev"`` is among
+them, since one reverse pass gives every component, and forward (``jax.jacfwd``, one pass per
+component) when only ``"fwd"`` is.
 
 The comparison is along one random direction of unit norm, as JAX's automatic-differentiation docs
 (``docs/automatic-differentiation.md``, "finite differences in a random direction") and PyTorch's
@@ -62,7 +66,8 @@ def check_parameter_gradients[M: nnx.Module](  # noqa: DOC502  # raised by check
     Args:
         module: The module; it is not changed.
         loss: A scalar function of the module.
-        modes: The autodiff modes to check, ``"fwd"`` and/or ``"rev"``.
+        modes: The autodiff modes to check, ``"fwd"`` and/or ``"rev"``. The returned gradient
+            is computed in reverse mode when ``"rev"`` is among them, and in forward mode otherwise.
         allow_zero: Accept a gradient that is zero everywhere; refused otherwise, since a loss
             that does not depend on the parameters passes a finite-difference check.
 
@@ -91,7 +96,7 @@ def check_parameter_gradients[M: nnx.Module](  # noqa: DOC502  # raised by check
             modes=tuple(modes),
             eps=_STEP,
         )
-        gradient: NnxState = jax.jit(jax.grad(of_params))(params64)
+        gradient: NnxState = _gradient(of_params, params64, modes)
     _refuse_all_zero(gradient, allow_zero=allow_zero)
     return gradient
 
@@ -110,7 +115,8 @@ def check_input_gradients[M: nnx.Module](  # noqa: DOC502  # raised by check_gra
         module: The module; it is not changed.
         loss: A scalar function of the module and the input.
         value: The input the gradient is taken at, cast to float64.
-        modes: The autodiff modes to check, ``"fwd"`` and/or ``"rev"``.
+        modes: The autodiff modes to check, ``"fwd"`` and/or ``"rev"``. The returned gradient
+            is computed in reverse mode when ``"rev"`` is among them, and in forward mode otherwise.
         allow_zero: Accept a gradient that is zero everywhere; refused otherwise.
 
     Returns:
@@ -139,9 +145,20 @@ def check_input_gradients[M: nnx.Module](  # noqa: DOC502  # raised by check_gra
             modes=tuple(modes),
             eps=_STEP,
         )
-        gradient = jax.jit(jax.grad(of_input))(at)
+        gradient: jax.Array = _gradient(of_input, at, modes)
     _refuse_all_zero(gradient, allow_zero=allow_zero)
     return gradient
+
+
+def _gradient[T](function: Callable[[T], jax.Array], at: T, modes: Sequence[str]) -> T:
+    """The gradient of the scalar ``function`` at ``at``, computed in a mode that was checked.
+
+    A function checked in forward mode alone may have no reverse mode at all (JAX refuses to
+    transpose a ``lax.while_loop``), so its gradient is the forward-mode Jacobian of a scalar,
+    which has the structure of ``at``.
+    """
+    differentiate = jax.grad if "rev" in modes else jax.jacfwd
+    return jax.jit(differentiate(function))(at)
 
 
 def as_float64[T](tree: T) -> T:
