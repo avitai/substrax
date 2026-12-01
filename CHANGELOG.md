@@ -12,6 +12,9 @@ and uses semantic versioning while the public API stabilizes.
 - `python-gates.yml`: the lint job validates `.pre-commit-config.yaml` with
   `pre-commit validate-config` before it runs the hooks. The file is named, since the command
   with no file name validates nothing and exits 0.
+- `python-gates.yml`: a `bandit-targets` input, the space-separated paths Bandit scans in its one
+  `-ll` run. It defaults to `src/<package>`, so a caller that passes nothing runs the same
+  command as before.
 
 ## [0.1.41] - 2026-11-30
 

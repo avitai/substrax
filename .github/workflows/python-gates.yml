@@ -17,7 +17,7 @@ on:
   workflow_call:
     inputs:
       package:
-        description: The import name. Bandit scans src/<package>; the clean install imports it.
+        description: The import name. Bandit scans src/<package> by default; the clean install imports it.
         type: string
         required: true
       python-versions:
@@ -66,6 +66,10 @@ on:
           needs pytest-split and pytest-randomly installed; the default runs it whole.
         type: string
         default: "[1]"
+      bandit-targets:
+        description: Space-separated paths Bandit scans in its one run; src/<package> when empty.
+        type: string
+        default: ""
 
 jobs:
   lint:
@@ -292,7 +296,12 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           PACKAGE: ${{ inputs.package }}
-        run: uv run --no-sync bandit -r "src/$PACKAGE" -c pyproject.toml -ll
+          BANDIT_TARGETS: ${{ inputs.bandit-targets }}
+        run: |
+          targets=${BANDIT_TARGETS:-src/$PACKAGE}
+          # targets is a list of paths, split on purpose.
+          # shellcheck disable=SC2086
+          uv run --no-sync bandit -r $targets -c pyproject.toml -ll
 
   build:
     name: Build (Python ${{ matrix.python-version }}, ${{ inputs.os }})
