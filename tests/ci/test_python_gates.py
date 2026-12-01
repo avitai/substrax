@@ -308,15 +308,16 @@ _COLLECTION = [f"tests/test_demo.py::test_{index}" for index in range(8)]
 
 
 def _partition(
-    tmp_path: Path, groups: dict[str, list[str]], *, floor: str = "1"
+    tmp_path: Path, groups: dict[str, list[str]], *, floor: str = "1", padded_wc: bool = False
 ) -> subprocess.CompletedProcess[str]:
     """The partition step, its ``uv`` stubbed to collect ``groups`` and to record its arguments.
 
     The stub prints a group's ids when ``--group`` is among its arguments and the whole collection
-    otherwise, each beside a line that is no test id, as pytest prints a summary.
+    otherwise, each beside a line that is no test id, as pytest prints a summary. ``padded_wc``
+    puts a ``wc`` first on ``PATH`` that right-aligns its count in eight columns, as BSD's does.
     """
     shim = tmp_path / "shim"
-    shim.mkdir()
+    shim.mkdir(parents=True)
     listing = tmp_path / "listing"
     listing.mkdir()
     (listing / "all").write_text("\n".join(_COLLECTION) + "\n", encoding="utf-8")
@@ -332,6 +333,13 @@ def _partition(
         encoding="utf-8",
     )
     (shim / "uv").chmod(0o755)
+    if padded_wc:
+        real_wc = shutil.which("wc")
+        assert real_wc is not None, "the step counts lines with wc"
+        (shim / "wc").write_text(
+            f'#!/usr/bin/env bash\nprintf "%8d\\n" "$({real_wc} "$@")"\n', encoding="utf-8"
+        )
+        (shim / "wc").chmod(0o755)
     env = {
         "PATH": os.pathsep.join([str(shim), os.environ.get("PATH", "")]),
         "PYTEST_ARGS": "tests/ -p randomly -v",
@@ -357,6 +365,19 @@ def test_shards_that_partition_the_collection_pass(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "8 tests; 8 across the shards; 0 in two shards, 0 in none" in result.stdout
+
+
+def test_the_counts_read_the_same_where_wc_pads_its_output(tmp_path: Path) -> None:
+    """BSD's ``wc`` right-aligns its count, so the step's messages must not depend on GNU's bare
+    number: the suite that runs this step's script also runs on macOS."""
+    split = {"1": _COLLECTION[:3], "2": _COLLECTION[3:]}
+    passing = _partition(tmp_path / "a", split, padded_wc=True)
+    short = _partition(tmp_path / "b", {"1": _COLLECTION}, floor="9", padded_wc=True)
+
+    assert passing.returncode == 0, passing.stdout + passing.stderr
+    assert "8 tests; 8 across the shards; 0 in two shards, 0 in none" in passing.stdout
+    assert short.returncode == 1
+    assert "collected 8 test ids, fewer than the floor of 9" in short.stdout
 
 
 def test_the_shards_collect_as_the_test_job_does_with_ids_one_a_line(tmp_path: Path) -> None:
