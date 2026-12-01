@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from flax import nnx
 
 from substrax.callbacks import BaseCallback, CallbackList, TrainerLike, TrainingCallback
+from substrax.testing import by_package, counted_calls, per_iteration
 
 
 class _Trainer:
@@ -93,3 +95,57 @@ def test_callback_list_never_shares_a_default_list() -> None:
     second = CallbackList()
     first.add(BaseCallback())
     assert len(second) == 0
+
+
+def _starts_per_dispatch(callback_list: CallbackList) -> dict[str, int]:
+    """The function starts one more ``on_batch_end`` dispatch adds.
+
+    A counted block has starts of its own (its exit, the collector's callbacks), so a count is
+    always the difference between two passes.
+    """
+    logs: dict[str, Any] = {}
+    trainer = _Trainer()  # built before the block, so its construction is not counted
+
+    def count(dispatches: int) -> dict[str, int]:
+        with counted_calls(by_package("substrax", named=("substrax",))) as counts:
+            for batch in range(dispatches):
+                callback_list.on_batch_end(trainer, batch, logs)
+        return dict(counts)
+
+    return per_iteration(count, short=4, long=12)
+
+
+def test_a_dispatch_to_no_callbacks_starts_the_list_method_alone() -> None:
+    assert _starts_per_dispatch(CallbackList()) == {
+        "substrax": 1,
+        "substrax:CallbackList.on_batch_end": 1,
+    }
+
+
+@pytest.mark.parametrize("callbacks", [1, 10])
+def test_each_callback_adds_its_own_hook_to_a_dispatch_and_nothing_else(callbacks: int) -> None:
+    """Counted, so the dispatch cost is the same on any machine: one start per callback."""
+    callback_list = CallbackList([BaseCallback() for _ in range(callbacks)])
+
+    assert _starts_per_dispatch(callback_list) == {
+        "substrax": 1 + callbacks,
+        "substrax:CallbackList.on_batch_end": 1,
+        "substrax:BaseCallback.on_batch_end": callbacks,
+    }
+
+
+def test_work_inside_a_hook_is_counted() -> None:
+    """The counts above can fail: a hook defined outside the package adds its own start."""
+
+    class Busy(BaseCallback):
+        __slots__ = ()
+
+        def on_batch_end(self, _trainer: TrainerLike, _batch: int, _logs: dict[str, Any]) -> None:
+            super().on_batch_end(_trainer, _batch, _logs)
+
+    assert _starts_per_dispatch(CallbackList([Busy()])) == {
+        "substrax": 2,
+        "substrax:CallbackList.on_batch_end": 1,
+        "substrax:BaseCallback.on_batch_end": 1,
+        "other": 1,
+    }

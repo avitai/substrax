@@ -29,6 +29,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Changed
 
+- This repository's tests read no clock (18 reads before). The early-stopping callback's cost
+  is asserted by counting function starts per epoch, at two history lengths, where a ratio of
+  two timings was; `CallbackList` dispatch is counted the same way (one start for the list's
+  method and one per callback); three bounds that only stopped a hang (two runs that never end,
+  a quadratic scan) are `pytest.mark.timeout`.
 - `forward_error_ratio`'s docstring says when a computed condition number may be clamped to 1:
   only when it fell short of 1 by rounding, since a larger shortfall is an error in computing it.
 

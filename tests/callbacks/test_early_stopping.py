@@ -4,9 +4,6 @@ Following TDD principles - these tests define the expected behavior
 for the EarlyStoppingCallback callback.
 """
 
-import statistics
-import time
-from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import jax.numpy as jnp
@@ -14,10 +11,10 @@ import pytest
 
 from substrax.callbacks import (
     BaseCallback,
-    EarlyStopping,
     EarlyStoppingCallback,
     EarlyStoppingConfig,
 )
+from substrax.testing import by_package, counted_calls, per_iteration
 
 
 class TestEarlyStoppingConfig:
@@ -338,41 +335,52 @@ class TestEarlyStoppingJaxArrays:
         assert callback.wait_count == 0
 
 
-# The callback does a fixed amount of work around one ``EarlyStopping.update`` (a dict lookup, a
-# float conversion, the finiteness and threshold checks): measured 2.5-2.9 times the bare update,
-# with and without coverage tracing. Five times admits that and still catches per-call work that
-# grows with the history or a hidden synchronisation.
-_MAX_OVERHEAD_RATIO = 5.0
+def _starts_per_epoch(history: int) -> dict[str, int]:
+    """The function starts one more epoch adds, for a callback that has seen ``history`` epochs."""
 
+    def count(epochs: int) -> dict[str, int]:
+        callback = EarlyStoppingCallback(EarlyStoppingConfig(monitor="loss"))
+        trainer = MagicMock()
+        losses = [0.5 - epoch * 1e-5 for epoch in range(history + epochs)]
+        for epoch in range(history):
+            callback.on_epoch_end(trainer, epoch, {"loss": losses[epoch]})
+        with counted_calls(by_package("substrax", named=("substrax",))) as counts:
+            for epoch in range(history, history + epochs):
+                callback.on_epoch_end(trainer, epoch, {"loss": losses[epoch]})
+        return dict(counts)
 
-def _seconds_per_call(step: Callable[[int], object], calls: int = 10_000) -> float:
-    start = time.perf_counter()
-    for i in range(calls):
-        step(i)
-    return (time.perf_counter() - start) / calls
+    return per_iteration(count, short=4, long=12)
 
 
 class TestEarlyStoppingOverhead:
-    """The callback costs a constant factor over the stopping rule it wraps."""
+    """The callback does a fixed amount of work per epoch, whatever came before."""
 
-    def test_the_callback_costs_a_small_constant_factor_over_the_rule_it_wraps(self) -> None:
-        """Timed against the bare rule in the same process, so the ratio does not depend on the
-        machine or on coverage tracing, which slows both sides alike (an absolute bound measured
-        the tracer: 0.23 us per call untraced, 2.9 us traced, 11 us on a CI runner)."""
-        config = EarlyStoppingConfig(monitor="loss")
+    def test_an_epoch_starts_the_hook_and_one_update_of_the_rule_it_wraps(self) -> None:
+        """Counted, so the answer is the same on any machine and under coverage tracing (a time
+        limit measured the tracer: 0.23 us per call untraced, 2.9 us traced, 11 us on a CI
+        runner)."""
+        per_epoch = _starts_per_epoch(history=0)
+
+        assert per_epoch["substrax:EarlyStoppingCallback.on_epoch_end"] == 1
+        assert per_epoch["substrax:EarlyStopping.update"] == 1
+        assert "other" not in per_epoch
+
+    def test_an_epoch_costs_the_same_after_a_long_history(self) -> None:
+        """Work that grew with the history would add starts per epoch."""
+        assert _starts_per_epoch(history=200) == _starts_per_epoch(history=0)
+
+    def test_work_outside_the_package_is_counted(self) -> None:
+        """The counts above can fail: a monitored array's conversion is seen as other work."""
+        callback = EarlyStoppingCallback(EarlyStoppingConfig(monitor="loss"))
         trainer = MagicMock()
-        ratios = []
-        for _ in range(7):
-            callback = EarlyStoppingCallback(config)
-            rule = EarlyStopping(
-                patience=config.patience, min_delta=config.min_delta, mode=config.mode
-            )
-            through_callback = _seconds_per_call(
-                lambda i, callback=callback: callback.on_epoch_end(
-                    trainer, i, {"loss": 0.5 - i * 1e-5}
-                )
-            )
-            bare = _seconds_per_call(lambda i, rule=rule: rule.update(0.5 - i * 1e-5))
-            ratios.append(through_callback / bare)
 
-        assert statistics.median(ratios) < _MAX_OVERHEAD_RATIO, sorted(ratios)
+        def count(epochs: int) -> dict[str, int]:
+            losses = [jnp.array(0.5 - epoch * 1e-5) for epoch in range(epochs)]
+            with counted_calls(by_package("substrax", named=("substrax",))) as counts:
+                for epoch, loss in enumerate(losses):
+                    callback.on_epoch_end(trainer, epoch, {"loss": loss})
+            return dict(counts)
+
+        count(1)  # the first conversion of a jax array initialises its dispatch, once
+
+        assert per_iteration(count, short=4, long=12).get("other", 0) >= 1
