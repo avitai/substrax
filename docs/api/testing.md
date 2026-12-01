@@ -435,6 +435,42 @@ every Markdown page under `docs` and every Python file under the script director
 that does not exist raises `FileNotFoundError`, so a mistyped directory fails the check instead of
 shrinking what it reads.
 
+## No clock in tests
+
+A test that passes or fails on elapsed time, or on a ratio of two timings, measures the machine
+it ran on as well as the code. Four things replace the clock:
+
+- A performance property is asserted through a count that is the same on any machine:
+  `counted_calls` and `per_iteration` (Python work per step), `expect_compiles` (compilations),
+  `TraceCounter` (traces). A counted block has starts of its own, so a count is always the
+  difference between two passes, which `per_iteration` takes.
+- Speed itself is measured by benchmarks on named hardware.
+- A wait for a file, a log line or a process goes through
+  `substrax.testing.waiting.wait_until(condition, seconds=..., what=...)`; where the code under
+  test can signal the test, `threading.Condition.wait_for` or `Popen.wait(timeout=...)` needs no
+  polling.
+- A bound that only stops a hang is `@pytest.mark.timeout(seconds)`.
+
+Ruff holds the rule, as its `banned-api` (TID251) scoped to the test tree. A repository carries
+this in its `pyproject.toml`, with the messages of this repository's own table:
+
+```toml
+[tool.ruff.lint]
+extend-select = ["TID251"]
+
+[tool.ruff.lint.per-file-ignores]
+"!tests/**" = ["TID251"]  # a library reads the clock by design
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"time.perf_counter".msg = "A test asserts counts (substrax.testing), not elapsed time."
+# ... time.perf_counter_ns, time.time, time.time_ns, time.monotonic, time.monotonic_ns,
+# time.process_time, time.process_time_ns, timeit, and calibrax.profiling's time_calls and
+# compare_calls (also under calibrax.profiling.timing)
+```
+
+A read that belongs in a test, such as a test of a timer, a timeout or a rate limiter, or a
+timestamp used as data, carries `# noqa: TID251` and its reason on the line.
+
 ## Flax NNX rules and conformance
 
 Three modules hold the checks a Flax NNX library runs over its own code. Each rule and check

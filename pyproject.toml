@@ -377,10 +377,34 @@ select = [
   "S",
   "SIM",
   "T20",
+  # banned-api: the table below, applied to tests/ alone.
+  "TID251",
   "TRY",
   "UP",
   "W"
 ]
+
+# A test reads no clock. A pass or fail on elapsed time, or on a ratio of two timings, measures
+# the machine as well as the code: a performance property is asserted through a count
+# (substrax.testing.counted_calls, compiles.expect_compiles, traces.TraceCounter), speed is
+# measured by benchmarks on named hardware, a wait goes through substrax.testing.waiting, and a
+# bound that only stops a hang is pytest.mark.timeout. A read that belongs in a test (a test of
+# a timer, a timeout or a rate limiter, a timestamp used as data) carries
+# `# noqa: TID251` and its reason on the line. Library code is exempt below.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"calibrax.profiling.compare_calls".msg = "A test asserts counts, not timings; time it in a benchmark."
+"calibrax.profiling.time_calls".msg = "A test asserts counts, not timings; time it in a benchmark."
+"calibrax.profiling.timing.compare_calls".msg = "A test asserts counts, not timings; time it in a benchmark."
+"calibrax.profiling.timing.time_calls".msg = "A test asserts counts, not timings; time it in a benchmark."
+"time.monotonic".msg = "Wait with substrax.testing.waiting.wait_until; bound a hang with pytest.mark.timeout."
+"time.monotonic_ns".msg = "Wait with substrax.testing.waiting.wait_until; bound a hang with pytest.mark.timeout."
+"time.perf_counter".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"time.perf_counter_ns".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"time.process_time".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"time.process_time_ns".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"time.time".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"time.time_ns".msg = "A test asserts counts (substrax.testing), not elapsed time."
+"timeit".msg = "A test asserts counts (substrax.testing), not elapsed time."
 
 [tool.ruff.lint.isort]
 combine-as-imports = true
@@ -393,6 +417,8 @@ order-by-type = false
 max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
+# The clock ban is a rule for tests: a library reads the clock by design (profilers, budgets).
+"!tests/**" = ["TID251"]
 # Action scripts report to the job log from main().
 ".github/actions/*/*.py" = ["T20"]
 # The guide's test of an example's results is a test, with the tests' ignores but its annotations
