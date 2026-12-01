@@ -36,6 +36,7 @@ INPUTS = {
     "only-security",
     "uv-version",
     "test-shards",
+    "bandit-targets",
 }
 JOBS = {"lint", "test", "coverage", "security", "build", "docs"}
 # Two runners at a time on macOS, scarce for every repository; elsewhere 256, the most jobs a
@@ -383,8 +384,59 @@ def test_bandit_runs_whatever_the_audit_found_and_its_failure_fails_the_job() ->
     assert bandit.get("if") == "${{ !cancelled() }}"
     assert "continue-on-error" not in bandit
     assert "||" not in bandit["run"]
-    assert '"src/$PACKAGE"' in bandit["run"]
     assert _env(bandit)["PACKAGE"] == "${{ inputs.package }}"
+    assert _env(bandit)["BANDIT_TARGETS"] == "${{ inputs.bandit-targets }}"
+
+
+def _bandit_command(tmp_path: Path, targets: str) -> list[str]:
+    """The arguments the Bandit step passes, run with ``uv`` replaced by a recorder."""
+    bandit = next(step for step in _steps("security") if "bandit " in str(step.get("run", "")))
+    recorder = tmp_path / "uv"
+    recorder.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$RECORD"\n', encoding="utf-8")
+    recorder.chmod(0o755)
+    record = tmp_path / "record"
+    environment = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "PACKAGE": "demo",
+        "BANDIT_TARGETS": targets,
+        "RECORD": str(record),
+    }
+    bash = shutil.which("bash")
+    assert bash is not None
+    subprocess.run([bash, "-euo", "pipefail", "-c", bandit["run"]], env=environment, check=True)  # nosec B603  # noqa: S603
+    return record.read_text(encoding="utf-8").split()
+
+
+def test_bandit_scans_the_package_unless_the_caller_names_its_targets(tmp_path: Path) -> None:
+    """A repository whose code Bandit must read lies outside ``src/<package>`` names every target.
+
+    calibrax scans its examples, and a flat-layout repository has no ``src``. The default stays
+    the package, so a caller that passes nothing runs the guide's command unchanged.
+    """
+    default = _bandit_command(tmp_path, "")
+    named = _bandit_command(tmp_path, "src/demo examples")
+
+    assert default == [
+        "run",
+        "--no-sync",
+        "bandit",
+        "-r",
+        "src/demo",
+        "-c",
+        "pyproject.toml",
+        "-ll",
+    ]
+    assert named == [
+        "run",
+        "--no-sync",
+        "bandit",
+        "-r",
+        "src/demo",
+        "examples",
+        "-c",
+        "pyproject.toml",
+        "-ll",
+    ]
 
 
 def test_bandit_runs_once_as_the_engineering_guides_gate() -> None:
@@ -401,7 +453,7 @@ def test_bandit_runs_once_as_the_engineering_guides_gate() -> None:
     ]
 
     assert len(runs) == 1, runs
-    assert re.search(r"\sbandit -r \"src/\$PACKAGE\" -c pyproject\.toml -ll(\s|$)", runs[0])
+    assert re.search(r"\sbandit -r \$targets -c pyproject\.toml -ll(\s|$)", runs[0])
     assert uploads == []
 
 
