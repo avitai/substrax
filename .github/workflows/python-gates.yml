@@ -70,6 +70,12 @@ on:
         description: Space-separated paths Bandit scans in its one run; src/<package> when empty.
         type: string
         default: ""
+      min-collected-tests:
+        description: >-
+          The fewest test ids a sharded caller's whole collection may hold, from the size of its
+          suite; below it the partition check fails as having read nothing.
+        type: string
+        default: "1"
       derive-status:
         description: Check scripts/derive_status.py against the README, for a repository that carries it.
         type: boolean
@@ -210,6 +216,76 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
+
+  # pytest-split gives each test exactly one shard only when every shard collects the same tests
+  # in the same order, and shards that each pass say nothing about it: this compares the groups
+  # with the whole collection for the run's seed. A caller that runs the suite whole has none.
+  shards:
+    name: Test shards partition the suite
+    needs: lint
+    if: ${{ !inputs.only-security && inputs.already-tested != 'true' && fromJSON(inputs.test-shards)[1] != null }}
+    runs-on: ubuntu-latest
+    env:
+      # UV_PYTHON holds the first listed version through every uv command, as in the lint job.
+      UV_PYTHON: ${{ fromJSON(inputs.python-versions)[0] }}
+      JAX_PLATFORMS: cpu
+      XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+      TF_CPP_MIN_LOG_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # As in the test job, whose collection this repeats.
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ inputs.uv-version }}
+          enable-cache: true
+          prune-cache: true
+
+      - name: Install the environment from the lock
+        env:
+          SYNC_ARGS: ${{ inputs.sync-args }}
+        run: |
+          uv python install "$UV_PYTHON"
+          uv venv
+          # shellcheck disable=SC2086
+          uv sync --locked $SYNC_ARGS
+
+      - name: Compare the shards with the whole collection
+        env:
+          PYTEST_ARGS: ${{ inputs.pytest-args }}
+          SHARDS: ${{ inputs.test-shards }}
+          SEED: ${{ github.run_id }}
+          FLOOR: ${{ inputs.min-collected-tests }}
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/shards.XXXXXX")
+          collect() {
+            # --verbosity=-1 follows the caller's arguments: after a caller's -v it still prints
+            # one id a line. pytest's own status fails the step; grep only picks the ids out.
+            # shellcheck disable=SC2086
+            uv run --no-sync pytest $PYTEST_ARGS --collect-only --verbosity=-1 --no-cov \
+              --randomly-seed="$SEED" "$@" > "$work/raw"
+            grep '::' "$work/raw" || true
+          }
+          collect > "$work/all"
+          total=$(wc -l < "$work/all")
+          # Two empty id lists agree, so a collection this small is refused before comparing.
+          if [ "$total" -lt "$FLOOR" ]; then
+            echo "collected $total test ids, fewer than the floor of $FLOOR"
+            exit 1
+          fi
+          splits=$(jq length <<< "$SHARDS")
+          for group in $(jq -r '.[]' <<< "$SHARDS"); do
+            collect --splits "$splits" --group "$group" --splitting-algorithm least_duration
+          done > "$work/shards"
+          twice=$(sort "$work/shards" | uniq -d | wc -l)
+          missing=$(comm -23 <(sort "$work/all") <(sort -u "$work/shards") | wc -l)
+          extra=$(comm -13 <(sort "$work/all") <(sort -u "$work/shards") | wc -l)
+          echo "$total tests; $(wc -l < "$work/shards") across the shards;" \
+            "$twice in two shards, $missing in none, $extra not in the collection"
+          [ "$twice" -eq 0 ] && [ "$missing" -eq 0 ] && [ "$extra" -eq 0 ]
 
   coverage:
     name: Coverage (Python ${{ matrix.python-version }})

@@ -38,8 +38,9 @@ INPUTS = {
     "test-shards",
     "bandit-targets",
     "derive-status",
+    "min-collected-tests",
 }
-JOBS = {"lint", "test", "coverage", "security", "build", "docs"}
+JOBS = {"lint", "test", "shards", "coverage", "security", "build", "docs"}
 # Two runners at a time on macOS, scarce for every repository; elsewhere 256, the most jobs a
 # matrix may make, which is no cap.
 MACOS_CAP = "${{ startsWith(inputs.os, 'macos') && 2 || 256 }}"
@@ -181,12 +182,12 @@ def test_lint_restores_the_hook_environments_before_running_the_hooks() -> None:
     assert "inputs.python-versions" in key
 
 
-@pytest.mark.parametrize("job", ["test", "coverage", "security", "build", "docs"])
+@pytest.mark.parametrize("job", ["test", "shards", "coverage", "security", "build", "docs"])
 def test_work_a_pull_request_already_proved_stands_down(job: str) -> None:
     assert "inputs.already-tested != 'true'" in _jobs()[job]["if"]
 
 
-@pytest.mark.parametrize("job", ["lint", "test", "coverage", "build", "docs"])
+@pytest.mark.parametrize("job", ["lint", "test", "shards", "coverage", "build", "docs"])
 def test_the_scheduled_audit_runs_security_alone(job: str) -> None:
     assert "!inputs.only-security" in _jobs()[job]["if"]
     assert "only-security" not in _jobs()["security"].get("if", "")
@@ -274,6 +275,133 @@ def test_an_unsharded_run_passes_no_split_or_seed(tmp_path: Path) -> None:
 
     assert not [argument for argument in arguments if argument.startswith(("--splits", "--group"))]
     assert not [argument for argument in arguments if argument.startswith("--randomly-seed")]
+
+
+def _partition_step() -> dict[str, Any]:
+    return next(step for step in _steps("shards") if "--collect-only" in str(step.get("run", "")))
+
+
+def test_a_sharded_run_checks_its_shards_against_the_whole_collection() -> None:
+    """Every shard green proves nothing about the split: in receptifex four shards each passed
+    while their union held 616 of 949 tests (its ci.yml records run 42931184561). The check takes
+    the run's seed and the caller's pytest arguments, as the test job does, and a caller that
+    runs the suite whole has no partition to check."""
+    spec = _jobs()["shards"]
+    floor = _workflow()["on"]["workflow_call"]["inputs"]["min-collected-tests"]
+
+    assert spec["needs"] == "lint"
+    assert spec["runs-on"] == "ubuntu-latest"
+    assert "fromJSON(inputs.test-shards)[1] != null" in spec["if"]
+    assert floor["default"] == "1"
+    assert (
+        _env(_partition_step()).items()
+        >= {
+            "PYTEST_ARGS": "${{ inputs.pytest-args }}",
+            "SHARDS": "${{ inputs.test-shards }}",
+            "SEED": "${{ github.run_id }}",
+            "FLOOR": "${{ inputs.min-collected-tests }}",
+        }.items()
+    )
+
+
+_COLLECTION = [f"tests/test_demo.py::test_{index}" for index in range(8)]
+
+
+def _partition(
+    tmp_path: Path, groups: dict[str, list[str]], *, floor: str = "1"
+) -> subprocess.CompletedProcess[str]:
+    """The partition step, its ``uv`` stubbed to collect ``groups`` and to record its arguments.
+
+    The stub prints a group's ids when ``--group`` is among its arguments and the whole collection
+    otherwise, each beside a line that is no test id, as pytest prints a summary.
+    """
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    listing = tmp_path / "listing"
+    listing.mkdir()
+    (listing / "all").write_text("\n".join(_COLLECTION) + "\n", encoding="utf-8")
+    for group, ids in groups.items():
+        (listing / group).write_text("".join(f"{each}\n" for each in ids), encoding="utf-8")
+    (shim / "uv").write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'%s\\n\' "$*" >> "$LISTING/calls"\n'
+        "group=all\n"
+        'while [ $# -gt 0 ]; do [ "$1" = --group ] && group=$2; shift; done\n'
+        'cat "$LISTING/$group"\n'
+        "echo '8 tests collected in 0.01s'\n",
+        encoding="utf-8",
+    )
+    (shim / "uv").chmod(0o755)
+    env = {
+        "PATH": os.pathsep.join([str(shim), os.environ.get("PATH", "")]),
+        "PYTEST_ARGS": "tests/ -p randomly -v",
+        "SHARDS": json.dumps([int(group) for group in groups]),
+        "SEED": "4242",
+        "FLOOR": floor,
+        "LISTING": str(listing),
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    bash = [shutil.which("bash") or "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"]
+    return subprocess.run(  # noqa: S603  # nosec B603 - bash running the workflow's own step
+        [*bash, str(_partition_step()["run"])],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_shards_that_partition_the_collection_pass(tmp_path: Path) -> None:
+    result = _partition(tmp_path, {"1": _COLLECTION[:3], "2": _COLLECTION[3:]})
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "8 tests; 8 across the shards; 0 in two shards, 0 in none" in result.stdout
+
+
+def test_the_shards_collect_as_the_test_job_does_with_ids_one_a_line(tmp_path: Path) -> None:
+    """``--verbosity=-1`` follows the caller's arguments, so a caller's ``-v`` cannot turn the id
+    list back into a tree; each group takes the split and the seed its test job takes."""
+    _partition(tmp_path, {"1": _COLLECTION[:3], "2": _COLLECTION[3:]})
+
+    calls = (tmp_path / "listing" / "calls").read_text(encoding="utf-8").splitlines()
+    collect = "run --no-sync pytest tests/ -p randomly -v --collect-only --verbosity=-1 --no-cov"
+    assert calls == [
+        f"{collect} --randomly-seed=4242",
+        f"{collect} --randomly-seed=4242 --splits 2 --group 1 --splitting-algorithm least_duration",
+        f"{collect} --randomly-seed=4242 --splits 2 --group 2 --splitting-algorithm least_duration",
+    ]
+
+
+def test_a_test_in_two_shards_fails_the_check(tmp_path: Path) -> None:
+    result = _partition(tmp_path, {"1": _COLLECTION[:4], "2": _COLLECTION[3:]})
+
+    assert result.returncode != 0
+    assert "1 in two shards, 0 in none, 0 not in the collection" in result.stdout
+
+
+def test_a_test_in_no_shard_fails_the_check(tmp_path: Path) -> None:
+    result = _partition(tmp_path, {"1": _COLLECTION[:3], "2": _COLLECTION[4:]})
+
+    assert result.returncode != 0
+    assert "0 in two shards, 1 in none, 0 not in the collection" in result.stdout
+
+
+def test_a_shard_holding_a_test_the_collection_lacks_fails_the_check(tmp_path: Path) -> None:
+    stray = "tests/test_demo.py::test_stray"
+    result = _partition(tmp_path, {"1": [*_COLLECTION[:3], stray], "2": _COLLECTION[3:]})
+
+    assert result.returncode != 0
+    assert "0 in two shards, 0 in none, 1 not in the collection" in result.stdout
+
+
+def test_a_collection_below_the_callers_floor_fails_before_any_comparison(tmp_path: Path) -> None:
+    """An id extraction that matches nothing compares empty sets, which agree: the floor is the
+    liveness check, and a caller sets it from the size of its own suite."""
+    result = _partition(tmp_path, {"1": _COLLECTION[:3], "2": _COLLECTION[3:]}, floor="9")
+
+    assert result.returncode != 0
+    assert "collected 8 test ids, fewer than the floor of 9" in result.stdout + result.stderr
 
 
 def test_each_shard_reports_its_coverage_for_the_coverage_job_to_hold(tmp_path: Path) -> None:
@@ -633,6 +761,7 @@ ENVIRONMENT_PYTHON = {
     "test": "${{ matrix.python-version }}",
     "coverage": "${{ matrix.python-version }}",
     "security": FIRST_PYTHON,
+    "shards": FIRST_PYTHON,
     "docs": FIRST_PYTHON,
 }
 

@@ -91,6 +91,13 @@ def test_a_pull_request_runs_the_suite_in_four_shards_per_python() -> None:
     assert json.loads(gates["with"]["test-shards"]) == [1, 2, 3, 4]
 
 
+def test_the_partition_check_refuses_a_collection_far_smaller_than_the_suite() -> None:
+    """The suite holds about 2,470 tests; a collection under 2,000 read the wrong thing."""
+    gates = _ci_jobs()["gates"]
+
+    assert int(gates["with"]["min-collected-tests"]) == 2000
+
+
 def test_substraxs_own_checks_stand_down_on_a_proven_merge_and_on_the_schedule() -> None:
     for name, job in _ci_jobs().items():
         if name in {"already_tested", "gates", "required"}:
