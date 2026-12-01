@@ -22,8 +22,16 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 ACTIONS = ROOT / ".github" / "actions"
 GATES = "./.github/workflows/python-gates.yml"
 GATE_SKIP = "${{ needs.already_tested.outputs.skip }}"
-# examples.yml is no folded check: the reusable workflow stack repositories call for their examples.
-WORKFLOW_FILES = {"ci.yml", "examples.yml", "macos.yml", "publish.yml", "python-gates.yml"}
+# examples.yml and codspeed.yml are no folded checks: the reusable workflows stack repositories call
+# for their examples and for timing their benchmarks.
+WORKFLOW_FILES = {
+    "ci.yml",
+    "codspeed.yml",
+    "examples.yml",
+    "macos.yml",
+    "publish.yml",
+    "python-gates.yml",
+}
 
 
 def _load(name: str) -> dict[str, Any]:
