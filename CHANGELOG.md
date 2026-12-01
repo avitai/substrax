@@ -26,6 +26,12 @@ and uses semantic versioning while the public API stabilizes.
   holds and raises `TimeoutError` naming what was awaited. The delays are those of CPython's
   `test.support.sleeping_retry` (10 ms, doubling to 1 s). Seven hand-written loops in this
   repository use it, two of them in `substrax.testing.compute`.
+- A ban on reading a clock in tests, as ruff's `banned-api` (TID251) scoped to `tests/`:
+  `time.perf_counter`, `time.time`, `time.monotonic`, `time.process_time`, their `_ns` forms,
+  `timeit`, and calibrax's `time_calls` and `compare_calls`. A pass or fail on elapsed time, or
+  on a ratio of two timings, measures the machine as well as the code. A read that belongs in a
+  test carries `# noqa: TID251` and its reason. `docs/api/testing.md` gives the table for other
+  repositories to carry.
 
 ### Changed
 
