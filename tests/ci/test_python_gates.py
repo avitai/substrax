@@ -30,6 +30,8 @@ INPUTS = {
     "docs-sync-args",
     "pytest-args",
     "test-env",
+    "apt-packages",
+    "brew-packages",
     "import-modules",
     "os",
     "already-tested",
@@ -275,6 +277,114 @@ def test_an_unsharded_run_passes_no_split_or_seed(tmp_path: Path) -> None:
 
     assert not [argument for argument in arguments if argument.startswith(("--splits", "--group"))]
     assert not [argument for argument in arguments if argument.startswith("--randomly-seed")]
+
+
+def _packages_step(manager: str) -> dict[str, Any]:
+    step = next(
+        (step for step in _steps("test") if f"{manager} install" in str(step.get("run", ""))),
+        None,
+    )
+    assert step is not None, f"the test job has no step that runs {manager} install"
+    return step
+
+
+@pytest.mark.parametrize(
+    ("manager", "name", "system", "variable"),
+    [
+        ("apt-get", "apt-packages", "Linux", "APT_PACKAGES"),
+        ("brew", "brew-packages", "macOS", "BREW_PACKAGES"),
+    ],
+)
+def test_the_test_job_installs_the_system_packages_a_caller_names(
+    manager: str, name: str, system: str, variable: str
+) -> None:
+    """A suite may drive a system tool the runner image lacks: macOS ships bash 3.2, and a caller
+    whose tests run scripts that need bash 4.3 had to skip them in this job (utilifex).
+
+    Each list is for one package manager, since a package's name differs between them; the step
+    for a manager runs only on its system and only when the caller named something, before the
+    tests. The list reaches the script through ``env``.
+    """
+    declared = _workflow()["on"]["workflow_call"]["inputs"][name]
+    steps = _steps("test")
+    step = _packages_step(manager)
+
+    assert declared["type"] == "string"
+    assert declared["default"] == ""
+    assert step["if"] == f"${{{{ inputs.{name} != '' && runner.os == '{system}' }}}}"
+    assert _env(step) == {variable: f"${{{{ inputs.{name} }}}}"}
+    assert steps.index(step) < steps.index(_pytest_step())
+
+
+def _install_packages(
+    tmp_path: Path, manager: str, variable: str, packages: str
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """The package step's own script, with ``sudo``, ``apt-get`` and ``brew`` replaced by recorders.
+
+    Returns the result and the recorded command lines, one string per call.
+    """
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    record = tmp_path / "calls"
+    for tool in ("apt-get", "brew"):
+        (shim / tool).write_text(
+            f'#!/usr/bin/env bash\nprintf \'%s\\n\' "{tool} $*" >> "$RECORD"\n',
+            encoding="utf-8",
+        )
+        (shim / tool).chmod(0o755)
+    (shim / "sudo").write_text('#!/usr/bin/env bash\nexec "$@"\n', encoding="utf-8")
+    (shim / "sudo").chmod(0o755)
+    bash = [shutil.which("bash") or "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"]
+    result = subprocess.run(  # noqa: S603  # nosec B603 - bash running the workflow's own step
+        [*bash, str(_packages_step(manager)["run"])],
+        cwd=tmp_path,
+        env={
+            "PATH": os.pathsep.join([str(shim), os.environ.get("PATH", "")]),
+            variable: packages,
+            "RECORD": str(record),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    calls = record.read_text(encoding="utf-8").splitlines() if record.exists() else []
+    return result, calls
+
+
+def test_the_apt_step_installs_each_named_package_after_an_update(tmp_path: Path) -> None:
+    result, calls = _install_packages(tmp_path, "apt-get", "APT_PACKAGES", "restic  jq")
+
+    assert result.returncode == 0, result.stderr
+    assert calls == [
+        "apt-get update",
+        "apt-get install -y --no-install-recommends restic jq",
+    ]
+
+
+def test_the_brew_step_installs_each_named_package(tmp_path: Path) -> None:
+    result, calls = _install_packages(tmp_path, "brew", "BREW_PACKAGES", "bash jq")
+
+    assert result.returncode == 0, result.stderr
+    assert calls == ["brew install bash jq"]
+
+
+@pytest.mark.parametrize(
+    ("manager", "variable"), [("apt-get", "APT_PACKAGES"), ("brew", "BREW_PACKAGES")]
+)
+@pytest.mark.parametrize(
+    "packages", ["bash --force", "-y", "jq;id", "jq $(id)", "bash\n--cask evil", "a/b"]
+)
+def test_a_package_step_refuses_a_word_that_is_not_a_package_name(
+    tmp_path: Path, manager: str, variable: str, packages: str
+) -> None:
+    """A list holds package names and nothing else: a word that begins with ``-`` would be an
+    option to the package manager, run with ``sudo`` on Linux, and the workflow is called by
+    other repositories. Nothing is installed when any word is refused."""
+    result, calls = _install_packages(tmp_path, manager, variable, packages)
+
+    assert result.returncode != 0
+    assert "not a package name" in result.stderr
+    assert calls == []
 
 
 def _partition_step() -> dict[str, Any]:

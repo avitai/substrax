@@ -40,6 +40,14 @@ on:
         description: KEY=VALUE lines the test job exports beside the JAX settings it always sets.
         type: string
         default: ""
+      apt-packages:
+        description: Space-separated apt packages the test job installs on a Linux runner before the tests.
+        type: string
+        default: ""
+      brew-packages:
+        description: Space-separated Homebrew packages the test job installs on a macOS runner before the tests.
+        type: string
+        default: ""
       import-modules:
         description: Space-separated modules the clean install imports; the package when empty.
         type: string
@@ -179,6 +187,38 @@ jobs:
           uv venv
           # shellcheck disable=SC2086
           uv sync --locked $SYNC_ARGS
+
+      # A suite may drive a system tool the runner image lacks (macOS ships bash 3.2). The list is
+      # package names only: a word that is not one is refused before anything is installed, since
+      # a leading `-` would be an option to a package manager that runs under sudo on Linux.
+      - name: Install the caller's system packages (apt)
+        if: ${{ inputs.apt-packages != '' && runner.os == 'Linux' }}
+        env:
+          APT_PACKAGES: ${{ inputs.apt-packages }}
+        run: |
+          read -r -d '' -a packages <<< "$APT_PACKAGES" || true
+          for package in "${packages[@]}"; do
+            if [[ ! $package =~ ^[a-z0-9][a-z0-9.+@_-]*$ ]]; then
+              echo "::error::not a package name: $package" >&2
+              exit 1
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+
+      - name: Install the caller's system packages (Homebrew)
+        if: ${{ inputs.brew-packages != '' && runner.os == 'macOS' }}
+        env:
+          BREW_PACKAGES: ${{ inputs.brew-packages }}
+        run: |
+          read -r -d '' -a packages <<< "$BREW_PACKAGES" || true
+          for package in "${packages[@]}"; do
+            if [[ ! $package =~ ^[a-z0-9][a-z0-9.+@_-]*$ ]]; then
+              echo "::error::not a package name: $package" >&2
+              exit 1
+            fi
+          done
+          brew install "${packages[@]}"
 
       - name: Export the caller's test environment
         if: ${{ inputs.test-env != '' }}

@@ -7,6 +7,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `python-gates.yml`: inputs `apt-packages` and `brew-packages`, lists of system packages the
+  test job installs before the tests, on a Linux and on a macOS runner. A suite may drive a
+  system tool the runner image lacks: macOS ships bash 3.2, and utilifex's tests of scripts that
+  need bash 4.3 skipped in this job. A word that is not a package name is refused before
+  anything is installed.
+
 ### Changed
 
 - The commit hook runs the suite with four pytest-xdist workers and prints pytest's header, which
