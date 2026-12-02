@@ -7,6 +7,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- The commit hook runs the suite with four pytest-xdist workers and prints pytest's header, which
+  carries the shuffle seed a failure needs to be repeated. `-q` hid it.
+
 ## [0.1.42] - 2026-12-01
 
 ### Added
