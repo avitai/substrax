@@ -140,7 +140,9 @@ repos:
 
       - id: pytest
         name: pytest (the suite, with the coverage floor)
-        entry: uv run --no-sync pytest -q --no-header
+        # Four workers: 297 to 381 s against 946 to 997 s serial, on a quiet 24-thread machine
+        # (2026-12-01, five runs). The header stays, since it carries the shuffle seed.
+        entry: uv run --no-sync pytest -n 4
         language: system
         pass_filenames: false
         files: ^(src/|tests/|conftest\.py$|pyproject\.toml$)

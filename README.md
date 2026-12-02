@@ -457,8 +457,8 @@ uv run --locked mkdocs build --strict --clean
 ```
 
 CI also requires 80 percent coverage of the lines a pull request changes; CONTRIBUTING.md gives
-the local `diff-cover` command. The test suite also runs as a pre-commit hook, so a commit takes a few seconds longer
-than a lint pass.
+the local `diff-cover` command. The test suite also runs as a pre-commit hook, with four workers, so a commit that
+touches the code or the tests takes minutes, not seconds.
 
 ## Documentation
 
