@@ -9,6 +9,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `.github/actions/check-release`: reusable composite action verifying that CI-built wheel and
+  sdist distributions in `dist-dir` hold no stray visible files, agree on a single package
+  `Version`, match `run-ref` (`refs/tags/v<version>`), and match `version-tag` when `target`
+  equals `require-version-tag-for`. `publish.yml` delegates its `check-release` step to this
+  action so stack repositories share one tested implementation.
 - `python-gates.yml`: optional `git-token` secret for fetching private GitHub dependencies in
   `uv.lock` via `gh auth setup-git`, scoped strictly to dependency installation steps so
   downstream test, lint, and import steps never inherit the token.
