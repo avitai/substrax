@@ -9,6 +9,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.jacobians`: `block_jacobian(residual_fn, params, blocks, *, mode, batch_size)`
+  returns one Jacobian per block of a residual defined per block (a point, a factor, a cost
+  term), by reverse mode when a block has fewer residuals than parameters and forward mode
+  otherwise. `materialize_linear_map(linear_fn, size, dtype, *, batch_size)` returns the matrix
+  of a linear map such as `jax.linearize`'s. Both compute `batch_size` blocks or columns at a
+  time with each chunk rematerialized, so neither the build nor a reverse pass through it holds
+  more than one chunk's inner values. Forward mode over every basis vector of a residual with
+  nested derivatives carries all of its inner values in each pass. Ported from jaxls's
+  per-cost Jacobians.
 - `python-gates.yml`: inputs `apt-packages` and `brew-packages`, lists of system packages the
   test job installs before the tests, on a Linux and on a macOS runner. A suite may drive a
   system tool the runner image lacks: macOS ships bash 3.2, and utilifex's tests of scripts that
