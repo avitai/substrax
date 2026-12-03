@@ -48,7 +48,7 @@ Publishing an existing GitHub Release also runs the PyPI upload path.
 
    ```bash
    gh workflow run macos.yml --ref main
-   gh run watch "$(gh run list --workflow macos.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+   gh run watch --exit-status "$(gh run list --workflow macos.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
    ```
 
 7. Create and push an annotated tag on the release commit `main` holds. A rebase merge gives
