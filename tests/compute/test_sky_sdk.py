@@ -12,6 +12,9 @@ from substrax.compute.sky_sdk import (
     down_cluster,
     launch_recorded,
     queue_snapshot,
+    serve_down,
+    serve_status_snapshot,
+    serve_up_recorded,
 )
 
 
@@ -108,3 +111,80 @@ def test_job_cleanup_uses_one_sdk_and_exact_job_id() -> None:
     cancel_job(api, "owned", 7)
     down_cluster(api, "owned")
     assert calls == [("owned", [7]), "cancel-id", "owned", "down-id"]
+
+
+def test_serve_up_persists_receipt_before_waiting_and_refuses_overwrite(tmp_path: Path) -> None:
+    """serve_up_recorded writes the request receipt with open('x') before waiting on api.get."""
+    receipt = tmp_path / "serve-request.json"
+
+    class Task:
+        @staticmethod
+        def from_yaml(path: str) -> str:
+            return path
+
+    serve_mod = ModuleType("sky.serve")
+
+    def up(task: str, *, service_name: str) -> str:
+        assert task == "service.yaml"
+        assert service_name == "sx-judge"
+        return "serve-req-1"
+
+    serve_mod.up = up  # type: ignore[attr-defined]
+
+    def get_fail(request: str) -> None:
+        assert request == "serve-req-1"
+        assert '"request_id": "serve-req-1"' in receipt.read_text(encoding="utf-8")
+        raise ConnectionError("lost connection during serve.up")
+
+    api_fail = _sdk(Task=Task, serve=serve_mod, get=get_fail)
+    with pytest.raises(ConnectionError, match=r"serve\.up"):
+        serve_up_recorded(api_fail, "service.yaml", "sx-judge", receipt)
+    assert receipt.exists()
+
+    with pytest.raises(FileExistsError):
+        serve_up_recorded(api_fail, "service.yaml", "sx-judge", receipt)
+
+
+def test_serve_status_and_down_use_public_sdk() -> None:
+    """serve_status_snapshot and serve_down delegate to sky.serve.{status,down} + sky.get."""
+    calls: list[object] = []
+
+    class ServiceStatus(Enum):
+        READY = "READY"
+
+    serve_mod = ModuleType("sky.serve")
+
+    def status(*, service_names: list[str]) -> str:
+        calls.append(("status", service_names))
+        return "status-req"
+
+    def down(service_name: str) -> str:
+        calls.append(("down", service_name))
+        return "down-req"
+
+    serve_mod.status = status  # type: ignore[attr-defined]
+    serve_mod.down = down  # type: ignore[attr-defined]
+
+    def get(request: str) -> object:
+        calls.append(("get", request))
+        if request == "status-req":
+            return [
+                {
+                    "name": "sx-judge",
+                    "status": ServiceStatus.READY,
+                    "endpoint": "http://127.0.0.1:30001",
+                }
+            ]
+        return None
+
+    api = _sdk(serve=serve_mod, get=get)
+    assert serve_status_snapshot(api, "sx-judge") == [
+        {"name": "sx-judge", "status": "READY", "endpoint": "http://127.0.0.1:30001"}
+    ]
+    serve_down(api, "sx-judge")
+    assert calls == [
+        ("status", ["sx-judge"]),
+        ("get", "status-req"),
+        ("down", "sx-judge"),
+        ("get", "down-req"),
+    ]

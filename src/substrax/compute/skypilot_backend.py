@@ -59,7 +59,7 @@ from substrax.compute.skypilot_transports import (
     Transport,
     UV_ON_PATH,
 )
-from substrax.compute.spec import Accelerator, JobSpec
+from substrax.compute.spec import Accelerator, JobSpec, Resources
 from substrax.records import dump_record, read_record, UNKNOWN_FIELDS_REFUSED
 from substrax.typing import JsonValue
 
@@ -283,27 +283,19 @@ class SkyPilotBackend:
                 f"{OUTPUTS_PATH}/{run_id}",
             ]
         )
-        extras = " ".join(f"--extra {shlex.quote(extra)}" for extra in spec.extras)
-        setup = [
-            "set -e",
-            *self._settings.setup_commands,
-            f"mkdir -p {OUTPUTS_PATH}",
-            "command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh",
-            UV_ON_PATH,
-            f"uv sync --frozen {extras}".rstrip(),
-        ]
-        run = [
-            UV_ON_PATH,
-            "export PYTHONDONTWRITEBYTECODE=1",
-            self._transport.wrap_worker(worker, spec),
-        ]
+        setup = sky_uv_setup_script(
+            self._settings.setup_commands,
+            spec.extras,
+            extra_lines=(f"mkdir -p {OUTPUTS_PATH}",),
+        )
+        run = sky_uv_run_script(self._transport.wrap_worker(worker, spec))
         return {
             "name": _cluster_name(run_id),
             "workdir": str(project),
             "resources": resources,
             "file_mounts": mounts,
-            "setup": "\n".join(setup),
-            "run": "\n".join(run),
+            "setup": setup,
+            "run": run,
         }
 
     def _cancel_request(self, handle: RunHandle) -> None:
@@ -320,17 +312,108 @@ class SkyPilotBackend:
 
     def _bridge(self) -> list[str]:
         """The command that runs ``sky_sdk.py`` in SkyPilot's interpreter."""
-        python = self._settings.sky_python
-        if python is None:
-            sky = shutil.which(shlex.split(self._settings.sky)[0])
-            if sky is None:
-                msg = f"{self._settings.sky!r} is not on PATH; set `sky` or `sky_python`"
-                raise FileNotFoundError(msg)
-            python = str(Path(sky).resolve().with_name("python"))
-        return [python, str(Path(__file__).with_name("sky_sdk.py"))]
+        return sky_bridge(self._settings)
 
     def _sdk(self, *arguments: str) -> str:
         return transports.run_tool([*self._bridge(), *arguments])
+
+
+def sky_bridge(settings: SkyPilotSettings) -> list[str]:
+    """Return the argv prefix that executes ``sky_sdk.py`` inside SkyPilot's interpreter.
+
+    Args:
+        settings: SkyPilot backend settings naming ``sky`` or ``sky_python``.
+
+    Returns:
+        Two-element ``[python_executable, sky_sdk_path]`` list.
+
+    Raises:
+        FileNotFoundError: If ``sky_python`` is unset and ``sky`` cannot be resolved on ``PATH``.
+    """
+    python = settings.sky_python
+    if python is None:
+        sky = shutil.which(shlex.split(settings.sky)[0])
+        if sky is None:
+            msg = f"{settings.sky!r} is not on PATH; set `sky` or `sky_python`"
+            raise FileNotFoundError(msg)
+        python = str(Path(sky).resolve().with_name("python"))
+    return [python, str(Path(__file__).with_name("sky_sdk.py"))]
+
+
+def sky_resources_for(requested: Resources, settings: SkyPilotSettings) -> dict[str, JsonValue]:
+    """Translate provider-neutral :class:`Resources` and settings into a SkyPilot resource table.
+
+    Args:
+        requested: Requested accelerators, CPU cores, and memory.
+        settings: SkyPilot backend settings (``use_spot``, ``infra``).
+
+    Returns:
+        SkyPilot ``resources`` YAML dictionary.
+    """
+    resources: dict[str, JsonValue] = {"use_spot": settings.use_spot}
+    if requested.accelerator is not None:
+        resources["accelerators"] = _accelerators(requested.accelerator)
+    # SkyPilot reads "<n>+" as at least n and the unit "MB" as 2**20 bytes
+    # (sky/resources.py, sky/utils/resources_utils.py parse_memory_resource).
+    if requested.cpu is not None:
+        resources["cpus"] = f"{requested.cpu:g}+"
+    if requested.memory_mib is not None:
+        resources["memory"] = f"{requested.memory_mib}MB+"
+    if settings.infra is not None:
+        resources["infra"] = settings.infra
+    return resources
+
+
+def sky_cluster_name(identifier: str) -> str:
+    """Return a cloud-safe lowercase alphanumeric/hyphen name prefixed with ``sx-``.
+
+    Args:
+        identifier: Run or endpoint identifier.
+
+    Returns:
+        Normalized cloud resource name.
+    """
+    return "sx-" + "".join(c if c.isalnum() else "-" for c in identifier.lower())
+
+
+def sky_uv_setup_script(
+    setup_commands: tuple[str, ...],
+    extras: tuple[str, ...],
+    *,
+    extra_lines: tuple[str, ...] = (),
+) -> str:
+    """Render the shared SkyPilot ``setup`` script that ensures ``uv`` and syncs the lock.
+
+    Args:
+        setup_commands: User-supplied commands run before syncing.
+        extras: Optional dependency extras passed to ``uv sync --frozen``.
+        extra_lines: Optional extra setup lines inserted before ``uv`` installation.
+
+    Returns:
+        Newline-joined shell script for SkyPilot ``setup``.
+    """
+    extra_flags = " ".join(f"--extra {shlex.quote(extra)}" for extra in extras)
+    lines = [
+        "set -e",
+        *setup_commands,
+        *extra_lines,
+        "command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh",
+        UV_ON_PATH,
+        f"uv sync --frozen {extra_flags}".rstrip(),
+    ]
+    return "\n".join(lines)
+
+
+def sky_uv_run_script(command_line: str) -> str:
+    """Render the shared SkyPilot ``run`` preamble wrapping ``command_line``.
+
+    Args:
+        command_line: Shell command line executed after placing ``uv`` on ``PATH``.
+
+    Returns:
+        Newline-joined shell script for SkyPilot ``run``.
+    """
+    return "\n".join([UV_ON_PATH, "export PYTHONDONTWRITEBYTECODE=1", command_line])
 
 
 def _transport(settings: SkyPilotSettings, runs: Path) -> Transport:
@@ -344,19 +427,7 @@ def _transport(settings: SkyPilotSettings, runs: Path) -> Transport:
 
 
 def _resources(spec: JobSpec, settings: SkyPilotSettings) -> dict[str, JsonValue]:
-    resources: dict[str, JsonValue] = {"use_spot": settings.use_spot}
-    requested = spec.resources
-    if requested.accelerator is not None:
-        resources["accelerators"] = _accelerators(requested.accelerator)
-    # SkyPilot reads "<n>+" as at least n and the unit "MB" as 2**20 bytes
-    # (sky/resources.py, sky/utils/resources_utils.py parse_memory_resource).
-    if requested.cpu is not None:
-        resources["cpus"] = f"{requested.cpu:g}+"
-    if requested.memory_mib is not None:
-        resources["memory"] = f"{requested.memory_mib}MB+"
-    if settings.infra is not None:
-        resources["infra"] = settings.infra
-    return resources
+    return sky_resources_for(spec.resources, settings)
 
 
 def _state(status: str) -> RunState:
@@ -380,7 +451,7 @@ def _attempt[T](
 
 def _cluster_name(run_id: str) -> str:
     """A cluster name the clouds accept: lower case letters, digits and hyphens."""
-    return "sx-" + "".join(c if c.isalnum() else "-" for c in run_id.lower())
+    return sky_cluster_name(run_id)
 
 
 def _accelerators(accelerator: Accelerator) -> str:
