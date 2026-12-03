@@ -22,6 +22,12 @@ and uses semantic versioning while the public API stabilizes.
   repositories whose runtime dependencies use `[tool.uv.sources]` still validate wheel metadata
   and isolated imports in a clean environment.
 
+### Security
+
+- `publish.yml` pins `pypa/gh-action-pypi-publish` at v1.14.3 (`7245906f`) in both publish jobs,
+  where it pinned v1.14.2. GHSA-5xjx-3w67-w9x9 covers 1.14.2 and earlier: a certificate
+  authority in the chain Sigstore uses for PyPI Trusted Publishing and attestations was revoked.
+
 ## [0.1.43] - 2026-12-02
 
 ### Added
