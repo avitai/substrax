@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.43] - 2026-12-02
+
 ### Added
 
 - `substrax.jacobians`: `block_jacobian(residual_fn, params, blocks, *, mode, batch_size)`
@@ -1601,7 +1603,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.42...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.43...HEAD
+[0.1.43]: https://github.com/avitai/substrax/compare/v0.1.42...v0.1.43
 [0.1.42]: https://github.com/avitai/substrax/compare/v0.1.41...v0.1.42
 [0.1.41]: https://github.com/avitai/substrax/compare/v0.1.40...v0.1.41
 [0.1.40]: https://github.com/avitai/substrax/compare/v0.1.39...v0.1.40
