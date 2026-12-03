@@ -7,6 +7,16 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `python-gates.yml`: optional `git-token` secret for fetching private GitHub dependencies in
+  `uv.lock` via `gh auth setup-git`, scoped strictly to dependency installation steps so
+  downstream test, lint, and import steps never inherit the token.
+- `python-gates.yml`: `locked-wheel-deps` boolean input (default `false`). When true, the
+  build job installs the built wheel alongside the exported non-dev lockfile dependencies so
+  repositories whose runtime dependencies use `[tool.uv.sources]` still validate wheel metadata
+  and isolated imports in a clean environment.
+
 ## [0.1.43] - 2026-12-02
 
 ### Added
