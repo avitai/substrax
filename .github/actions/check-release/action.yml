@@ -1,0 +1,40 @@
+name: Check release distributions
+description: >-
+  Verify that the distributions built by CI in dist-dir contain at least one wheel and one sdist,
+  carry no non-distribution visible files, agree on a single package Version, and match the
+  release git ref refs/tags/v<version> (plus version-tag when target equals
+  require-version-tag-for).
+inputs:
+  dist-dir:
+    description: Directory holding the built distributions to verify
+    required: false
+    default: dist
+  run-ref:
+    description: Git ref for the workflow run (expected refs/tags/v<version>)
+    required: false
+    default: ${{ github.ref }}
+  target:
+    description: Workflow dispatch target, if any
+    required: false
+    default: ""
+  version-tag:
+    description: Explicit vX.Y.Z tag input supplied for a manual release target
+    required: false
+    default: ""
+  require-version-tag-for:
+    description: Target name that requires version-tag to match v<version>
+    required: false
+    default: github-release
+runs:
+  using: composite
+  steps:
+    - name: Verify distributions and release tag
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        DIST_DIR: ${{ inputs.dist-dir }}
+        RUN_REF: ${{ inputs.run-ref }}
+        TARGET: ${{ inputs.target }}
+        RELEASE_TAG: ${{ inputs.version-tag }}
+        REQUIRE_VERSION_TAG_FOR: ${{ inputs.require-version-tag-for }}
+      run: python3 -I "$GITHUB_ACTION_PATH/check_release.py"
