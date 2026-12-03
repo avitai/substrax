@@ -189,3 +189,36 @@ def cancel_command(arguments: argparse.Namespace) -> int:
 def down_command(arguments: argparse.Namespace) -> int:
     shutil.rmtree(cluster_dir(arguments.cluster), ignore_errors=True)
     return 0
+
+
+def _service_dir(name: str) -> Path:
+    return ROOT / "services" / name
+
+
+def _serve_up(task: str, *, service_name: str) -> str:
+    spec = json.loads(Path(task).read_text())
+    svc = _service_dir(service_name)
+    svc.mkdir(parents=True, exist_ok=True)
+    port = int(spec["resources"].get("ports", 8000))
+    endpoint = f"http://127.0.0.1:{30000 + (port % 1000)}"
+    (svc / "state.json").write_text(
+        json.dumps({"name": service_name, "status": "READY", "endpoint": endpoint})
+    )
+    return _request("serve_up", [service_name, endpoint])
+
+
+def _serve_status(*, service_names: list[str]) -> str:
+    rows = []
+    for name in service_names:
+        state_file = _service_dir(name) / "state.json"
+        if state_file.is_file():
+            rows.append(json.loads(state_file.read_text()))
+    return _request("serve_status", rows)
+
+
+def _serve_down(service_name: str) -> str:
+    shutil.rmtree(_service_dir(service_name), ignore_errors=True)
+    return _request("serve_down", None)
+
+
+serve = SimpleNamespace(up=_serve_up, status=_serve_status, down=_serve_down)

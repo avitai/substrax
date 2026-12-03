@@ -109,8 +109,75 @@ def stream_logs(
             output.flush()
 
 
-def main() -> None:
-    """Execute a public SDK operation; diagnostics go to standard error."""
+_SERVE_RESULT_PAIR_LEN = 2
+
+
+def serve_up_recorded(
+    api: ModuleType, service_yaml: str, service_name: str, receipt: Path
+) -> dict[str, str]:
+    """Persist a ``sky.serve.up`` request receipt before waiting for endpoint readiness.
+
+    Args:
+        api: The public SkyPilot SDK module.
+        service_yaml: The staged SkyServe YAML file path.
+        service_name: The exact owned service name.
+        receipt: New receipt path opened exclusively (``"x"``) and fsynced before waiting.
+
+    Returns:
+        Request identifier, service name, and endpoint URL when returned by SkyServe.
+    """
+    with receipt.open("x", encoding="utf-8") as stream:
+        request = api.serve.up(api.Task.from_yaml(service_yaml), service_name=service_name)
+        identity = {"request_id": str(request), "service_name": service_name}
+        json.dump(identity, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    result = api.get(request)
+    endpoint = ""
+    if isinstance(result, tuple | list) and len(result) >= _SERVE_RESULT_PAIR_LEN and result[1]:
+        endpoint = str(result[1])
+    elif isinstance(result, str):
+        endpoint = result
+    return {**identity, "endpoint": endpoint}
+
+
+def serve_status_snapshot(api: ModuleType, service_name: str) -> list[dict[str, str]]:
+    """Read native SkyServe status records through the public asynchronous SDK.
+
+    Args:
+        api: The public SkyPilot SDK module.
+        service_name: The exact owned service name.
+
+    Returns:
+        Normalized service status dictionaries containing ``name``, ``status``, and ``endpoint``.
+    """
+    records = api.get(api.serve.status(service_names=[service_name])) or []
+    normalized: list[dict[str, str]] = []
+    for rec in records:
+        raw_status = rec.get("status", "")
+        status_str = str(raw_status.value if hasattr(raw_status, "value") else raw_status)
+        endpoint = rec.get("endpoint")
+        normalized.append(
+            {
+                "name": str(rec.get("name", service_name)),
+                "status": status_str,
+                "endpoint": str(endpoint) if endpoint else "",
+            }
+        )
+    return normalized
+
+
+def serve_down(api: ModuleType, service_name: str) -> None:
+    """Tear down a SkyServe deployment through the public SDK.
+
+    Args:
+        api: The public SkyPilot SDK module.
+        service_name: The exact owned service name.
+    """
+    api.get(api.serve.down(service_name))
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="operation", required=True)
     queue = sub.add_parser("queue")
@@ -131,27 +198,52 @@ def main() -> None:
     logs.add_argument("cluster")
     logs.add_argument("job_id", type=int)
     logs.add_argument("--follow", action="store_true")
-    args = parser.parse_args()
+    serve_up = sub.add_parser("serve-up")
+    serve_up.add_argument("service_name")
+    serve_up.add_argument("task")
+    serve_up.add_argument("receipt", type=Path)
+    serve_status = sub.add_parser("serve-status")
+    serve_status.add_argument("service_name")
+    serve_down_parser = sub.add_parser("serve-down")
+    serve_down_parser.add_argument("service_name")
+    return parser
+
+
+def _dispatch(api: ModuleType, args: argparse.Namespace, output: TextIO) -> object | None:
+    op = args.operation
+    if op == "logs":
+        stream_logs(api, args.cluster, args.job_id, follow=args.follow, output=output)
+        return None
+    handlers = {
+        "queue": lambda: queue_snapshot(api, args.cluster),
+        "launch": lambda: launch_recorded(
+            api, args.task, args.cluster, args.receipt, down=args.down
+        ),
+        "cancel-request": lambda: (
+            cancel_request(api, args.request_id) or {"cancelled_request": args.request_id}
+        ),
+        "cancel-job": lambda: (
+            cancel_job(api, args.cluster, args.job_id) or {"cancelled_job": str(args.job_id)}
+        ),
+        "down": lambda: down_cluster(api, args.cluster) or {"down": args.cluster},
+        "serve-up": lambda: serve_up_recorded(api, args.task, args.service_name, args.receipt),
+        "serve-status": lambda: serve_status_snapshot(api, args.service_name),
+        "serve-down": lambda: (
+            serve_down(api, args.service_name) or {"serve_down": args.service_name}
+        ),
+    }
+    return handlers[op]()
+
+
+def main() -> None:
+    """Execute a public SDK operation; diagnostics go to standard error."""
+    args = _build_parser().parse_args()
     output = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
         api = importlib.import_module("sky")
-        if args.operation == "queue":
-            records = queue_snapshot(api, args.cluster)
-        elif args.operation == "cancel-request":
-            cancel_request(api, args.request_id)
-            records = {"cancelled_request": args.request_id}
-        elif args.operation == "cancel-job":
-            cancel_job(api, args.cluster, args.job_id)
-            records = {"cancelled_job": str(args.job_id)}
-        elif args.operation == "down":
-            down_cluster(api, args.cluster)
-            records = {"down": args.cluster}
-        elif args.operation == "logs":
-            stream_logs(api, args.cluster, args.job_id, follow=args.follow, output=output)
-            return
-        else:
-            records = launch_recorded(api, args.task, args.cluster, args.receipt, down=args.down)
-    sys.stdout.write(json.dumps(records) + "\n")
+        records = _dispatch(api, args, output)
+    if records is not None:
+        sys.stdout.write(json.dumps(records) + "\n")
 
 
 if __name__ == "__main__":

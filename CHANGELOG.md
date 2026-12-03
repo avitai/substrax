@@ -9,6 +9,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.compute.serving` and `substrax.compute.skypilot_serving`: provider-neutral
+  `ServingSpec` (`SERVING_SPEC_VERSION = 1`, `UNKNOWN_FIELDS_REFUSED`, optional
+  `runtime: JaxRuntime | None = None` for non-JAX servers), `ReadinessProbe`, `ReplicaPolicy`,
+  `EndpointState`, `EndpointHandle`, `EndpointStore`, `ServingBackend` protocol, and
+  `SkyPilotServingBackend` delegating to SkyPilot's native `sky.serve` controller through the
+  isolated `substrax.compute.sky_sdk` interpreter bridge (`serve-up` with exclusive `"x"` +
+  `fsync` request receipt, `serve-status`, `serve-down`) without importing JAX or SkyPilot at
+  import time.
 - `.github/actions/check-release`: reusable composite action verifying that CI-built wheel and
   sdist distributions in `dist-dir` hold no stray visible files, agree on a single package
   `Version`, match `run-ref` (`refs/tags/v<version>`), and match `version-tag` when `target`

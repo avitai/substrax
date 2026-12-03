@@ -319,10 +319,23 @@ def _check_version(version: object) -> None:
         raise ValueError(msg)
 
 
-def _check_name(kind: str, name: str) -> None:
+def check_name(kind: str, name: str) -> None:
+    """Validate that ``name`` is one path component of letters, digits, ``.``, ``_``, ``-``.
+
+    Args:
+        kind: Label naming the entity (for error messages).
+        name: Candidate identifier string.
+
+    Raises:
+        ValueError: If ``name`` does not match the path-component pattern.
+    """
     if not _NAME.fullmatch(name):
         msg = f"{kind} name {name!r} is not one path component of letters, digits, '.', '_', '-'"
         raise ValueError(msg)
+
+
+def _check_name(kind: str, name: str) -> None:
+    check_name(kind, name)
 
 
 def _check_timeout(owner: str, seconds: float) -> None:
@@ -331,10 +344,23 @@ def _check_timeout(owner: str, seconds: float) -> None:
         raise ValueError(msg)
 
 
-def _check_unique(kind: str, values: Iterable[str]) -> None:
+def check_unique(kind: str, values: Iterable[str]) -> None:
+    """Validate that ``values`` contains no duplicate strings.
+
+    Args:
+        kind: Label naming the entry kind (for error messages).
+        values: Iterable of strings to check for uniqueness.
+
+    Raises:
+        ValueError: If any value appears more than once.
+    """
     seen: set[str] = set()
     for value in values:
         if value in seen:
             msg = f"two entries share the {kind} {value!r}"
             raise ValueError(msg)
         seen.add(value)
+
+
+def _check_unique(kind: str, values: Iterable[str]) -> None:
+    check_unique(kind, values)
