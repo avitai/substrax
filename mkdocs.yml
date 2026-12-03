@@ -88,6 +88,7 @@ nav:
       - Optim: api/optim.md
       - Control flow: api/control_flow.md
       - Jacobians: api/jacobians.md
+      - Math: api/math.md
       - Testing: api/testing.md
       - Notebooks: api/notebooks.md
       - Records: api/records.md
