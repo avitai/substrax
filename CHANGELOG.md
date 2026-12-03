@@ -9,6 +9,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.math`: singularity-safe, `NaN`-preserving, second-order-differentiable elementary
+  JAX math primitives with zero runtime dependencies beyond JAX (`safe_sqrt`, `safe_root`,
+  `safe_norm`, `scaled_norm`, `safe_hypot`, `floor_at`, `safe_asinh`, `safe_divide`,
+  `safe_arccos`, `safe_arcsin`, `safe_atan2`), combining hardware-`sqrt` single-op Euclidean
+  norms, `hyperbolix`-referenced exact power-of-two rescaling, zero-bias double-`where` safe
+  division, and `@jax.custom_jvp` inverse trigonometric guards.
 - `substrax.compute.serving` and `substrax.compute.skypilot_serving`: provider-neutral
   `ServingSpec` (`SERVING_SPEC_VERSION = 1`, `UNKNOWN_FIELDS_REFUSED`, optional
   `runtime: JaxRuntime | None = None` for non-JAX servers), `ReadinessProbe`, `ReplicaPolicy`,

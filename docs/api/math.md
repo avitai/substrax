@@ -1,0 +1,35 @@
+# Math
+
+`substrax.math` provides singularity-safe, `NaN`-preserving, second-order-differentiable
+elementary math primitives built strictly on `jax` and `jax.numpy` (zero external dependencies
+beyond JAX).
+
+Every primitive follows three invariants:
+
+1. **Degenerate-branch predicates preserve `NaN` and domain errors.** Predicates match the exact
+   singularity (`x == 0.0`, `abs(x) == 1.0`, `(x == 0.0) & (y == 0.0)`) so `NaN` and out-of-domain
+   inputs propagate `NaN` instead of silently collapsing to `0.0`.
+2. **Exact primals with zero additive epsilon bias.** No `eps` is added to denominators or
+   radicands, preserving full `float64` accuracy away from singularities and compiling Euclidean
+   norms to a single `sqrt` instruction.
+3. **Full transform compatibility.** Every function composes cleanly under `jax.jit`, `jax.vmap`,
+   `jax.jvp`, `jax.grad`, `jax.hessian`, and Flax NNX tree mode (`nnx.jit(..., graph=False)`).
+
+```python
+import jax
+import jax.numpy as jnp
+
+from substrax.math import safe_atan2, safe_divide, safe_norm, scaled_norm
+
+zero = jnp.zeros(3)
+assert float(safe_norm(zero)) == 0.0
+assert jnp.all(jax.grad(safe_norm)(zero) == 0.0)
+
+huge = jnp.array([1e30, 1e30, 0.0], dtype=jnp.float32)
+assert jnp.isfinite(scaled_norm(huge))
+
+assert tuple(float(g) for g in jax.grad(safe_atan2, argnums=(0, 1))(0.0, 0.0)) == (0.0, 0.0)
+assert float(safe_divide(1.0, 0.0)) == 0.0
+```
+
+::: substrax.math

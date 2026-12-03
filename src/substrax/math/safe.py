@@ -1,0 +1,410 @@
+"""Autograd-safe elementary mathematical operations for JAX.
+
+Every primitive in this module obeys three invariants:
+
+1. **Degenerate-branch predicates preserve ``NaN`` and domain errors.** Predicates test the
+   exact singularity (e.g., ``x == 0.0`` or ``abs(x) == 1.0``) rather than the interior
+   (``x > 0.0``), so ``NaN`` and out-of-domain inputs propagate ``NaN`` instead of silently
+   collapsing to ``0.0``.
+2. **Exact primals with zero additive epsilon bias.** No ``eps`` is added to denominators or
+   radicands, preserving full ``float64`` accuracy away from singularities and exact zeros at
+   singularities.
+3. **Higher-order and Flax NNX tree-mode compatibility.** All operations use pure JAX array
+   primitives and ``@jax.custom_jvp`` rules with double-``where`` guards, remaining finite
+   through first- and second-order differentiation, ``jax.jit``, ``jax.vmap``, and
+   ``nnx.jit(..., graph=False)``.
+
+The rescaled norm family (``_pow2_divisor``, ``scaled_norm``, ``safe_hypot``, ``floor_at``,
+``safe_asinh``) is ported from ``timoklein/hyperbolix`` (``hyperbolix/utils/math_utils.py`` at
+commit ``96aba0558e0b41e88a98b6670fa28928431720a7``, MIT License, Copyright (c) 2026 Timo Klein
+and Thomas Lang). The custom-JVP inverse trigonometric guards (``safe_arccos``, ``safe_arcsin``,
+``safe_atan2``) reference ``jax-md`` (``jax_md/_nn/uma/common/rotation.py``, Apache-2.0) and
+extend them with degenerate-branch predicates and exact power-of-two rescaling.
+"""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+from jax.typing import ArrayLike
+
+
+_SQUARE_ROOT_ORDER = 2.0
+
+
+def _as_floating(x: ArrayLike) -> jax.Array:
+    """Convert ``x`` to a floating-point JAX array, preserving existing float dtypes.
+
+    Args:
+        x: Input array or scalar.
+
+    Returns:
+        Floating-point JAX array.
+    """
+    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    if jnp.issubdtype(arr.dtype, jnp.floating):
+        return arr
+    return arr.astype(jnp.result_type(arr, 0.0))
+
+
+@jax.jit(inline=True)
+def _safe_sqrt_impl(x: jax.Array) -> jax.Array:
+    """Square root of ``x`` with derivative ``0`` at ``+/-0.0`` and ``jnp.sqrt`` elsewhere.
+
+    Args:
+        x: Array of radicands.
+
+    Returns:
+        ``jnp.sqrt(x)`` with ``+0.0`` and zero derivative at ``+/-0.0``.
+    """
+    at_zero = x == 0.0
+    safe = jnp.where(at_zero, 1.0, x)
+    return jnp.where(at_zero, 0.0, jnp.sqrt(safe))
+
+
+def safe_sqrt(x: ArrayLike) -> jax.Array:
+    """Element-wise square root with zero derivative at ``0`` and ``NaN`` preservation.
+
+    Uses the hardware ``jnp.sqrt`` path rather than ``x ** 0.5`` so eager and compiled
+    executions agree bit for bit on ``float32`` inputs and ``-inf`` produces ``NaN``.
+
+    Args:
+        x: Non-negative radicands.
+
+    Returns:
+        ``sqrt(x)`` element-wise; ``+0.0`` with zero derivative at ``+/-0.0``, and ``NaN``
+        where ``x`` is ``NaN`` or negative.
+    """
+    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    return _safe_sqrt_impl(arr)
+
+
+def safe_root(x: ArrayLike, *, order: float | ArrayLike = 2.0) -> jax.Array:
+    """The ``order``-th root of non-negative ``x`` with zero derivative at ``0``.
+
+    When ``order`` is a static Python ``2`` or ``2.0``, dispatches to :func:`safe_sqrt` for
+    exact hardware-``sqrt`` parity between eager and compiled paths. A traced ``order`` under
+    ``jax.jit`` takes the general power path without Python control flow on tracers.
+
+    Args:
+        x: Non-negative radicands.
+        order: Root order; ``2`` uses ``jnp.sqrt`` when passed as a static Python number.
+
+    Returns:
+        ``x ** (1 / order)`` element-wise; ``+0.0`` with zero derivative at ``+/-0.0``, and
+        ``NaN`` where ``x`` is ``NaN`` or negative.
+    """
+    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    if isinstance(order, (int, float)) and order == _SQUARE_ROOT_ORDER:
+        return _safe_sqrt_impl(arr)
+    at_zero = arr == 0.0
+    safe = jnp.where(at_zero, 1.0, arr)
+    return jnp.where(at_zero, 0.0, safe ** (1.0 / order))
+
+
+def safe_norm(
+    x: ArrayLike,
+    *,
+    axis: int | tuple[int, ...] | None = None,
+    keepdims: bool = False,
+) -> jax.Array:
+    """Euclidean norm of ``x`` over ``axis`` with zero gradient at the zero vector.
+
+    Compiles to a single ``sqrt`` in both forward and backward passes and preserves ``NaN``.
+    For inputs whose squares can overflow or underflow ``float32`` (``|x| > 1.8e19`` or
+    ``|x| < 1e-19``), use :func:`scaled_norm`.
+
+    Args:
+        x: Input array.
+        axis: Axis or axes to reduce; ``None`` reduces all elements.
+        keepdims: If ``True``, retain reduced axes with length 1.
+
+    Returns:
+        Euclidean norm reduced over ``axis``.
+    """
+    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    return safe_root(jnp.sum(jnp.square(arr), axis=axis, keepdims=keepdims))
+
+
+def _pow2_divisor(m: jax.Array) -> jax.Array:
+    """Return ``2**floor(log2(m))`` as an exact power-of-two rescaling divisor.
+
+    Dividing and multiplying by an exact power of two shifts only the IEEE exponent, adding
+    zero mantissa rounding error while preventing intermediate square overflow or underflow.
+    Masking the mantissa bits directly avoids inexact ``ldexp`` lowerings on accelerators and
+    floors at the smallest normal power of two so subnormals never produce ``0 / 0``.
+
+    Args:
+        m: Non-negative largest operand magnitude, already wrapped in ``stop_gradient``.
+
+    Returns:
+        Exact power of two with the same shape and floating dtype as ``m``.
+    """
+    m_safe = jnp.where((m > 0.0) & jnp.isfinite(m), m, jnp.ones_like(m))
+    uint_dtype = jnp.dtype(f"uint{8 * m.dtype.itemsize}")
+    mantissa_mask = jnp.asarray((1 << jnp.finfo(m.dtype).nmant) - 1, dtype=uint_dtype)
+    bits = jax.lax.bitcast_convert_type(m_safe, uint_dtype)
+    truncated = jax.lax.bitcast_convert_type(bits & ~mantissa_mask, m.dtype)
+    return jnp.maximum(truncated, jnp.asarray(jnp.finfo(m.dtype).tiny, dtype=m.dtype))
+
+
+def scaled_norm(
+    x: ArrayLike,
+    *,
+    axis: int | tuple[int, ...] | None = None,
+    keepdims: bool = False,
+) -> jax.Array:
+    """Overflow- and underflow-free Euclidean norm with zero gradient at the zero vector.
+
+    Rescales ``x`` by the exact power of two just below ``max(abs(x))`` before squaring so
+    norms at ``1e30`` or ``1e-30`` remain exact in ``float32`` without overflow or underflow,
+    with a single ``sqrt`` instruction and exact ``x / ||x||`` gradients.
+
+    Args:
+        x: Input array.
+        axis: Axis or axes to reduce; ``None`` reduces all elements.
+        keepdims: If ``True``, retain reduced axes with length 1.
+
+    Returns:
+        Rescaled Euclidean norm reduced over ``axis``.
+    """
+    values = _as_floating(x)
+    scale = jax.lax.stop_gradient(jnp.max(jnp.abs(values), axis=axis, keepdims=True))
+    divisor = _pow2_divisor(scale)
+    squares = jnp.sum(jnp.square(values / divisor), axis=axis, keepdims=keepdims)
+    if keepdims:
+        divisor_out = divisor
+        is_zero = scale == 0.0
+    elif axis is not None:
+        divisor_out = jnp.squeeze(divisor, axis=axis)
+        is_zero = jnp.squeeze(scale, axis=axis) == 0.0
+    else:
+        divisor_out = divisor.reshape(())
+        is_zero = scale.reshape(()) == 0.0
+    squares_safe = jnp.where(is_zero, jnp.ones_like(squares), squares)
+    return jnp.where(is_zero, jnp.zeros_like(squares), divisor_out * jnp.sqrt(squares_safe))
+
+
+def safe_hypot(p: ArrayLike, q: ArrayLike) -> jax.Array:
+    """Overflow- and underflow-free ``sqrt(p**2 + q**2)`` with zero gradient at ``(0, 0)``.
+
+    Args:
+        p: First leg.
+        q: Second leg, broadcast against ``p``.
+
+    Returns:
+        Element-wise Euclidean hypotenuse of ``p`` and ``q``.
+    """
+    p_arr, q_arr = jnp.broadcast_arrays(_as_floating(p), _as_floating(q))
+    scale = jax.lax.stop_gradient(jnp.maximum(jnp.abs(p_arr), jnp.abs(q_arr)))
+    is_zero = scale == 0.0
+    divisor = _pow2_divisor(scale)
+    squares = jnp.square(p_arr / divisor) + jnp.square(q_arr / divisor)
+    squares_safe = jnp.where(is_zero, jnp.ones_like(squares), squares)
+    return jnp.where(is_zero, jnp.zeros_like(squares), divisor * jnp.sqrt(squares_safe))
+
+
+def floor_at(x: ArrayLike, min_value: ArrayLike) -> jax.Array:
+    """``max(x, min_value)`` implemented via ``jnp.where`` for safe differentiation.
+
+    Preserves ``NaN`` (since ``NaN < min_value`` is ``False``) and avoids bit-equality JVP
+    sensitivity in ``jnp.maximum`` on accelerators when backward recomputation differs by 1 ULP.
+
+    Args:
+        x: Input values.
+        min_value: Lower bound, broadcast against ``x``.
+
+    Returns:
+        ``x`` where ``x >= min_value`` or ``x`` is ``NaN``, and ``min_value`` otherwise.
+    """
+    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    return jnp.where(arr < min_value, min_value, arr)
+
+
+@jax.custom_jvp
+def safe_asinh(x: ArrayLike) -> jax.Array:
+    """Inverse hyperbolic sine whose derivative ``1 / hypot(1, x)`` does not overflow.
+
+    Args:
+        x: Input values.
+
+    Returns:
+        ``arcsinh(x)`` element-wise.
+    """
+    return jnp.arcsinh(_as_floating(x))
+
+
+def _safe_asinh_jvp(
+    primals: tuple[jax.Array], tangents: tuple[jax.Array]
+) -> tuple[jax.Array, jax.Array]:
+    """Compute primal and overflow-free tangent for :func:`safe_asinh`.
+
+    Args:
+        primals: Single-element tuple containing ``x``.
+        tangents: Single-element tuple containing the tangent of ``x``.
+
+    Returns:
+        Tuple of ``(asinh(x), tangent / hypot(1, x))``.
+    """
+    (x,), (t,) = primals, tangents
+    return safe_asinh(x), t / safe_hypot(jnp.ones_like(x), x)
+
+
+safe_asinh.defjvp(_safe_asinh_jvp)
+
+
+def safe_divide(
+    numerator: ArrayLike,
+    denominator: ArrayLike,
+    *,
+    fill_value: float = 0.0,
+) -> jax.Array:
+    """Element-wise division with zero gradient at ``denominator == 0`` and zero ``eps`` bias.
+
+    Returns ``fill_value`` with zero derivatives when ``denominator == 0`` and ``numerator`` is
+    not ``NaN``. Propagates ``NaN`` whenever either ``numerator`` or ``denominator`` is ``NaN``.
+
+    Args:
+        numerator: Dividend array or scalar.
+        denominator: Divisor array or scalar.
+        fill_value: Value returned where ``denominator == 0`` and ``numerator`` is not ``NaN``.
+
+    Returns:
+        Exact quotient ``numerator / denominator`` away from zero, and ``fill_value`` at zero.
+    """
+    num = _as_floating(numerator)
+    den = _as_floating(denominator)
+    use_fill = (den == 0.0) & ~jnp.isnan(num)
+    safe_den = jnp.where(use_fill, 1.0, den)
+    return jnp.where(use_fill, fill_value, num / safe_den)
+
+
+@jax.custom_jvp
+def safe_arccos(x: ArrayLike) -> jax.Array:
+    """Exact ``arccos(x)`` with finite zero derivative at the endpoints ``x = +/-1``.
+
+    Away from ``+/-1`` the derivative uses ``(1 - x) * (1 + x)`` to prevent catastrophic
+    cancellation near the endpoints. Inputs with ``|x| > 1`` or ``NaN`` propagate ``NaN``.
+
+    Args:
+        x: Input values in ``[-1, 1]``.
+
+    Returns:
+        ``arccos(x)`` element-wise.
+    """
+    return jnp.arccos(_as_floating(x))
+
+
+def _safe_arccos_jvp(
+    primals: tuple[jax.Array], tangents: tuple[jax.Array]
+) -> tuple[jax.Array, jax.Array]:
+    """Compute primal and singularity-safe tangent for :func:`safe_arccos`.
+
+    Args:
+        primals: Single-element tuple containing ``x``.
+        tangents: Single-element tuple containing the tangent of ``x``.
+
+    Returns:
+        Tuple of ``(arccos(x), tangent_out)``.
+    """
+    (x,), (t,) = primals, tangents
+    x_arr = _as_floating(x)
+    at_endpoint = jnp.abs(x_arr) == 1.0
+    one_minus_x2 = (1.0 - x_arr) * (1.0 + x_arr)
+    safe_radicand = jnp.where(at_endpoint, 1.0, one_minus_x2)
+    deriv = jnp.where(at_endpoint, 0.0, -1.0 / jnp.sqrt(safe_radicand))
+    return safe_arccos(x_arr), deriv * t
+
+
+safe_arccos.defjvp(_safe_arccos_jvp)
+
+
+@jax.custom_jvp
+def safe_arcsin(x: ArrayLike) -> jax.Array:
+    """Exact ``arcsin(x)`` with finite zero derivative at the endpoints ``x = +/-1``.
+
+    Away from ``+/-1`` the derivative uses ``(1 - x) * (1 + x)`` to prevent catastrophic
+    cancellation near the endpoints. Inputs with ``|x| > 1`` or ``NaN`` propagate ``NaN``.
+
+    Args:
+        x: Input values in ``[-1, 1]``.
+
+    Returns:
+        ``arcsin(x)`` element-wise.
+    """
+    return jnp.arcsin(_as_floating(x))
+
+
+def _safe_arcsin_jvp(
+    primals: tuple[jax.Array], tangents: tuple[jax.Array]
+) -> tuple[jax.Array, jax.Array]:
+    """Compute primal and singularity-safe tangent for :func:`safe_arcsin`.
+
+    Args:
+        primals: Single-element tuple containing ``x``.
+        tangents: Single-element tuple containing the tangent of ``x``.
+
+    Returns:
+        Tuple of ``(arcsin(x), tangent_out)``.
+    """
+    (x,), (t,) = primals, tangents
+    x_arr = _as_floating(x)
+    at_endpoint = jnp.abs(x_arr) == 1.0
+    one_minus_x2 = (1.0 - x_arr) * (1.0 + x_arr)
+    safe_radicand = jnp.where(at_endpoint, 1.0, one_minus_x2)
+    deriv = jnp.where(at_endpoint, 0.0, 1.0 / jnp.sqrt(safe_radicand))
+    return safe_arcsin(x_arr), deriv * t
+
+
+safe_arcsin.defjvp(_safe_arcsin_jvp)
+
+
+@jax.custom_jvp
+def safe_atan2(y: ArrayLike, x: ArrayLike) -> jax.Array:
+    """Exact ``arctan2(y, x)`` with zero derivative at ``(0, 0)`` and overflow-free tangents.
+
+    JAX's built-in ``atan2`` JVP divides unguarded by ``x**2 + y**2``, producing ``NaN``
+    gradients at ``(0, 0)`` and overflowing/underflowing for extreme magnitudes. This primitive
+    guards ``(0, 0)`` with a degenerate-branch double-``where`` and rescales ``(x, y)`` by an
+    exact power of two in its JVP rule.
+
+    Args:
+        y: Sine-like / ordinate component.
+        x: Cosine-like / abscissa component.
+
+    Returns:
+        ``arctan2(y, x)`` element-wise in ``[-pi, pi]``.
+    """
+    y_arr, x_arr = jnp.broadcast_arrays(_as_floating(y), _as_floating(x))
+    return jnp.arctan2(y_arr, x_arr)
+
+
+def _safe_atan2_jvp(
+    primals: tuple[jax.Array, jax.Array],
+    tangents: tuple[jax.Array, jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Compute primal and origin-safe, overflow-free tangent for :func:`safe_atan2`.
+
+    Args:
+        primals: Pair ``(y, x)``.
+        tangents: Pair ``(dy, dx)``.
+
+    Returns:
+        Tuple of ``(arctan2(y, x), tangent_out)``.
+    """
+    (y, x), (dy, dx) = primals, tangents
+    y_arr, x_arr = jnp.broadcast_arrays(_as_floating(y), _as_floating(x))
+    dy_arr, dx_arr = jnp.broadcast_arrays(_as_floating(dy), _as_floating(dx))
+    at_origin = (x_arr == 0.0) & (y_arr == 0.0)
+    scale = jax.lax.stop_gradient(jnp.maximum(jnp.abs(x_arr), jnp.abs(y_arr)))
+    divisor = _pow2_divisor(scale)
+    x_s = x_arr / divisor
+    y_s = y_arr / divisor
+    r2_s = jnp.square(x_s) + jnp.square(y_s)
+    safe_r2 = jnp.where(at_origin, 1.0, r2_s)
+    num = (x_s * dy_arr - y_s * dx_arr) / divisor
+    tangent_out = jnp.where(at_origin, 0.0, num / safe_r2)
+    return safe_atan2(y_arr, x_arr), tangent_out
+
+
+safe_atan2.defjvp(_safe_atan2_jvp)

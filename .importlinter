@@ -24,13 +24,14 @@ forbidden_modules =
     substrax.spmd
 
 [importlinter:contract:process_setup]
-name = runtime, artifacts, examples, recipes, notebooks, rng, optim, control_flow, jacobians and nnx_typing are leaves that import no other subpackage
+name = runtime, artifacts, examples, recipes, notebooks, rng, optim, control_flow, jacobians, math and nnx_typing are leaves that import no other subpackage
 type = forbidden
 source_modules =
     substrax.artifacts
     substrax.control_flow
     substrax.examples
     substrax.jacobians
+    substrax.math
     substrax.nnx_typing
     substrax.notebooks
     substrax.optim
@@ -46,6 +47,36 @@ forbidden_modules =
     substrax.spmd
     substrax.tracking
 
+[importlinter:contract:math_leaf]
+name = math depends strictly on jax and jax.numpy with no optax, flax, orbax, or sibling subpackage imports
+type = forbidden
+source_modules =
+    substrax.math
+forbidden_modules =
+    flax
+    optax
+    orbax
+    pytest
+    substrax.artifacts
+    substrax.callbacks
+    substrax.checkpoint
+    substrax.compute
+    substrax.control_flow
+    substrax.devices
+    substrax.examples
+    substrax.jacobians
+    substrax.mesh
+    substrax.nnx_typing
+    substrax.notebooks
+    substrax.optim
+    substrax.recipes
+    substrax.records
+    substrax.rng
+    substrax.runtime
+    substrax.spmd
+    substrax.testing
+    substrax.tracking
+
 [importlinter:contract:testing]
 name = only testing imports pytest and no other subpackage imports testing
 type = forbidden
@@ -57,6 +88,7 @@ source_modules =
     substrax.control_flow
     substrax.devices
     substrax.jacobians
+    substrax.math
     substrax.mesh
     substrax.nnx_typing
     substrax.notebooks
