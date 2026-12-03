@@ -40,8 +40,10 @@ INPUTS = {
     "test-shards",
     "bandit-targets",
     "derive-status",
+    "locked-wheel-deps",
     "min-collected-tests",
 }
+SECRETS = {"git-token"}
 JOBS = {"lint", "test", "shards", "coverage", "security", "build", "docs"}
 # Two runners at a time on macOS, scarce for every repository; elsewhere 256, the most jobs a
 # matrix may make, which is no cap.
@@ -87,6 +89,8 @@ def test_it_runs_only_when_called_with_the_declared_inputs() -> None:
     assert set(workflow["on"]) == {"workflow_call"}
     assert set(workflow["on"]["workflow_call"]["inputs"]) == INPUTS
     assert workflow["on"]["workflow_call"]["inputs"]["package"]["required"] == "true"
+    assert set(workflow["on"]["workflow_call"]["secrets"]) == SECRETS
+    assert workflow["on"]["workflow_call"]["secrets"]["git-token"]["required"] == "false"
 
 
 def test_it_leaves_concurrency_and_env_to_the_caller() -> None:
@@ -234,7 +238,7 @@ def _pytest_arguments(tmp_path: Path, *, shards: str, group: str) -> list[str]:
     The stub writes ``.coverage`` as pytest-cov does, for the step to hand on.
     """
     shim = tmp_path / "shim"
-    shim.mkdir()
+    shim.mkdir(parents=True)
     (shim / "uv").write_text(
         "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n: > .coverage\n", encoding="utf-8"
     )
@@ -324,7 +328,7 @@ def _install_packages(
     Returns the result and the recorded command lines, one string per call.
     """
     shim = tmp_path / "shim"
-    shim.mkdir()
+    shim.mkdir(parents=True)
     record = tmp_path / "calls"
     for tool in ("apt-get", "brew"):
         (shim / tool).write_text(
@@ -927,6 +931,7 @@ def _resolve(value: str) -> str:
         FIRST_PYTHON: _running_python(),
         "${{ inputs.sync-args }}": "",
         "${{ inputs.docs-sync-args }}": "",
+        "${{ secrets.git-token }}": "",
     }
     if "${{" not in value:
         return value
@@ -955,7 +960,7 @@ def _run_install_step(
     (project / ".python-version").write_text(f"{pinned}\n", encoding="utf-8")
     (project / "mkdocs.yml").write_text("site_name: fixture\n", encoding="utf-8")
     shim = tmp_path / "shim"
-    shim.mkdir()
+    shim.mkdir(parents=True)
     (shim / "uv").write_text(
         "#!/usr/bin/env bash\n"
         'if [ "$1 $2" = "python install" ]; then exit 0; fi\n'
@@ -1026,6 +1031,7 @@ def test_the_docs_build_strictly_with_no_path_filter() -> None:
 
     assert "mkdocs build --strict" in docs["run"]
     assert _env(docs)["DOCS_SYNC_ARGS"] == "${{ inputs.docs-sync-args }}"
+    assert docs["run"].index("unset GH_TOKEN") < docs["run"].index("mkdocs build")
 
 
 def test_no_script_interpolates_an_input() -> None:
@@ -1067,3 +1073,126 @@ def test_every_setup_uv_installs_the_pinned_uv_and_prunes_its_cache() -> None:
     for spec in setups:
         assert spec["version"] == "${{ inputs.uv-version }}"
         assert spec["prune-cache"] == "true"
+
+
+def _wheel_install_step() -> dict[str, Any]:
+    return next(step for step in _steps("build") if "uv pip install" in str(step.get("run", "")))
+
+
+def _all_install_steps() -> dict[str, dict[str, Any]]:
+    return {
+        **{job: _install_step(job) for job in ENVIRONMENT_PYTHON},
+        "build": _wheel_install_step(),
+    }
+
+
+def test_git_token_reaches_only_the_dependency_install_steps() -> None:
+    """The optional ``git-token`` secret stays scoped to steps that fetch locked dependencies.
+
+    Downstream steps (``pytest``, ``pre-commit``, ``bandit``, ``pyright``, and the isolated wheel
+    import) run against the already-installed environment and never inherit the token.
+    """
+    install_steps = _all_install_steps()
+
+    for job, step in install_steps.items():
+        assert _env(step).get("GH_TOKEN") == "${{ secrets.git-token }}", job
+        for other in _steps(job):
+            if other == step:
+                continue
+            assert "GH_TOKEN" not in _env(other), f"{job}: {other.get('name')}"
+            assert "git-token" not in str(other), f"{job}: {other.get('name')}"
+
+
+def _run_shimmed_install(
+    tmp_path: Path,
+    job: str,
+    *,
+    gh_auth: str,
+    locked_wheel_deps: str = "false",
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run one job's install step with ``gh`` and ``uv`` replaced by call recorders."""
+    shim = tmp_path / "shim"
+    shim.mkdir(parents=True)
+    record = tmp_path / "calls"
+    for tool in ("gh", "uv"):
+        (shim / tool).write_text(
+            f'#!/usr/bin/env bash\nprintf \'%s\\n\' "{tool} $*" >> "$RECORD"\n',
+            encoding="utf-8",
+        )
+        (shim / tool).chmod(0o755)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "mkdocs.yml").write_text("site_name: fixture\n", encoding="utf-8")
+    (project / "dist").mkdir()
+    (project / "dist" / "demo-0.1.0-py3-none-any.whl").write_text("", encoding="utf-8")
+    step = _all_install_steps()[job]
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir()
+    env = {
+        "PATH": os.pathsep.join([str(shim), os.environ.get("PATH", "")]),
+        "RECORD": str(record),
+        "RUNNER_TEMP": str(runner_temp),
+        "UV_PYTHON": "3.12",
+        "PYTHON": "3.12",
+        "SYNC_ARGS": "--extra dev",
+        "DOCS_SYNC_ARGS": "--extra docs",
+        "LOCKED_WHEEL_DEPS": locked_wheel_deps,
+        "GH_TOKEN": gh_auth,
+    }
+    bash = [shutil.which("bash") or "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"]
+    result = subprocess.run(  # noqa: S603  # nosec B603 - bash running the workflow's own step
+        [*bash, str(step["run"])],
+        cwd=project,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    calls = record.read_text(encoding="utf-8").splitlines() if record.exists() else []
+    return result, calls
+
+
+@pytest.mark.parametrize("job", sorted(JOBS))
+def test_each_install_step_configures_git_auth_only_when_git_token_is_set(
+    tmp_path: Path, job: str
+) -> None:
+    """Callers without private dependencies pass no token and never invoke ``gh``; callers with
+    ``git-token`` configure ``gh`` as git's credential helper before ``uv`` fetches anything."""
+    without_token, calls_without = _run_shimmed_install(tmp_path / "empty", job, gh_auth="")
+    with_token, calls_with = _run_shimmed_install(tmp_path / "set", job, gh_auth="present")
+
+    assert without_token.returncode == 0, without_token.stderr
+    assert with_token.returncode == 0, with_token.stderr
+    assert not any(call.startswith("gh ") for call in calls_without), calls_without
+    assert calls_with[0] == "gh auth setup-git --hostname github.com", calls_with
+
+
+def test_build_installs_wheel_from_pypi_by_default_and_from_lock_when_requested(
+    tmp_path: Path,
+) -> None:
+    """Public packages keep proving PyPI resolvability; repositories whose runtime dependencies
+    come from ``[tool.uv.sources]`` opt into ``locked-wheel-deps`` so the clean wheel install
+    resolves against the exported non-dev lock while still validating wheel metadata."""
+    declared = _workflow()["on"]["workflow_call"]["inputs"]["locked-wheel-deps"]
+    step = _wheel_install_step()
+    assert declared["type"] == "boolean"
+    assert declared["default"] == "false"
+    assert _env(step)["LOCKED_WHEEL_DEPS"] == "${{ inputs.locked-wheel-deps }}"
+
+    default_res, default_calls = _run_shimmed_install(
+        tmp_path / "default", "build", gh_auth="", locked_wheel_deps="false"
+    )
+    locked_res, locked_calls = _run_shimmed_install(
+        tmp_path / "locked", "build", gh_auth="", locked_wheel_deps="true"
+    )
+
+    assert default_res.returncode == 0, default_res.stderr
+    assert locked_res.returncode == 0, locked_res.stderr
+    assert not any("uv export" in call for call in default_calls), default_calls
+    assert default_calls[-1] == "uv pip install dist/demo-0.1.0-py3-none-any.whl"
+    assert any(
+        call.startswith("uv export --frozen --no-dev --no-emit-project --no-hashes --output-file ")
+        for call in locked_calls
+    ), locked_calls
+    assert locked_calls[-1].startswith("uv pip install -r ")
+    assert locked_calls[-1].endswith(" dist/demo-0.1.0-py3-none-any.whl")

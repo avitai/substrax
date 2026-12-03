@@ -88,6 +88,19 @@ on:
         description: Check scripts/derive_status.py against the README, for a repository that carries it.
         type: boolean
         default: false
+      locked-wheel-deps:
+        description: >-
+          Install the built wheel alongside the exported non-dev lockfile dependencies instead of
+          resolving solely from PyPI, for repositories whose runtime dependencies use
+          [tool.uv.sources].
+        type: boolean
+        default: false
+    secrets:
+      git-token:
+        description: >-
+          Optional read-only GitHub token for fetching private git dependencies in uv.lock.
+          Omit for repositories whose locked dependencies are all public.
+        required: false
 
 jobs:
   lint:
@@ -114,7 +127,11 @@ jobs:
       - name: Install the environment from the lock
         env:
           SYNC_ARGS: ${{ inputs.sync-args }}
+          GH_TOKEN: ${{ secrets.git-token }}
         run: |
+          if [ -n "${GH_TOKEN:-}" ]; then
+            gh auth setup-git --hostname github.com
+          fi
           uv python install "$UV_PYTHON"
           uv venv
           uv lock --check
@@ -182,7 +199,11 @@ jobs:
       - name: Install the environment from the lock
         env:
           SYNC_ARGS: ${{ inputs.sync-args }}
+          GH_TOKEN: ${{ secrets.git-token }}
         run: |
+          if [ -n "${GH_TOKEN:-}" ]; then
+            gh auth setup-git --hostname github.com
+          fi
           uv python install "$UV_PYTHON"
           uv venv
           # shellcheck disable=SC2086
@@ -287,7 +308,11 @@ jobs:
       - name: Install the environment from the lock
         env:
           SYNC_ARGS: ${{ inputs.sync-args }}
+          GH_TOKEN: ${{ secrets.git-token }}
         run: |
+          if [ -n "${GH_TOKEN:-}" ]; then
+            gh auth setup-git --hostname github.com
+          fi
           uv python install "$UV_PYTHON"
           uv venv
           # shellcheck disable=SC2086
@@ -357,7 +382,11 @@ jobs:
       - name: Install the environment from the lock
         env:
           SYNC_ARGS: ${{ inputs.sync-args }}
+          GH_TOKEN: ${{ secrets.git-token }}
         run: |
+          if [ -n "${GH_TOKEN:-}" ]; then
+            gh auth setup-git --hostname github.com
+          fi
           uv python install "$UV_PYTHON"
           uv venv
           # shellcheck disable=SC2086
@@ -407,7 +436,11 @@ jobs:
       - name: Install the environment from the lock
         env:
           SYNC_ARGS: ${{ inputs.sync-args }}
+          GH_TOKEN: ${{ secrets.git-token }}
         run: |
+          if [ -n "${GH_TOKEN:-}" ]; then
+            gh auth setup-git --hostname github.com
+          fi
           uv python install "$UV_PYTHON"
           uv venv
           # shellcheck disable=SC2086
@@ -462,9 +495,19 @@ jobs:
       - name: Install the wheel in a clean environment
         env:
           PYTHON: ${{ matrix.python-version }}
+          LOCKED_WHEEL_DEPS: ${{ inputs.locked-wheel-deps }}
+          GH_TOKEN: ${{ secrets.git-token }}
         run: |
+          if [ -n "${GH_TOKEN:-}" ]; then
+            gh auth setup-git --hostname github.com
+          fi
           uv venv --python "$PYTHON" "$RUNNER_TEMP/clean"
-          VIRTUAL_ENV="$RUNNER_TEMP/clean" uv pip install dist/*.whl
+          if [ "$LOCKED_WHEEL_DEPS" = "true" ]; then
+            uv export --frozen --no-dev --no-emit-project --no-hashes --output-file "$RUNNER_TEMP/deps.txt"
+            VIRTUAL_ENV="$RUNNER_TEMP/clean" uv pip install -r "$RUNNER_TEMP/deps.txt" dist/*.whl
+          else
+            VIRTUAL_ENV="$RUNNER_TEMP/clean" uv pip install dist/*.whl
+          fi
 
       # Isolated (-I), so the repository's root, where a flat-layout package sits, is not on the
       # path and the wheel is what imports. The distribution is named in pyproject.toml, which may
@@ -524,13 +567,18 @@ jobs:
       - name: Build the docs strictly
         env:
           DOCS_SYNC_ARGS: ${{ inputs.docs-sync-args }}
+          GH_TOKEN: ${{ secrets.git-token }}
         run: |
           if [ ! -f mkdocs.yml ]; then
             echo "No mkdocs.yml: nothing to build."
             exit 0
           fi
+          if [ -n "${GH_TOKEN:-}" ]; then
+            gh auth setup-git --hostname github.com
+          fi
           uv python install "$UV_PYTHON"
           uv venv
           # shellcheck disable=SC2086
           uv sync --locked $DOCS_SYNC_ARGS
+          unset GH_TOKEN
           uv run --no-sync mkdocs build --strict --clean
