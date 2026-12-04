@@ -131,15 +131,22 @@ def _load_check_release_action() -> dict[str, Any]:
 def test_every_release_checks_the_distributions_ci_built_against_its_tag() -> None:
     """A release or a PyPI run checks the version first; a TestPyPI trial may run from any ref."""
     check = _jobs()["check-release"]
-    download = next(
-        step
-        for step in check["steps"]
-        if str(step.get("uses", "")).startswith("actions/download-artifact@")
+    steps = check["steps"]
+    checkout_idx = next(
+        idx
+        for idx, step in enumerate(steps)
+        if str(step.get("uses", "")).startswith("actions/checkout@")
     )
-    verify = next(
-        step for step in check["steps"] if step.get("name") == "The version matches the tag"
+    download = next(
+        step for step in steps if str(step.get("uses", "")).startswith("actions/download-artifact@")
+    )
+    verify_idx, verify = next(
+        (idx, step)
+        for idx, step in enumerate(steps)
+        if step.get("name") == "The version matches the tag"
     )
 
+    assert checkout_idx < verify_idx, "local composite action requires checkout first"
     assert check["needs"] == "validate"
     assert check["if"] == (
         "github.event_name == 'release' || github.event.inputs.target == 'pypi' || "
