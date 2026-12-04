@@ -3,8 +3,8 @@
 Two rules, both about runner time. A merge onto an unmoved ``main``, squash or rebase, carries the
 tree its pull request already tested, so the jobs that would repeat it stand down when every check
 of that pull request succeeded (the ``already-tested`` action). macOS runners are scarce and slow:
-no macOS job runs on a push or a pull request; ``macos.yml`` runs nightly when ``main`` has moved,
-on demand, and on the release commit before its tag (RELEASING.md).
+no macOS job runs on a push, a pull request, or a release cut; ``macos.yml`` runs nightly when
+``main`` has moved and on manual dispatch.
 """
 
 from __future__ import annotations
@@ -132,11 +132,11 @@ def test_a_quiet_night_runs_no_macos_job() -> None:
         assert job.get("if") == "needs.main_moved.outputs.unchanged != 'true'", name
 
 
-def test_the_release_checklist_runs_macos_before_the_tag() -> None:
+def test_the_release_checklist_keeps_macos_out_of_the_release_path() -> None:
     releasing = (ROOT / "RELEASING.md").read_text()
 
-    assert "gh workflow run macos.yml" in releasing
-    assert releasing.index("gh workflow run macos.yml") < releasing.index("git tag -a")
+    assert "gh workflow run macos.yml" not in releasing
+    assert "macos.yml" in releasing
 
 
 @pytest.mark.parametrize("name", GATED_WORKFLOWS)
