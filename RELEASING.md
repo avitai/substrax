@@ -43,15 +43,10 @@ Publishing an existing GitHub Release also runs the PyPI upload path.
    gh pr merge --rebase   # once `required` has passed
    ```
 
-6. Run the macOS workflow on the release commit and wait for it to pass. No push or pull request
-   runs on macOS, so this is the release's macOS check.
+   macOS tests run separately on the nightly schedule (`macos.yml`, 04:00 UTC when `main` moves)
+   and on manual dispatch, rather than blocking each release cut.
 
-   ```bash
-   gh workflow run macos.yml --ref main
-   gh run watch --exit-status "$(gh run list --workflow macos.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
-   ```
-
-7. Create and push an annotated tag on the release commit `main` holds. A rebase merge gives
+6. Create and push an annotated tag on the release commit `main` holds. A rebase merge gives
    the release commit a new SHA, so the tag is made on `main` after a fast-forward pull, and only
    the tag is pushed: `main` itself changes only through pull requests.
 
@@ -63,7 +58,7 @@ Publishing an existing GitHub Release also runs the PyPI upload path.
    git push origin vX.Y.Z
    ```
 
-8. Run `Publish to PyPI` from the tag, with `target=github-release` and `version_tag=vX.Y.Z`:
+7. Run `Publish to PyPI` from the tag, with `target=github-release` and `version_tag=vX.Y.Z`:
 
    ```bash
    gh workflow run publish.yml --ref vX.Y.Z -f target=github-release -f version_tag=vX.Y.Z

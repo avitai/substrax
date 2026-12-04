@@ -1,8 +1,8 @@
 name: macOS
 
-# macOS runners are scarce and slow, so no push or pull request runs on them. This workflow runs
-# the suite and the build on macOS nightly when main has moved, and on demand: RELEASING.md runs it
-# on the release commit before the tag.
+# macOS runners are scarce and slow, so no push, pull request, or release cut runs on them.
+# This workflow runs the suite and the build on macOS nightly when main has moved, and on manual
+# dispatch.
 on:
   schedule:
     - cron: "0 4 * * *" # 04:00 UTC
@@ -41,5 +41,5 @@ jobs:
     with:
       package: substrax
       pytest-args: tests/ -p randomly -v
-      import-modules: substrax substrax.devices substrax.mesh substrax.spmd substrax.checkpoint substrax.callbacks substrax.tracking
+      import-modules: substrax substrax.math substrax.devices substrax.mesh substrax.spmd substrax.checkpoint substrax.callbacks substrax.tracking
       os: macos-15
