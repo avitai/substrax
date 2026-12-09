@@ -7,6 +7,19 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.testing.accuracy.mixed_condition_number(fn, *inputs)`: Gohberg and Koltracht's (1993)
+  per-leaf infinity-norm mixed condition number `max(1, ‖|J_l(x)| |x|‖_∞ / ‖f_l(x)‖_∞)`, returning
+  a `float` for a single-array output or a matching pytree of `float` values for a container output,
+  evaluated via `jax.jacrev` and a dense `(y.size, x.size)` `float64` Jacobian in scoped `float64`
+  across every floating-point leaf of `*inputs` (refusing outputs downcast below `float64` with
+  `TypeError`, and refusing non-finite inputs, values, or reverse-mode Jacobians, all-zero output
+  trees, or zero-by-cancellation output leaves with `‖|J_l(x)| |x|‖_∞ > 0` with `ValueError`, while
+  assigning `1.0` to an all-zero output leaf beside non-zero leaves when `‖|J_l(x)| |x|‖_∞ == 0`),
+  pairing directly with per-leaf `forward_error_ratio` and `assert_forward_error` without input- or
+  output-scale inflation or dilution.
+
 ### Fixed
 
 - **Breaking:** `substrax.testing.accuracy.forward_error_ratio` and `assert_forward_error` now
