@@ -25,6 +25,7 @@ The checks run on the host after the computation; nothing here is traced.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Final
 
@@ -35,6 +36,17 @@ import numpy as np
 from numpy.typing import DTypeLike
 
 from substrax.typing import PyTree
+
+
+__all__ = [
+    "THRESHOLD",
+    "assert_backward_error",
+    "assert_forward_error",
+    "assert_ulp_against_reference",
+    "backward_error_ratio",
+    "forward_error_ratio",
+    "unit_roundoff",
+]
 
 
 THRESHOLD: Final = 30.0
@@ -81,14 +93,24 @@ def _flat(tree: PyTree) -> np.ndarray:
 
 
 def _working_dtype(tree: PyTree) -> np.dtype:
-    """The floating-point dtype a result was computed in, read before any widening.
+    """The floating-point dtype a result was computed in, verifying every leaf is floating-point.
 
     ``np.result_type``, not ``jnp.result_type``, for the same reason as :func:`_flat`.
     """
-    dtype = np.result_type(*[leaf.dtype for leaf in _host_leaves(tree)])
-    if not jnp.issubdtype(dtype, jnp.floating):
-        raise TypeError(f"an accuracy ratio needs a floating-point result, got {dtype}")
-    return dtype
+    leaves = _host_leaves(tree)
+    for leaf in leaves:
+        if not jnp.issubdtype(leaf.dtype, jnp.floating):
+            raise TypeError(f"an accuracy ratio needs floating-point leaves, got {leaf.dtype}")
+    return np.result_type(*[leaf.dtype for leaf in leaves])
+
+
+def _scaled_l1_norm(vector: np.ndarray) -> tuple[float, int]:
+    """Return ``(‖ldexp(vector, -exp)‖₁, exp)`` so 1-norms near ``1e308`` never overflow."""
+    max_abs = float(np.max(np.abs(vector)))
+    if max_abs == 0.0:
+        return 0.0, 0
+    _, exp = math.frexp(max_abs)
+    return float(np.sum(np.abs(np.ldexp(vector, -exp)))), exp
 
 
 def backward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
@@ -102,27 +124,50 @@ def backward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
 
     Args:
         apply_a: The operator, applied to ``x``'s structure and returning ``b``'s.
-        x: The computed solution, a pytree of arrays.
+        x: The computed solution, a pytree of floating-point arrays.
         b: The right-hand side, with the structure ``apply_a`` returns.
         norm_a: ``‖A‖₁``, from the test problem's construction or a dense norm. A matrix-free
             operator has no cheap norm, so the caller supplies it.
 
     Returns:
-        The ratio. A backward-stable solve gives a value of order one.
+        The ratio (``nan`` if ``x`` or ``apply_a(x)`` contains non-finite values, or ``inf`` if a
+        finite residual ratio overflows ``float64``). A backward-stable solve gives a value of order
+        one.
 
     Raises:
-        ValueError: If ``norm_a`` is not positive or ``x`` is zero.
-        TypeError: If ``x`` is not floating-point.
+        ValueError: If ``norm_a`` is not finite and positive, ``b`` is not finite, or ``x`` is zero.
+        TypeError: If any leaf of ``x`` is not floating-point.
     """
-    if not norm_a > 0.0:
-        raise ValueError(f"norm_a must be positive, got {norm_a}")
+    if not math.isfinite(norm_a) or not norm_a > 0.0:
+        raise ValueError(f"norm_a must be finite and positive, got {norm_a}")
     unit = unit_roundoff(_working_dtype(x))
     x_vector = _flat(x).astype(np.float64)
-    residual = _flat(b).astype(np.float64) - _flat(apply_a(x)).astype(np.float64)
-    x_norm = float(np.linalg.norm(x_vector, 1))
-    if x_norm == 0.0:
+    b_vector = _flat(b).astype(np.float64)
+    if not np.all(np.isfinite(b_vector)):
+        raise ValueError("the backward error requires a finite right-hand side")
+    if not np.all(np.isfinite(x_vector)):
+        return float("nan")
+    ax_vector = _flat(apply_a(x)).astype(np.float64)
+    if not np.all(np.isfinite(ax_vector)):
+        return float("nan")
+    x_mant_l1, exp_x = _scaled_l1_norm(x_vector)
+    if x_mant_l1 == 0.0:
         raise ValueError("the backward error is undefined for a zero solution")
-    return float(np.linalg.norm(residual, 1)) / (norm_a * x_norm * unit)
+    max_ba = max(float(np.max(np.abs(b_vector))), float(np.max(np.abs(ax_vector))))
+    if max_ba == 0.0:
+        return 0.0
+    _, exp_r = math.frexp(max_ba)
+    res_scaled = np.ldexp(b_vector, -exp_r) - np.ldexp(ax_vector, -exp_r)
+    res_mant_l1, exp_res = _scaled_l1_norm(res_scaled)
+    if res_mant_l1 == 0.0:
+        return 0.0
+    mant_a, exp_a = math.frexp(norm_a)
+    mant_u, exp_u = math.frexp(unit)
+    mant_ratio = ((res_mant_l1 / mant_a) / x_mant_l1) / mant_u
+    try:
+        return math.ldexp(mant_ratio, (exp_r + exp_res) - (exp_x + exp_a + exp_u))
+    except OverflowError:
+        return float("inf")
 
 
 def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
@@ -131,23 +176,26 @@ def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
     """Return ``‖x - x_ref‖₁ / (κ ‖x_ref‖₁ u)``, LAPACK ``dget04``'s ratio with ``κ = 1/RCOND``.
 
     Args:
-        x: The computed result, a pytree of arrays in its working precision.
+        x: The computed result, a pytree of floating-point arrays in its working precision.
         x_ref: The exact or higher-precision solution, with the same structure.
         condition: The problem's condition number ``κ ≥ 1``, known from its construction. A
             condition computed in floating point can round to just below 1, for example a
-            sum's ``Σ‖tᵢ‖ / ‖Σ tᵢ‖`` with one dominant term. Clamp it with ``max(1.0, κ)`` only
+            sum's ``Σ|tᵢ| / |Σ tᵢ|`` with one dominant term. Clamp it with ``max(1.0, κ)`` only
             after checking that the shortfall is that small: a value well below 1 means ``κ``
             was computed wrongly, and the clamp would hide it.
 
     Returns:
-        The ratio. A result at the dtype's limit for the problem gives a value of order one.
+        The ratio (``nan`` if ``x`` contains non-finite values, or ``inf`` if a finite error ratio
+        overflows ``float64``). A result at the dtype's limit for the problem gives a value of order
+        one.
 
     Raises:
-        ValueError: If ``condition < 1``, the reference is zero, or the shapes differ.
-        TypeError: If ``x`` is not floating-point.
+        ValueError: If ``condition`` is not finite or ``< 1``, the reference is not finite or is
+            zero, or the shapes differ.
+        TypeError: If any leaf of ``x`` is not floating-point.
     """
-    if not condition >= 1.0:
-        raise ValueError(f"a condition number is at least 1, got {condition}")
+    if not math.isfinite(condition) or not condition >= 1.0:
+        raise ValueError(f"a condition number must be finite and at least 1, got {condition}")
     unit = unit_roundoff(_working_dtype(x))
     x_vector = _flat(x).astype(np.float64)
     ref_vector = _flat(x_ref).astype(np.float64)
@@ -155,20 +203,46 @@ def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
         raise ValueError(
             f"result and reference differ in size: {x_vector.shape} and {ref_vector.shape}"
         )
-    ref_norm = float(np.linalg.norm(ref_vector, 1))
-    if ref_norm == 0.0:
+    if not np.all(np.isfinite(ref_vector)):
+        raise ValueError("the forward error requires a finite reference")
+    ref_mant_l1, exp_ref = _scaled_l1_norm(ref_vector)
+    if ref_mant_l1 == 0.0:
         raise ValueError(
             "the relative forward error is undefined for a zero reference; bound the absolute "
             "error by the problem's scale instead"
         )
-    return float(np.linalg.norm(x_vector - ref_vector, 1)) / (condition * ref_norm * unit)
+    if not np.all(np.isfinite(x_vector)):
+        return float("nan")
+    max_xr = max(float(np.max(np.abs(x_vector))), float(np.max(np.abs(ref_vector))))
+    _, exp_max = math.frexp(max_xr)
+    diff_scaled = np.ldexp(x_vector, -exp_max) - np.ldexp(ref_vector, -exp_max)
+    diff_mant_l1, exp_diff = _scaled_l1_norm(diff_scaled)
+    if diff_mant_l1 == 0.0:
+        return 0.0
+    mant_ratio = diff_mant_l1 / (condition * ref_mant_l1 * unit)
+    try:
+        return math.ldexp(mant_ratio, (exp_max + exp_diff) - exp_ref)
+    except OverflowError:
+        return float("inf")
 
 
-def _refusal(kind: str, what: str, ratio: float, threshold: float, unit: float, extra: str) -> str:
-    """The message for a ratio at or above its threshold."""
+def _refusal(
+    kind: str, what: str, ratio: float, threshold: float, unit_text: str, extra: str
+) -> str:
+    """The message for a non-finite ratio, an overflowed ratio, or one reaching its threshold."""
+    if math.isnan(ratio):
+        return (
+            f"{what}: {kind} is not finite ({ratio}) because the computed result contains "
+            f"non-finite values (u = {unit_text}{extra})."
+        )
+    if math.isinf(ratio):
+        return (
+            f"{what}: {kind} overflowed float64 ({ratio}), above the threshold {threshold:g} "
+            f"(u = {unit_text}{extra})."
+        )
     return (
         f"{what}: {kind} is {ratio:.3g} in its units, above the threshold {threshold:g} "
-        f"(u = {unit:.3g}{extra}). The threshold is LAPACK's THRESH; a larger ratio means the "
+        f"(u = {unit_text}{extra}). The threshold is LAPACK's THRESH; a larger ratio means the "
         "result is less accurate than its dtype allows for this problem."
     )
 
@@ -193,12 +267,12 @@ def assert_backward_error(
         threshold: The acceptance threshold; LAPACK's by default.
 
     Raises:
-        AssertionError: If the ratio reaches ``threshold``.
+        AssertionError: If the ratio is non-finite or reaches ``threshold``.
     """
     ratio = backward_error_ratio(apply_a, x, b, norm_a=norm_a)
-    if ratio >= threshold:
-        unit = unit_roundoff(_working_dtype(x))
-        raise AssertionError(_refusal("backward error", what, ratio, threshold, unit, ""))
+    if not ratio < threshold:
+        unit_text = f"{unit_roundoff(_working_dtype(x)):.3g}"
+        raise AssertionError(_refusal("backward error", what, ratio, threshold, unit_text, ""))
 
 
 def assert_forward_error(
@@ -219,13 +293,13 @@ def assert_forward_error(
         threshold: The acceptance threshold; LAPACK's by default.
 
     Raises:
-        AssertionError: If the ratio reaches ``threshold``.
+        AssertionError: If the ratio is non-finite or reaches ``threshold``.
     """
     ratio = forward_error_ratio(x, x_ref, condition=condition)
-    if ratio >= threshold:
-        unit = unit_roundoff(_working_dtype(x))
+    if not ratio < threshold:
+        unit_text = f"{unit_roundoff(_working_dtype(x)):.3g}"
         extra = f", condition {condition:g}"
-        raise AssertionError(_refusal("forward error", what, ratio, threshold, unit, extra))
+        raise AssertionError(_refusal("forward error", what, ratio, threshold, unit_text, extra))
 
 
 def assert_ulp_against_reference(x: PyTree, reference: PyTree, *, max_ulp: int, what: str) -> None:
@@ -233,7 +307,9 @@ def assert_ulp_against_reference(x: PyTree, reference: PyTree, *, max_ulp: int, 
 
     The reference is rounded once to each leaf's dtype, an error of at most half a unit, before
     ``chex.assert_trees_all_close_ulp`` counts the units, so the count is in the result's units and
-    not in the reference's.
+    not in the reference's. When a wider finite reference overflows the target dtype (for example
+    ``1e39`` in ``float32``), ``±inf`` is the IEEE-754 rounded target value and compares at ``0``
+    ULP, matching ``numpy.testing.assert_array_max_ulp``.
 
     Args:
         x: The computed result, a pytree of floating-point arrays.
@@ -242,11 +318,18 @@ def assert_ulp_against_reference(x: PyTree, reference: PyTree, *, max_ulp: int, 
         what: Name of the checked result, for the message.
 
     Raises:
-        AssertionError: If any element is farther than ``max_ulp``.
+        ValueError: If ``reference`` contains ``NaN`` values.
+        AssertionError: If ``x`` contains ``NaN`` values or any element is farther than
+            ``max_ulp`` (including non-matching infinities).
     """
-    rounded = jax.tree.map(
-        lambda leaf, ref: np.asarray(ref, dtype=np.asarray(leaf).dtype), x, reference
-    )
+    if np.any(np.isnan(_flat(reference))):
+        raise ValueError("the ULP comparison requires a non-NaN reference")
+    if np.any(np.isnan(_flat(x))):
+        raise AssertionError(f"{what}: result contains NaN values")
+    with np.errstate(over="ignore"):
+        rounded = jax.tree.map(
+            lambda leaf, ref: np.asarray(ref, dtype=np.asarray(leaf).dtype), x, reference
+        )
     try:
         chex.assert_trees_all_close_ulp(x, rounded, maxulp=max_ulp)
     except AssertionError as error:
