@@ -7,6 +7,22 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Breaking:** `substrax.testing.accuracy`: `assert_forward_error` and `assert_backward_error` now
+  reject non-finite error ratios (`not ratio < threshold`), distinguishing non-finite computed
+  results (`nan`) from finite `float64` ratio overflow (`inf`) without emitting `ldexp` overflow
+  warnings; `backward_error_ratio` and `forward_error_ratio` return `nan` on non-finite `x` or
+  `apply_a(x)` (exposing a previously silent `NaN` Jacobian at a dual-degenerate LP kink in `opifex`
+  `origin/main@914e4d82` `tests/solvers/test_qp.py::test_near_bound_interior_and_degenerate_lp_polish_and_ad`,
+  updated in the same release wave) and decompose `norm_a`, `condition`, reference norms, and
+  `unit_roundoff` via `math.frexp` so operator and operand scales from `1e-300` up to `1e308`
+  neither underflow nor overflow intermediate products; leaf validation enforces floating-point
+  dtypes on every leaf (refusing mixed int/bool + float pytrees with `TypeError`) and refuses
+  non-finite references, right-hand sides, `condition`, and `norm_a` with `ValueError`; and
+  `assert_ulp_against_reference` refuses `NaN` references with `ValueError` and `NaN` results with
+  `AssertionError` while accepting IEEE-754 overflow-to-infinity and equal infinities at `0` ULP.
+
 ## [0.1.44] - 2026-12-03
 
 ### Added
