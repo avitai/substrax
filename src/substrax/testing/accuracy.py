@@ -8,12 +8,13 @@ These are LAPACK's test ratios (``TESTING/LIN`` in Reference-LAPACK):
 * :func:`backward_error_ratio` is ``dget02``'s
   ``‖b - A x‖₁ / (‖A‖₁ ‖x‖₁ u)``, the normwise backward error of a solve in units of ``u``. It needs
   no exact solution.
-* :func:`forward_error_ratio` is ``dget04``'s ``‖x - x_ref‖₁ / (κ ‖x_ref‖₁ u)``, the forward error
-  against a solution known exactly or computed at higher precision, in units of ``κ u``, with the
-  condition number ``κ`` known from how the test problem was built.
+* :func:`forward_error_ratio` is ``dget04``'s per-leaf infinity-norm ratio
+  ``max_l ‖x_l - x_ref_l‖_∞ / (κ_l ‖x_ref_l‖_∞ u_l)``, the worst-case normwise forward error across
+  output leaves against a solution known exactly or computed at higher precision, in units of each
+  leaf's ``κ_l u_l``, with the condition number ``κ_l`` known from how the test problem was built.
 
-Both are compared with :data:`THRESHOLD`, LAPACK's ``THRESH``. As in LAPACK, ``u`` is half the
-machine epsilon (``INSTALL/dlamch.f``: ``EPS = EPSILON(ZERO) * 0.5``).
+Both ratios are compared with :data:`THRESHOLD`, LAPACK's ``THRESH``. As in LAPACK, ``u`` is half
+the machine epsilon (``INSTALL/dlamch.f``: ``EPS = EPSILON(ZERO) * 0.5``).
 
 :func:`assert_ulp_against_reference` compares a result with a wider reference in units in the last
 place of the result. ``chex.assert_trees_all_close_ulp`` alone does not: it compares in the common
@@ -170,60 +171,164 @@ def backward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
         return float("inf")
 
 
-def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
-    x: PyTree, x_ref: PyTree, *, condition: float
-) -> float:
-    """Return ``‖x - x_ref‖₁ / (κ ‖x_ref‖₁ u)``, LAPACK ``dget04``'s ratio with ``κ = 1/RCOND``.
+def _validate_condition_scalar(value: object) -> float:
+    """Validate one scalar condition number ``κ ≥ 1`` and return it as a ``float``."""
+    if isinstance(value, bool):
+        raise TypeError("a condition number must be a real number, got bool")
+    arr = np.asarray(value)
+    if arr.ndim != 0 or not (
+        np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+    ):
+        raise TypeError(f"a condition number leaf must be a real scalar, got {type(value)}")
+    scalar = float(arr)
+    if not math.isfinite(scalar) or not scalar >= 1.0:
+        raise ValueError(f"a condition number must be finite and at least 1, got {scalar}")
+    return scalar
 
-    Args:
-        x: The computed result, a pytree of floating-point arrays in its working precision.
-        x_ref: The exact or higher-precision solution, with the same structure.
-        condition: The problem's condition number ``κ ≥ 1``, known from its construction. A
-            condition computed in floating point can round to just below 1, for example a
-            sum's ``Σ|tᵢ| / |Σ tᵢ|`` with one dominant term. Clamp it with ``max(1.0, κ)`` only
-            after checking that the shortfall is that small: a value well below 1 means ``κ``
-            was computed wrongly, and the clamp would hide it.
 
-    Returns:
-        The ratio (``nan`` if ``x`` contains non-finite values, or ``inf`` if a finite error ratio
-        overflows ``float64``). A result at the dtype's limit for the problem gives a value of order
-        one.
-
-    Raises:
-        ValueError: If ``condition`` is not finite or ``< 1``, the reference is not finite or is
-            zero, or the shapes differ.
-        TypeError: If any leaf of ``x`` is not floating-point.
-    """
-    if not math.isfinite(condition) or not condition >= 1.0:
-        raise ValueError(f"a condition number must be finite and at least 1, got {condition}")
-    unit = unit_roundoff(_working_dtype(x))
-    x_vector = _flat(x).astype(np.float64)
-    ref_vector = _flat(x_ref).astype(np.float64)
-    if x_vector.shape != ref_vector.shape:
+def _resolve_leaf_conditions(
+    condition: float | PyTree,
+    treedef: object,
+    num_leaves: int,
+) -> list[float]:
+    """Resolve a scalar or pytree ``condition`` into one validated ``float`` per leaf."""
+    if isinstance(condition, int | float | np.number) or (
+        isinstance(condition, jax.Array | np.ndarray) and np.asarray(condition).ndim == 0
+    ):
+        return [_validate_condition_scalar(condition)] * num_leaves
+    cond_leaves, cond_treedef = jax.tree.flatten(condition)
+    if cond_treedef != treedef:
         raise ValueError(
-            f"result and reference differ in size: {x_vector.shape} and {ref_vector.shape}"
+            f"condition pytree structure {cond_treedef} does not match result structure {treedef}"
         )
-    if not np.all(np.isfinite(ref_vector)):
+    return [_validate_condition_scalar(leaf) for leaf in cond_leaves]
+
+
+def _validate_forward_leaf_pair(lx: np.ndarray, lref: np.ndarray) -> np.ndarray:
+    """Validate one ``(result, reference)`` leaf pair and return ``lref`` cast to ``float64``."""
+    if not jnp.issubdtype(lx.dtype, jnp.floating):
+        raise TypeError(f"an accuracy ratio needs floating-point leaves, got {lx.dtype}")
+    if lx.shape != lref.shape:
+        raise ValueError(f"result and reference differ in shape: {lx.shape} and {lref.shape}")
+    if lref.size == 0:
+        raise ValueError("an accuracy ratio needs non-empty array leaves, got a zero-size leaf")
+    lref_64 = lref.astype(np.float64)
+    if not np.all(np.isfinite(lref_64)):
         raise ValueError("the forward error requires a finite reference")
-    ref_mant_l1, exp_ref = _scaled_l1_norm(ref_vector)
-    if ref_mant_l1 == 0.0:
+    return lref_64
+
+
+def _validate_forward_leaves(
+    x_leaves: list[object],
+    ref_leaves: list[object],
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Validate per-leaf dtypes, shapes, finiteness, and non-zero total reference norm."""
+    host_x = [np.asarray(leaf) for leaf in x_leaves]
+    host_ref = [np.asarray(leaf) for leaf in ref_leaves]
+    ref_64_leaves = [
+        _validate_forward_leaf_pair(lx, lref) for lx, lref in zip(host_x, host_ref, strict=True)
+    ]
+    if not any(float(np.max(np.abs(lref_64))) > 0.0 for lref_64 in ref_64_leaves):
         raise ValueError(
-            "the relative forward error is undefined for a zero reference; bound the absolute "
-            "error by the problem's scale instead"
+            "the relative forward error is undefined when every reference leaf is zero; bound "
+            "the absolute error by the problem's scale instead"
         )
-    if not np.all(np.isfinite(x_vector)):
-        return float("nan")
-    max_xr = max(float(np.max(np.abs(x_vector))), float(np.max(np.abs(ref_vector))))
-    _, exp_max = math.frexp(max_xr)
-    diff_scaled = np.ldexp(x_vector, -exp_max) - np.ldexp(ref_vector, -exp_max)
-    diff_mant_l1, exp_diff = _scaled_l1_norm(diff_scaled)
-    if diff_mant_l1 == 0.0:
+    return host_x, ref_64_leaves
+
+
+def _leaf_forward_ratio(lx: np.ndarray, lref_64: np.ndarray, cond: float) -> float:
+    """Compute ``‖lx - lref‖_∞ / (cond ‖lref‖_∞ u_leaf)`` without intermediate overflow."""
+    unit = unit_roundoff(lx.dtype)
+    lx_64 = lx.astype(np.float64)
+    ref_norm = float(np.max(np.abs(lref_64)))
+    x_norm = float(np.max(np.abs(lx_64)))
+    if ref_norm == 0.0:
+        return 0.0 if x_norm == 0.0 else 1.0 / unit
+    _, exp_max = math.frexp(max(x_norm, ref_norm))
+    diff_scaled = float(np.max(np.abs(np.ldexp(lx_64, -exp_max) - np.ldexp(lref_64, -exp_max))))
+    if diff_scaled == 0.0:
         return 0.0
-    mant_ratio = diff_mant_l1 / (condition * ref_mant_l1 * unit)
+    mant_ref, exp_ref = math.frexp(ref_norm)
+    mant_c, exp_c = math.frexp(cond)
+    mant_u, exp_u = math.frexp(unit)
+    mant_ratio = ((diff_scaled / mant_ref) / mant_c) / mant_u
     try:
-        return math.ldexp(mant_ratio, (exp_max + exp_diff) - exp_ref)
+        return math.ldexp(mant_ratio, exp_max - (exp_ref + exp_c + exp_u))
     except OverflowError:
         return float("inf")
+
+
+def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _validate_forward_leaves
+    x: PyTree, x_ref: PyTree, *, condition: float | PyTree
+) -> float:
+    """Return ``max_l ‖x_l - x_ref_l‖_∞ / (κ_l ‖x_ref_l‖_∞ u_l)``, LAPACK ``dget04``'s ratio.
+
+    Adapts Reference-LAPACK ``TESTING/LIN/dget04.f`` (lines 147-172) from multiple right-hand-side
+    columns to pytree leaves (with ``κ_l = 1 / RCOND``):
+
+    * **Across pytree leaves:** evaluates each leaf independently using that leaf's own
+      :func:`unit_roundoff` ``u_l`` and condition ``κ_l``, then takes the maximum across leaves so
+      a large-magnitude leaf never masks a small-magnitude leaf and a ``float32`` leaf beside a
+      ``float64`` leaf is judged at ``float32`` roundoff. An all-zero reference leaf beside at least
+      one non-zero reference leaf contributes ``0.0`` when ``x_l`` is identically zero and
+      ``1 / u_l`` otherwise (``dget04.f``, lines 162-166); a reference pytree where every leaf is
+      zero is refused with ``ValueError``.
+    * **Within one array leaf:** scores the entire leaf (regardless of array rank, including 2-D
+      matrices and higher-rank tensors, without splitting 2-D columns) as one infinity-norm block
+      ``‖x_l - x_ref_l‖_∞ / ‖x_ref_l‖_∞`` paired with one scalar ``κ_l``. A single bad element is
+      not averaged down by the leaf's length, while entries or columns within the same leaf that are
+      much smaller than ``‖x_ref_l‖_∞`` are measured relative to ``‖x_ref_l‖_∞`` (place quantities
+      of disparate scales in separate pytree leaves when each requires its own relative scale).
+
+    Args:
+        x: The computed result, a pytree of floating-point arrays in their working precision.
+        x_ref: The exact or higher-precision solution, with the same pytree container structure and
+            per-leaf shapes.
+        condition: Either a scalar condition number ``κ ≥ 1`` broadcast across all leaves, or a
+            pytree of scalar condition numbers ``κ_l ≥ 1`` matching ``x``'s structure.
+            For an invertible linear system
+            ``κ(A) = ‖A‖ ‖A⁻¹‖ ≥ 1``, a computed value can fall slightly below ``1`` only by
+            rounding (whereas a value well below ``1`` indicates an error in computing ``κ(A)``);
+            for a general nonlinear or constant map ``f(x)``, the differential sensitivity can
+            legitimately lie in ``[0, 1)``, and differential bounds floor ``κ`` at ``1.0``
+            because rounding the output itself contributes ``O(u)`` error.
+
+    Returns:
+        The maximum per-leaf ratio (``nan`` if any leaf of ``x`` contains non-finite values, or
+        ``inf`` if a finite error ratio overflows ``float64``). A result at the dtype's limit for
+        the problem gives a value of order one.
+
+    Raises:
+        ValueError: If any ``condition`` is not finite or ``< 1``, pytree container structures or
+            leaf shapes differ, any leaf is empty, any reference leaf is not finite, or every
+            reference leaf is zero.
+        TypeError: If any leaf of ``x`` is not floating-point or ``condition`` is not numeric.
+    """
+    x_leaves, x_treedef = jax.tree.flatten(x)
+    ref_leaves, ref_treedef = jax.tree.flatten(x_ref)
+    if not x_leaves or not ref_leaves:
+        raise ValueError("an accuracy ratio needs at least one array, got an empty pytree")
+    if x_treedef != ref_treedef:
+        raise ValueError(
+            f"result and reference differ in pytree structure: {x_treedef} and {ref_treedef}"
+        )
+    conds = _resolve_leaf_conditions(condition, x_treedef, len(x_leaves))
+    host_x, ref_64_leaves = _validate_forward_leaves(x_leaves, ref_leaves)
+    for lx in host_x:
+        if not np.all(np.isfinite(lx)):
+            return float("nan")
+    return max(
+        _leaf_forward_ratio(lx, lref_64, cond)
+        for lx, lref_64, cond in zip(host_x, ref_64_leaves, conds, strict=True)
+    )
+
+
+def _format_range(values: list[float], fmt: str) -> str:
+    """Format one value or a ``min..max`` span when leaves carry distinct values."""
+    low, high = min(values), max(values)
+    if low == high:
+        return format(low, fmt)
+    return f"{format(low, fmt)}..{format(high, fmt)}"
 
 
 def _refusal(
@@ -279,7 +384,7 @@ def assert_forward_error(
     x: PyTree,
     x_ref: PyTree,
     *,
-    condition: float,
+    condition: float | PyTree,
     what: str,
     threshold: float = THRESHOLD,
 ) -> None:
@@ -288,7 +393,7 @@ def assert_forward_error(
     Args:
         x: The computed result.
         x_ref: The exact or higher-precision solution.
-        condition: The problem's condition number.
+        condition: Scalar or per-leaf condition number matching ``x``.
         what: Name of the checked result, for the message.
         threshold: The acceptance threshold; LAPACK's by default.
 
@@ -297,8 +402,11 @@ def assert_forward_error(
     """
     ratio = forward_error_ratio(x, x_ref, condition=condition)
     if not ratio < threshold:
-        unit_text = f"{unit_roundoff(_working_dtype(x)):.3g}"
-        extra = f", condition {condition:g}"
+        x_leaves, x_treedef = jax.tree.flatten(x)
+        units = [unit_roundoff(np.asarray(leaf).dtype) for leaf in x_leaves]
+        conds = _resolve_leaf_conditions(condition, x_treedef, len(x_leaves))
+        unit_text = _format_range(units, ".3g")
+        extra = f", condition {_format_range(conds, 'g')}"
         raise AssertionError(_refusal("forward error", what, ratio, threshold, unit_text, extra))
 
 

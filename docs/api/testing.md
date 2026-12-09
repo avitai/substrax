@@ -228,11 +228,15 @@ assert_ulp_against_reference(y32, y_exact, max_ulp=1, what="kernel value")
 ```
 
 `backward_error_ratio` is LAPACK `dget02`'s `‖b − A x‖₁ / (‖A‖₁ ‖x‖₁ u)` and needs no exact
-solution. `forward_error_ratio` is `dget04`'s `‖x − x_ref‖₁ / (κ ‖x_ref‖₁ u)`, against a solution
-known exactly or computed at higher precision, with `κ` known from how the test problem was built,
-never read back from the result. Both are compared with `THRESHOLD`, LAPACK's `THRESH` of 30, one
-value for every check. `u` is half the machine epsilon (`unit_roundoff`), as in LAPACK's
-`dlamch`.
+solution. `forward_error_ratio` adapts `dget04` from multiple right-hand-side columns to pytree
+leaves, computing `max_l ‖x_l − x_ref_l‖_∞ / (κ_l ‖x_ref_l‖_∞ u_l)` across leaves against a
+solution known exactly or computed at higher precision: each leaf (regardless of array rank,
+including 2-D matrices) is scored as one infinity-norm block using its own `unit_roundoff` and `κ_l`
+known from how the test problem was built (never read back from the result) so a large-scale leaf
+never masks a small-scale leaf, and an all-zero reference leaf beside non-zero leaves contributes
+`0.0` when matched identically and `1 / u_l` otherwise (`dget04.f`, lines 162-166). Both ratios are compared with `THRESHOLD`,
+LAPACK's `THRESH` of 30, one value for every check. `u` is half the machine epsilon
+(`unit_roundoff`), as in LAPACK's `dlamch`.
 
 `assert_ulp_against_reference` rounds the reference once to the result's dtype before counting
 units in the last place with `chex.assert_trees_all_close_ulp`. Without that rounding the count is

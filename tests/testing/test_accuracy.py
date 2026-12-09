@@ -87,11 +87,22 @@ def test_a_float32_solve_meets_its_forward_error_limit_and_a_worse_one_does_not(
     assert_forward_error(solution, exact, condition=condition, what="float32 solve")
 
     unit = unit_roundoff(np.float32)
-    direction = np.ones_like(exact) / np.linalg.norm(np.ones_like(exact), 1)
-    error = 100.0 * condition * unit * float(np.linalg.norm(exact, 1))
+    direction = np.ones_like(exact)
+    error = 100.0 * condition * unit * float(np.linalg.norm(exact, np.inf))
     worse = (exact + error * direction).astype(np.float32)
     with pytest.raises(AssertionError, match="forward error"):
         assert_forward_error(worse, exact, condition=condition, what="degraded solve")
+
+
+def test_forward_error_ratio_uses_dget04_infinity_norm_and_catches_one_bad_element() -> None:
+    reference = np.ones(10_000, dtype=np.float64)
+    one_bad = np.ones(10_000, dtype=np.float32)
+    one_bad[0] = np.float32(1.0 + 83_886.0 * float(np.spacing(np.float32(1.0))))
+
+    ratio = forward_error_ratio(one_bad, reference, condition=1.0)
+    assert ratio > 1.0e5
+    with pytest.raises(AssertionError, match="forward error"):
+        assert_forward_error(one_bad, reference, condition=1.0, what="single corrupted element")
 
 
 def test_a_ulp_comparison_against_a_wider_reference_counts_ulps_of_the_result() -> None:
@@ -190,7 +201,7 @@ def test_float64_operands_keep_their_precision_with_x64_off() -> None:
     assert not jax.config.read("jax_enable_x64")
     result = np.array([1.0 + 1e-12, 1.0])
     reference = np.array([1.0, 1.0])
-    expected = 1e-12 / (np.linalg.norm(reference, 1) * unit_roundoff(np.float64))
+    expected = 1e-12 / (np.linalg.norm(reference, np.inf) * unit_roundoff(np.float64))
     assert forward_error_ratio(result, reference, condition=1.0) == pytest.approx(
         expected, rel=1e-3
     )
@@ -289,6 +300,44 @@ def test_near_max_float64_norms_and_overflow_to_inf_ulp_behave_accurately() -> N
         )
 
 
+def test_forward_error_ratio_evaluates_each_leaf_at_its_own_scale_and_roundoff() -> None:
+    # A large leaf must not dilute a bad small leaf, and a float32 leaf beside a float64 leaf
+    # must be judged in float32's unit roundoff rather than float64's.
+    x_tree = {"big": np.float32(1.0e6), "small": np.float32(1.5)}
+    ref_tree = {"big": np.float64(1.0e6), "small": np.float64(1.0)}
+    solo_small = forward_error_ratio(x_tree["small"], ref_tree["small"], condition=1.0)
+    assert forward_error_ratio(x_tree, ref_tree, condition=1.0) == solo_small
+    assert solo_small > 1.0e6
+    with pytest.raises(AssertionError, match="forward error"):
+        assert_forward_error(x_tree, ref_tree, condition=1.0, what="diluted small leaf")
+
+    u32 = unit_roundoff(np.float32)
+    mixed_x = {
+        "f32": np.array([1.0 + 2.0 * u32], dtype=np.float32),
+        "f64": np.array([1.0], dtype=np.float64),
+    }
+    mixed_ref = {
+        "f32": np.array([1.0], dtype=np.float64),
+        "f64": np.array([1.0], dtype=np.float64),
+    }
+    assert forward_error_ratio(mixed_x, mixed_ref, condition=1.0) == 2.0
+    assert_forward_error(mixed_x, mixed_ref, condition=1.0, what="mixed float32 and float64 leaves")
+
+    # Separating disparate-scale columns into tuple leaves checks each column against its own norm.
+    col0_ref = np.full(4, 1.0e6, dtype=np.float64)
+    col1_ref = np.ones(4, dtype=np.float64)
+    col0_32 = col0_ref.astype(np.float32)
+    col1_32 = (col1_ref + 1.0e-3).astype(np.float32)
+    assert forward_error_ratio((col0_32, col1_32), (col0_ref, col1_ref), condition=1.0) > 1.0e3
+    with pytest.raises(AssertionError, match="forward error"):
+        assert_forward_error(
+            (col0_32, col1_32),
+            (col0_ref, col1_ref),
+            condition=1.0,
+            what="per-column tuple leaves",
+        )
+
+
 def test_finite_ratio_overflow_reports_overflow_rather_than_non_finite_values() -> None:
     huge_x = np.array([1.0e200], dtype=np.float64)
     tiny_ref = np.array([1.0e-200], dtype=np.float64)
@@ -311,6 +360,30 @@ def test_finite_ratio_overflow_reports_overflow_rather_than_non_finite_values() 
 
     # Zero RHS and zero operator image on a non-zero solution yield exact zero backward error.
     assert backward_error_ratio(np.zeros_like, np.ones(2), np.zeros(2), norm_a=1.0) == 0.0
+
+
+def test_structure_and_condition_mismatches_are_refused() -> None:
+    with pytest.raises(ValueError, match="pytree structure"):
+        forward_error_ratio({"a": np.ones(2)}, {"b": np.ones(2)}, condition=1.0)
+    with pytest.raises(ValueError, match="pytree structure"):
+        forward_error_ratio([np.ones(2)], (np.ones(2),), condition=1.0)
+    with pytest.raises(ValueError, match="differ in shape"):
+        forward_error_ratio(np.ones((3, 1)), np.ones(3), condition=1.0)
+    with pytest.raises(ValueError, match="condition pytree structure"):
+        forward_error_ratio({"a": np.ones(2)}, {"a": np.ones(2)}, condition={"b": 1.0})
+    with pytest.raises(TypeError, match="bool"):
+        forward_error_ratio(np.ones(2), np.ones(2), condition=True)
+    with pytest.raises(TypeError, match="real scalar"):
+        forward_error_ratio(np.ones(2), np.ones(2), condition=np.ones(2))
+    with pytest.raises(ValueError, match="zero-size leaf"):
+        forward_error_ratio(np.zeros(0), np.zeros(0), condition=1.0)
+    with pytest.raises(AssertionError, match=r"condition 1\.\.10"):
+        assert_forward_error(
+            {"a": np.float32(2.0), "b": np.float32(1.0)},
+            {"a": np.float64(1.0), "b": np.float64(1.0)},
+            condition={"a": 1.0, "b": 10.0},
+            what="ranged condition failure",
+        )
 
 
 @pytest.mark.parametrize(
@@ -395,3 +468,46 @@ def test_tiny_and_huge_operator_norms_do_not_underflow_or_overflow_backward_rati
     )
     assert math.isfinite(huge_a_ratio)
     assert huge_a_ratio >= THRESHOLD
+
+
+def test_partial_zero_leaves_follow_dget04_and_all_zero_trees_are_refused() -> None:
+    exact_tree = {
+        "w": np.ones(3, dtype=np.float64),
+        "b": np.zeros(2, dtype=np.float64),
+    }
+    computed_exact = {
+        "w": np.ones(3, dtype=np.float32),
+        "b": np.zeros(2, dtype=np.float32),
+    }
+    assert forward_error_ratio(computed_exact, exact_tree, condition=1.0) == 0.0
+    assert_forward_error(computed_exact, exact_tree, condition=1.0, what="zero bias leaf")
+
+    computed_nonzero_bias = {
+        "w": np.ones(3, dtype=np.float32),
+        "b": np.array([0.0, 1.0e-30], dtype=np.float32),
+    }
+    expected_zero_leaf_penalty = 1.0 / unit_roundoff(np.float32)
+    assert (
+        forward_error_ratio(computed_nonzero_bias, exact_tree, condition=5.0)
+        == expected_zero_leaf_penalty
+    )
+    with pytest.raises(AssertionError, match="above the threshold"):
+        assert_forward_error(
+            computed_nonzero_bias,
+            exact_tree,
+            condition=5.0,
+            what="perturbed zero bias leaf",
+        )
+
+    computed_nan_bias = {
+        "w": np.ones(3, dtype=np.float32),
+        "b": np.array([0.0, np.nan], dtype=np.float32),
+    }
+    assert math.isnan(forward_error_ratio(computed_nan_bias, exact_tree, condition=1.0))
+
+    with pytest.raises(ValueError, match="every reference leaf is zero"):
+        forward_error_ratio(
+            {"w": np.zeros(3, dtype=np.float32), "b": np.zeros(2, dtype=np.float32)},
+            {"w": np.zeros(3, dtype=np.float64), "b": np.zeros(2, dtype=np.float64)},
+            condition=1.0,
+        )

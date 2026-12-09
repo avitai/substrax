@@ -9,6 +9,37 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- **Breaking:** `substrax.testing.accuracy.forward_error_ratio` and `assert_forward_error` now
+  adapt Reference-LAPACK `dget04` (`TESTING/LIN/dget04.f`, lines 147-172) from multiple
+  right-hand-side columns to pytree leaves, computing `max_l ‖x_l - x_ref_l‖_∞ / (κ_l ‖x_ref_l‖_∞ u_l)`
+  rather than a flattened 1-norm sum ratio: each pytree leaf (regardless of array rank, including
+  2-D matrices without splitting 2-D columns) is scored as one infinity-norm vector block using its
+  own `unit_roundoff` and scalar or matching-pytree `condition`; result and reference must share
+  identical pytree container structure (`x_treedef == ref_treedef`, refusing `list` vs `tuple` or
+  key mismatches with `ValueError`) and per-leaf shapes (refusing `(3, 1)` vs `(3,)` with
+  `ValueError`); and an all-zero reference leaf beside non-zero leaves contributes `0.0` when the
+  result leaf is identically zero and `1 / u_l` otherwise (`dget04.f`, lines 162-166), raising
+  `ValueError` only when every reference leaf is zero. Measured blast radius across sibling
+  repositories declaring `substrax` on `origin/main` (and active pull-request branches where counts
+  differ): `potenfex` (`origin/main@7d51f8fa`: 63 forward calls, 39/39 tests pass, 0 shape/zero-leaf
+  refusals), `opifex` (`origin/main@914e4d82`: 52 forward calls;
+  `fix/multiscale-fno-and-continuity-loss@4fe5017d`: 57 forward calls; 0 norm verdict changes, while
+  83 1-norm `dget04` test comments require updating in the same release wave), `DiffChem`
+  (`origin/main@c4aa82c3`: 50 forward calls, 116/116 pass, 0 shape/zero-leaf refusals), `cellifex`
+  (`origin/main@4bd76953`: 44 forward, 2 backward calls, 125/125 pass), `calibrax`
+  (`origin/main@313bfaac`: 17 forward calls, 24/24 pass;
+  `fix/forecast-scores-x64-crps-and-sanitization@011524ee`: 44 forward calls, 45/45 pass with local
+  1-norm `_mixed_kappa_64` moving to `mixed_condition_number`; `feat/sinkhorn-plan@5dacb1bf`: 38
+  forward calls, where 1 row-marginal assertion in
+  `test_float32_gradient_is_invariant_to_loss_scale_and_unequal_masses_converge` shifts from `13.2`
+  to `38.75` and local 1-norm `_plan_mixed_kappa_64` moves to `mixed_condition_number`),
+  `fluctifex` (`origin/main@6a16fa5c`: 16 forward calls, 54/54 pass), `artifex`
+  (`origin/main@11a813a6`: 11 forward, 5 ULP calls; `feat/diffusion-flow-and-grpo-seams@e8d2a90a`:
+  30 forward, 5 ULP calls, 126/126 pass), `datarax` (`origin/main@1d8d0587`: 8 forward calls, 32/32
+  pass), and `DiffAV` (`origin/main@f55fdc10`: 0 calls;
+  `feat/ad-engine-remediation-and-decoupling@047a2b73`: 1 forward call); `DiffBio@f181dd57`,
+  `curifex@5ab2541d`, `receptifex@05309203`, `seismifex@c2188c61`, and `zymifex@d761b936` have 0
+  call sites.
 - **Breaking:** `substrax.testing.accuracy`: `assert_forward_error` and `assert_backward_error` now
   reject non-finite error ratios (`not ratio < threshold`), distinguishing non-finite computed
   results (`nan`) from finite `float64` ratio overflow (`inf`) without emitting `ldexp` overflow
