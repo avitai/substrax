@@ -19,7 +19,7 @@ Every primitive follows three invariants:
 import jax
 import jax.numpy as jnp
 
-from substrax.math import safe_atan2, safe_divide, safe_norm, scaled_norm
+from substrax.math import pow2_divisor, safe_atan2, safe_divide, safe_norm, scaled_norm
 
 zero = jnp.zeros(3)
 assert float(safe_norm(zero)) == 0.0
@@ -27,6 +27,7 @@ assert jnp.all(jax.grad(safe_norm)(zero) == 0.0)
 
 huge = jnp.array([1e30, 1e30, 0.0], dtype=jnp.float32)
 assert jnp.isfinite(scaled_norm(huge))
+assert float(pow2_divisor(jnp.float32(3.5))) == 2.0
 
 assert tuple(float(g) for g in jax.grad(safe_atan2, argnums=(0, 1))(0.0, 0.0)) == (0.0, 0.0)
 assert float(safe_divide(1.0, 0.0)) == 0.0

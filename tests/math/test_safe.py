@@ -12,6 +12,7 @@ from flax import nnx
 
 from substrax.math import (
     floor_at,
+    pow2_divisor,
     safe_arccos,
     safe_arcsin,
     safe_asinh,
@@ -67,7 +68,9 @@ def test_safe_root_and_sqrt_preserve_nan_and_domain_errors() -> None:
 
     mixed = safe_root(jnp.array([0.0, 4.0, jnp.nan, -4.0, 9.0]))
     np.testing.assert_array_equal(np.asarray(jnp.isnan(mixed)), [False, False, True, True, False])
-    np.testing.assert_allclose(np.asarray(mixed)[[0, 1, 4]], [0.0, 2.0, 3.0], rtol=1e-6)
+    np.testing.assert_array_equal(
+        np.asarray(mixed)[[0, 1, 4]], np.array([0.0, 2.0, 3.0], dtype=np.float32)
+    )
 
 
 def test_safe_sqrt_order_two_bit_exact_and_negative_zero_guarded() -> None:
@@ -82,12 +85,15 @@ def test_safe_sqrt_order_two_bit_exact_and_negative_zero_guarded() -> None:
     assert _bits(safe_sqrt(jnp.asarray(-0.0)))[()] == 0x0000_0000
     assert float(jax.grad(safe_sqrt)(jnp.asarray(-0.0))) == 0.0
     assert float(jax.grad(jax.grad(safe_sqrt))(jnp.asarray(0.0))) == 0.0
-    assert float(jax.grad(jax.grad(safe_sqrt))(jnp.asarray(4.0))) == pytest.approx(-0.03125)
+    assert float(jax.grad(jax.grad(safe_sqrt))(jnp.asarray(4.0))) == -0.03125
 
 
 def test_safe_root_traced_order_under_jit() -> None:
     traced = jax.jit(lambda x, order: safe_root(x, order=order))
-    np.testing.assert_allclose(np.asarray(traced(jnp.asarray(4.0), jnp.asarray(2.0))), 2.0)
+    np.testing.assert_array_equal(
+        np.asarray(traced(jnp.asarray(4.0), jnp.asarray(2.0))),
+        np.asarray(2.0, dtype=np.float32),
+    )
     np.testing.assert_allclose(
         np.asarray(traced(jnp.asarray(27.0), jnp.asarray(3.0))), 3.0, rtol=1e-6
     )
@@ -101,18 +107,22 @@ def test_safe_norm_and_scaled_norm_properties_and_hlo_counts() -> None:
 
     for fn in (safe_norm, scaled_norm):
         assert float(fn(zero)) == 0.0
-        np.testing.assert_allclose(np.asarray(jax.grad(fn)(zero)), [0.0, 0.0, 0.0])
+        np.testing.assert_array_equal(np.asarray(jax.grad(fn)(zero)), np.zeros(3, dtype=np.float32))
         assert not bool(jnp.any(jnp.isnan(jax.hessian(fn)(zero))))
         assert not bool(jnp.any(jnp.isnan(jax.hessian(fn)(unit))))
-        assert float(fn(unit)) == pytest.approx(5.0)
+        assert float(fn(unit)) == 5.0
         np.testing.assert_allclose(np.asarray(jax.grad(fn)(unit)), [0.6, 0.8, 0.0], rtol=1e-6)
         assert bool(jnp.isnan(fn(nan_v)))
         assert bool(jnp.any(jnp.isnan(jax.grad(fn)(nan_v))))
 
     # Axis and keepdims handling on 2D inputs, including integer promotion.
     mat = jnp.array([[3, 4], [0, 0]], dtype=jnp.int32)
-    np.testing.assert_allclose(np.asarray(safe_norm(mat, axis=-1)), [5.0, 0.0])
-    np.testing.assert_allclose(np.asarray(scaled_norm(mat, axis=-1)), [5.0, 0.0])
+    np.testing.assert_array_equal(
+        np.asarray(safe_norm(mat, axis=-1)), np.array([5.0, 0.0], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(scaled_norm(mat, axis=-1)), np.array([5.0, 0.0], dtype=np.float32)
+    )
     assert safe_norm(mat, axis=-1, keepdims=True).shape == (2, 1)
     assert scaled_norm(mat, axis=-1, keepdims=True).shape == (2, 1)
 
@@ -278,3 +288,100 @@ def test_flax_nnx_tree_mode_and_vmap_compatibility() -> None:
     mapped = jax.vmap(lambda row: safe_atan2(row[1], row[0]))(batch)
     assert mapped.shape == (2,)
     assert bool(jnp.all(jnp.isfinite(mapped)))
+
+
+def test_pow2_divisor_exact_radix2_truncation_stop_gradient_and_dtypes() -> None:
+    values = jnp.array(
+        [0.0, -0.0, 1.0, 1.9999999, 2.0, -3.75, 0.25, 0.375, jnp.nan, jnp.inf, -jnp.inf],
+        dtype=jnp.float32,
+    )
+    div = pow2_divisor(values)
+    np.testing.assert_array_equal(
+        np.asarray(div),
+        np.array([1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 0.25, 0.25, 1.0, 1.0, 1.0], dtype=np.float32),
+    )
+
+    # Subnormals floor at finfo.tiny (matching between eager and jit under XLA CPU DAZ/FTZ), and
+    # the top binade [2**127, finfo.max] caps at 1 / finfo.tiny == 2**126 so 1 / pow2_divisor(x)
+    # stays normal whether callers evaluate x / d or x * (1 / d).
+    tiny_f32 = float(jnp.finfo(jnp.float32).tiny)
+    subnormal = jnp.asarray(tiny_f32 * 0.125, dtype=jnp.float32)
+    assert float(pow2_divisor(subnormal)) == tiny_f32
+    np.testing.assert_array_equal(
+        np.asarray(pow2_divisor(subnormal)),
+        np.asarray(jax.jit(pow2_divisor)(subnormal)),
+    )
+    max_f32 = jnp.asarray(jnp.finfo(jnp.float32).max, dtype=jnp.float32)
+    assert float(pow2_divisor(max_f32)) == float(2.0**126)
+    assert float(jnp.float32(1.0) / pow2_divisor(max_f32)) == tiny_f32
+    np.testing.assert_array_equal(
+        np.asarray(max_f32 * (jnp.float32(1.0) / pow2_divisor(max_f32))),
+        np.asarray(max_f32 / pow2_divisor(max_f32)),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(jax.jit(lambda v: v * (jnp.float32(1.0) / pow2_divisor(v)))(max_f32)),
+        np.asarray(max_f32 / pow2_divisor(max_f32)),
+    )
+
+    # Dividing and multiplying back by an exact normal power of two preserves normal float32 bits,
+    # both element-wise and under broadcast division (where XLA lowers x / d[:, None] via 1 / d).
+    grid = _magnitude_grid()
+    div_grid = pow2_divisor(grid)
+    np.testing.assert_array_equal(_bits((grid / div_grid) * div_grid), _bits(grid))
+    bcast_rt = (grid[:, None] / div_grid[:, None]) * div_grid[:, None]
+    np.testing.assert_array_equal(_bits(bcast_rt[:, 0]), _bits(grid))
+
+    # Broadcast axis=1 scaled_norm in the top float32 octave [2**127, finfo.max] stays accurate
+    # instead of flushing 1 / 2**127 to 0 under XLA CPU FTZ.
+    top_octave_rows = jnp.array(
+        [[2.0e38, 1.0e38, 1.0e38], [1.0, 2.0, 2.0]],
+        dtype=jnp.float32,
+    )
+    row_norms = jax.jit(lambda m: scaled_norm(m, axis=1))(top_octave_rows)
+    assert float(row_norms[0]) == pytest.approx(float(np.sqrt(6.0) * 1.0e38), rel=1e-6)
+    assert float(row_norms[1]) == 3.0
+
+    # stop_gradient produces exact zero derivative without tracing through bitcast_convert_type.
+    grad_div = jax.grad(lambda x: jnp.sum(pow2_divisor(x)))(jnp.array([1.5, -6.0, 0.0]))
+    np.testing.assert_array_equal(np.asarray(grad_div), np.zeros(3, dtype=np.float32))
+
+    # Half-precision (including bfloat16 top-binade reciprocal and subnormal jit parity),
+    # integer promotion, complex/bool refusal, and float64 under jax.enable_x64(True).
+    for half_dt in (jnp.float16, jnp.bfloat16):
+        h_div = pow2_divisor(jnp.array([3.5, 0.0], dtype=half_dt))
+        assert h_div.dtype == half_dt
+        np.testing.assert_array_equal(np.asarray(h_div), np.array([2.0, 1.0], dtype=half_dt))
+        h_tiny = jnp.finfo(half_dt).tiny
+        h_sub = jnp.asarray(h_tiny * half_dt(0.25), dtype=half_dt)
+        np.testing.assert_array_equal(
+            np.asarray(pow2_divisor(h_sub)),
+            np.asarray(jax.jit(pow2_divisor)(h_sub)),
+        )
+        h_max = jnp.asarray(jnp.finfo(half_dt).max, dtype=half_dt)
+        np.testing.assert_array_equal(
+            np.asarray(jax.jit(lambda v, dt=half_dt: v * (dt(1.0) / pow2_divisor(v)))(h_max)),
+            np.asarray(h_max / pow2_divisor(h_max)),
+        )
+    int_div = pow2_divisor(jnp.array([0, 7, 16], dtype=jnp.uint8))
+    assert jnp.issubdtype(int_div.dtype, jnp.floating)
+    np.testing.assert_array_equal(np.asarray(int_div), np.array([1.0, 4.0, 16.0]))
+
+    for invalid in (True, jnp.array([True, False]), 1.0 + 2.0j, jnp.array([1.0 + 2.0j])):
+        with pytest.raises(TypeError, match="real floating or integer"):
+            pow2_divisor(invalid)  # type: ignore[arg-type]
+
+    with jax.enable_x64(True):
+        f64_vals = jnp.array([1.5e300, 3.0e-300, 0.0], dtype=jnp.float64)
+        f64_div = jax.jit(jax.vmap(pow2_divisor))(f64_vals)
+        assert f64_div.dtype == jnp.float64
+        # Exact IEEE-754 radix-2 round-trip on normal float64 magnitudes across +/-300 decades.
+        np.testing.assert_array_equal(
+            np.asarray((f64_vals[:2] / f64_div[:2]) * f64_div[:2]),
+            np.asarray(f64_vals[:2]),
+        )
+        assert float(f64_div[2]) == 1.0
+        f64_sub = jnp.asarray(float(jnp.finfo(jnp.float64).tiny) * 0.25, dtype=jnp.float64)
+        np.testing.assert_array_equal(
+            np.asarray(pow2_divisor(f64_sub)),
+            np.asarray(jax.jit(pow2_divisor)(f64_sub)),
+        )
