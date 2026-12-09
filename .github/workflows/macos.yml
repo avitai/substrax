@@ -41,5 +41,5 @@ jobs:
     with:
       package: substrax
       pytest-args: tests/ -p randomly -v
-      import-modules: substrax substrax.math substrax.devices substrax.mesh substrax.spmd substrax.checkpoint substrax.callbacks substrax.tracking
+      import-modules: substrax substrax.math substrax.solver substrax.devices substrax.mesh substrax.spmd substrax.checkpoint substrax.callbacks substrax.tracking
       os: macos-15

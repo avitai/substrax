@@ -46,7 +46,7 @@ jobs:
       test-shards: "[1, 2, 3, 4]"
       # The suite holds about 2,470 tests; the partition check refuses a collection far below it.
       min-collected-tests: "2000"
-      import-modules: substrax substrax.math substrax.devices substrax.mesh substrax.spmd substrax.checkpoint substrax.callbacks substrax.tracking
+      import-modules: substrax substrax.math substrax.solver substrax.devices substrax.mesh substrax.spmd substrax.checkpoint substrax.callbacks substrax.tracking
       already-tested: ${{ needs.already_tested.outputs.skip }}
       only-security: ${{ github.event_name == 'schedule' }}
       derive-status: true
