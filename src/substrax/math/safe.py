@@ -14,12 +14,18 @@ Every primitive in this module obeys three invariants:
    through first- and second-order differentiation, ``jax.jit``, ``jax.vmap``, and
    ``nnx.jit(..., graph=False)``.
 
-The rescaled norm family (``_pow2_divisor``, ``scaled_norm``, ``safe_hypot``, ``floor_at``,
-``safe_asinh``) is ported from ``timoklein/hyperbolix`` (``hyperbolix/utils/math_utils.py`` at
-commit ``96aba0558e0b41e88a98b6670fa28928431720a7``, MIT License, Copyright (c) 2026 Timo Klein
-and Thomas Lang). The custom-JVP inverse trigonometric guards (``safe_arccos``, ``safe_arcsin``,
-``safe_atan2``) reference ``jax-md`` (``jax_md/_nn/uma/common/rotation.py``, Apache-2.0) and
-extend them with degenerate-branch predicates and exact power-of-two rescaling.
+The rescaled norm family (``scaled_norm``, ``safe_hypot``, ``floor_at``, ``safe_asinh``) is ported
+from ``timoklein/hyperbolix`` (``hyperbolix/utils/math_utils.py`` at commit
+``96aba0558e0b41e88a98b6670fa28928431720a7``, MIT License, Copyright (c) 2026 Timo Klein and Thomas
+Lang) implementing exact radix-2 exponent scaling of Euclidean norms and hypotenuses (Blue 1978,
+*ACM Trans. Math. Softw.* 4(1), 15-23; Higham 2002, *Accuracy and Stability of Numerical
+Algorithms*, 2nd ed., §27.4); ``pow2_divisor`` extends that radix-2 divisor with ``substrax``'s own
+integer bit-space IEEE-754 zero/subnormal/non-finite classification (so eager and compiled XLA CPU
+DAZ/FTZ worker pools agree on subnormals) and ``[finfo.tiny, 1 / finfo.tiny]`` top-binade reciprocal
+cap. The custom-JVP inverse trigonometric guards (``safe_arccos``, ``safe_arcsin``, ``safe_atan2``)
+reference ``jax-md`` (``jax_md/_nn/uma/common/rotation.py``, Apache-2.0) and extend them with
+degenerate-branch predicates, difference-of-squares ``(1 - x) * (1 + x)`` endpoint factorization,
+and exact power-of-two tangent rescaling.
 """
 
 from __future__ import annotations
@@ -126,26 +132,57 @@ def safe_norm(
     return safe_root(jnp.sum(jnp.square(arr), axis=axis, keepdims=keepdims))
 
 
-def _pow2_divisor(m: jax.Array) -> jax.Array:
-    """Return ``2**floor(log2(m))`` as an exact power-of-two rescaling divisor.
+def pow2_divisor(x: ArrayLike) -> jax.Array:
+    """Return ``clip(2**floor(log2(|x|)), finfo.tiny, 1 / finfo.tiny)`` as a power-of-two divisor.
 
-    Dividing and multiplying by an exact power of two shifts only the IEEE exponent, adding
-    zero mantissa rounding error while preventing intermediate square overflow or underflow.
-    Masking the mantissa bits directly avoids inexact ``ldexp`` lowerings on accelerators and
-    floors at the smallest normal power of two so subnormals never produce ``0 / 0``.
+    Dividing and multiplying by an exact normal power of two shifts only the IEEE-754 exponent,
+    adding zero mantissa rounding error on normal floating-point inputs while preventing
+    intermediate square or pairwise-sum overflow and underflow (Blue 1978; Higham 2002, §27.4):
+
+    * Takes absolute magnitude in unsigned integer bit space and wraps the input in
+      :func:`jax.lax.stop_gradient` so no derivative traces through integer bitcasts.
+    * Classifies zero, subnormal, and non-finite bit patterns directly in integer space rather than
+      through floating-point comparisons or ``ldexp``, preventing XLA CPU DAZ/FTZ worker pools from
+      diverging between eager and ``jax.jit`` execution on subnormal inputs.
+    * Maps zero and non-finite magnitudes to ``1.0``, floors subnormals at ``finfo(dtype).tiny``
+      (so ``x / pow2_divisor(x)`` stays finite in ``(0, 1)``, whereas exact round-trip without
+      underflow holds on normal inputs ``|x| >= finfo(dtype).tiny``), and caps the top binade
+      ``[2**max_exp, finfo.max]`` at ``1 / finfo(dtype).tiny`` (``2**(max_exp - 1)``) so both
+      ``d`` and its reciprocal ``1 / d`` remain normal IEEE-754 numbers whether a caller evaluates
+      ``x / d`` or ``x * (1 / d)`` (or XLA rewrites broadcast division ``x / d[..., None]``).
 
     Args:
-        m: Non-negative largest operand magnitude, already wrapped in ``stop_gradient``.
+        x: Real floating-point or integer array or scalar of magnitudes (integers are promoted to
+            default floating-point precision).
 
     Returns:
-        Exact power of two with the same shape and floating dtype as ``m``.
+        Positive normal power-of-two array with normal reciprocal, ``stop_gradient``, and the
+        floating dtype and shape of ``x``.
+
+    Raises:
+        TypeError: If ``x`` has a complex or boolean dtype.
     """
-    m_safe = jnp.where((m > 0.0) & jnp.isfinite(m), m, jnp.ones_like(m))
-    uint_dtype = jnp.dtype(f"uint{8 * m.dtype.itemsize}")
-    mantissa_mask = jnp.asarray((1 << jnp.finfo(m.dtype).nmant) - 1, dtype=uint_dtype)
-    bits = jax.lax.bitcast_convert_type(m_safe, uint_dtype)
-    truncated = jax.lax.bitcast_convert_type(bits & ~mantissa_mask, m.dtype)
-    return jnp.maximum(truncated, jnp.asarray(jnp.finfo(m.dtype).tiny, dtype=m.dtype))
+    if isinstance(x, bool):
+        raise TypeError("pow2_divisor requires real floating or integer inputs, got bool")
+    raw = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    if raw.dtype == jnp.bool_ or jnp.issubdtype(raw.dtype, jnp.complexfloating):
+        raise TypeError(f"pow2_divisor requires real floating or integer inputs, got {raw.dtype}")
+    val = jax.lax.stop_gradient(_as_floating(raw))
+    width = 8 * val.dtype.itemsize
+    nmant = jnp.finfo(val.dtype).nmant
+    exp_bits = width - 1 - nmant
+    uint_dtype = jnp.dtype(f"uint{width}")
+    abs_mask = jnp.asarray((1 << (width - 1)) - 1, dtype=uint_dtype)
+    exp_mask = jnp.asarray(((1 << exp_bits) - 1) << nmant, dtype=uint_dtype)
+    tiny_bits = jnp.asarray(1 << nmant, dtype=uint_dtype)
+    max_div_bits = jnp.asarray(((1 << exp_bits) - 3) << nmant, dtype=uint_dtype)
+    one_bits = jax.lax.bitcast_convert_type(jnp.ones((), dtype=val.dtype), uint_dtype)
+
+    abs_bits = jax.lax.bitcast_convert_type(val, uint_dtype) & abs_mask
+    is_finite_nonzero = (abs_bits > 0) & (abs_bits < exp_mask)
+    pow2_bits = jnp.clip(abs_bits & exp_mask, tiny_bits, max_div_bits)
+    out_bits = jnp.where(is_finite_nonzero, pow2_bits, one_bits)
+    return jax.lax.bitcast_convert_type(out_bits, val.dtype)
 
 
 def scaled_norm(
@@ -170,7 +207,7 @@ def scaled_norm(
     """
     values = _as_floating(x)
     scale = jax.lax.stop_gradient(jnp.max(jnp.abs(values), axis=axis, keepdims=True))
-    divisor = _pow2_divisor(scale)
+    divisor = pow2_divisor(scale)
     squares = jnp.sum(jnp.square(values / divisor), axis=axis, keepdims=keepdims)
     if keepdims:
         divisor_out = divisor
@@ -198,7 +235,7 @@ def safe_hypot(p: ArrayLike, q: ArrayLike) -> jax.Array:
     p_arr, q_arr = jnp.broadcast_arrays(_as_floating(p), _as_floating(q))
     scale = jax.lax.stop_gradient(jnp.maximum(jnp.abs(p_arr), jnp.abs(q_arr)))
     is_zero = scale == 0.0
-    divisor = _pow2_divisor(scale)
+    divisor = pow2_divisor(scale)
     squares = jnp.square(p_arr / divisor) + jnp.square(q_arr / divisor)
     squares_safe = jnp.where(is_zero, jnp.ones_like(squares), squares)
     return jnp.where(is_zero, jnp.zeros_like(squares), divisor * jnp.sqrt(squares_safe))
@@ -397,7 +434,7 @@ def _safe_atan2_jvp(
     dy_arr, dx_arr = jnp.broadcast_arrays(_as_floating(dy), _as_floating(dx))
     at_origin = (x_arr == 0.0) & (y_arr == 0.0)
     scale = jax.lax.stop_gradient(jnp.maximum(jnp.abs(x_arr), jnp.abs(y_arr)))
-    divisor = _pow2_divisor(scale)
+    divisor = pow2_divisor(scale)
     x_s = x_arr / divisor
     y_s = y_arr / divisor
     r2_s = jnp.square(x_s) + jnp.square(y_s)

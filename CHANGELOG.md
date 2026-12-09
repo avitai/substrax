@@ -9,6 +9,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.math.pow2_divisor(x)`: public exact normal power-of-two rescaling divisor
+  `clip(2**floor(log2(|x|)), finfo.tiny, 1 / finfo.tiny)` for real floating-point and integer inputs
+  (refusing complex and boolean dtypes with `TypeError`), with `jax.lax.stop_gradient`, `1.0`
+  fallback on zero or non-finite magnitudes, and integer-bitspace subnormal/finiteness
+  classification (preserving eager-vs-`jit` parity under XLA CPU DAZ/FTZ worker pools), allowing
+  callers that evaluate homogeneous norms or pairwise differences to divide (`x / d`) or multiply by
+  the normal reciprocal (`x * (1 / d)`) and scale back without mantissa rounding error or
+  intermediate overflow/underflow on normal inputs.
 - `substrax.testing.accuracy.mixed_condition_number(fn, *inputs)`: Gohberg and Koltracht's (1993)
   per-leaf infinity-norm mixed condition number `max(1, ‖|J_l(x)| |x|‖_∞ / ‖f_l(x)‖_∞)`, returning
   a `float` for a single-array output or a matching pytree of `float` values for a container output,
@@ -22,6 +30,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `substrax.math.scaled_norm` and `substrax.math.pow2_divisor`: capped the divisor's top binade
+  `[2**max_exp, finfo.max]` at `1 / finfo.tiny` (`2**(max_exp - 1)`) so its reciprocal `1 / d`
+  remains a normal IEEE-754 number when evaluating `x * (1 / d)` or when XLA rewrites broadcast
+  division `x / d[..., None]` into `x * (1 / d)[..., None]` under CPU flush-to-zero
+  (`scaled_norm(..., axis=1)` on `[2e38, 1e38, 1e38]` previously flushed `1 / 2**127` to `0.0`).
 - **Breaking:** `substrax.testing.accuracy.forward_error_ratio` and `assert_forward_error` now
   adapt Reference-LAPACK `dget04` (`TESTING/LIN/dget04.f`, lines 147-172) from multiple
   right-hand-side columns to pytree leaves, computing `max_l ‖x_l - x_ref_l‖_∞ / (κ_l ‖x_ref_l‖_∞ u_l)`
