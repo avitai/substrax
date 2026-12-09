@@ -9,6 +9,18 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.solver`: traced solver outcome taxonomy and implicit-differentiation tangent guard with
+  zero runtime dependencies beyond JAX and NumPy (`Status`, `is_successful`, `combine_statuses`,
+  `message`, `guard_unconverged_tangents`), giving iterative, root, optimal-transport, and linear
+  solvers across stack packages one integer status contract that travels across `jax.jit` and
+  `jax.vmap` without per-outcome recompilation (refusing boolean or non-integer status inputs with
+  `TypeError` without narrowing 64-bit integers, enforcing a scalar boolean `is_converged` flag on
+  `guard_unconverged_tangents`, and poisoning first- and higher-order derivatives on unconverged
+  lanes). Consuming solver sites across `opifex` (deleting its local `opifex.core.solver.status`
+  and `guard_unconverged_tangents` definitions with zero re-exports across 33 Python files and 4
+  docs pages), `cellifex`, `seismifex`, and `calibrax` (`sinkhorn_plan`) adopt `substrax.solver` in
+  the same release wave (`receptifex`'s domain-specific 3-code `_median_polish` plate-Diagnostic
+  enum remains local).
 - `substrax.math.pow2_divisor(x)`: public exact normal power-of-two rescaling divisor
   `clip(2**floor(log2(|x|)), finfo.tiny, 1 / finfo.tiny)` for real floating-point and integer inputs
   (refusing complex and boolean dtypes with `TypeError`), with `jax.lax.stop_gradient`, `1.0`

@@ -24,7 +24,7 @@ forbidden_modules =
     substrax.spmd
 
 [importlinter:contract:process_setup]
-name = runtime, artifacts, examples, recipes, notebooks, rng, optim, control_flow, jacobians, math and nnx_typing are leaves that import no other subpackage
+name = runtime, artifacts, examples, recipes, notebooks, rng, optim, control_flow, jacobians, math, solver and nnx_typing are leaves that import no other subpackage
 type = forbidden
 source_modules =
     substrax.artifacts
@@ -38,6 +38,7 @@ source_modules =
     substrax.recipes
     substrax.rng
     substrax.runtime
+    substrax.solver
 forbidden_modules =
     substrax.callbacks
     substrax.checkpoint
@@ -73,6 +74,38 @@ forbidden_modules =
     substrax.records
     substrax.rng
     substrax.runtime
+    substrax.solver
+    substrax.spmd
+    substrax.testing
+    substrax.tracking
+
+[importlinter:contract:solver_leaf]
+name = solver depends strictly on jax, jax.numpy, and numpy with no optax, flax, orbax, or sibling subpackage imports
+type = forbidden
+source_modules =
+    substrax.solver
+forbidden_modules =
+    flax
+    optax
+    orbax
+    pytest
+    substrax.artifacts
+    substrax.callbacks
+    substrax.checkpoint
+    substrax.compute
+    substrax.control_flow
+    substrax.devices
+    substrax.examples
+    substrax.jacobians
+    substrax.math
+    substrax.mesh
+    substrax.nnx_typing
+    substrax.notebooks
+    substrax.optim
+    substrax.recipes
+    substrax.records
+    substrax.rng
+    substrax.runtime
     substrax.spmd
     substrax.testing
     substrax.tracking
@@ -95,6 +128,7 @@ source_modules =
     substrax.optim
     substrax.rng
     substrax.runtime
+    substrax.solver
     substrax.examples
     substrax.recipes
     substrax.spmd
@@ -133,6 +167,7 @@ forbidden_modules =
     substrax.optim
     substrax.rng
     substrax.runtime
+    substrax.solver
     substrax.spmd
     substrax.tracking
 
@@ -155,6 +190,7 @@ forbidden_modules =
     substrax.optim
     substrax.rng
     substrax.runtime
+    substrax.solver
     substrax.spmd
     substrax.tracking
 
@@ -177,6 +213,7 @@ forbidden_modules =
     substrax.optim
     substrax.rng
     substrax.runtime
+    substrax.solver
     substrax.spmd
     substrax.testing
     substrax.tracking
@@ -198,6 +235,7 @@ forbidden_modules =
     substrax.mesh
     substrax.optim
     substrax.rng
+    substrax.solver
     substrax.spmd
     substrax.tracking
 
