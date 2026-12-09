@@ -21,6 +21,7 @@ from substrax.testing.accuracy import (
     assert_ulp_against_reference,
     backward_error_ratio,
     forward_error_ratio,
+    mixed_condition_number,
     THRESHOLD,
     unit_roundoff,
 )
@@ -214,6 +215,148 @@ def test_an_empty_pytree_is_refused_by_this_module_not_by_numpy() -> None:
         backward_error_ratio(lambda x: x, np.ones(2), {}, norm_a=1.0)
 
 
+def test_mixed_condition_number_scales_each_input_by_its_own_magnitude() -> None:
+    # f(a, b, c) = a * b + c at a = 1e6, b = 1e-6, c = 1.0 evaluates to 2.0.
+    # |J| |x| = |b||a| + |a||b| + 1*|c| = 1 + 1 + 1 = 3, so m(f, x) = 3 / 2 = 1.5,
+    # whereas a normwise condition over stacked [a, b, c] is inflated by ||a|| / ||b|| ~ 1e6.
+    assert not jax.config.read("jax_enable_x64")
+
+    def product_plus_offset(a: jax.Array, b: jax.Array, c: jax.Array) -> jax.Array:
+        return a * b + c
+
+    a = np.array([1.0e6, -2.0e6], dtype=np.float64)
+    b = np.array([1.0e-6, -0.5e-6], dtype=np.float64)
+    c = np.array([1.0, 1.0], dtype=np.float64)
+    kappa = mixed_condition_number(product_plus_offset, a, b, c)
+    assert not jax.config.read("jax_enable_x64")
+    # Differs from 3/2 only through rounding 1e-6 and -0.5e-6 to float64 and three products.
+    assert abs(kappa - 1.5) <= 4.0 * float(np.finfo(np.float64).eps)
+
+    tree_kappa = mixed_condition_number(
+        lambda factors, offset: factors["a"] * factors["b"] + offset,
+        {"a": a, "b": b},
+        c,
+    )
+    assert tree_kappa == kappa
+
+
+def test_mixed_condition_number_gates_multi_input_float32_closed_form() -> None:
+    rng = np.random.default_rng(7)
+    x0_32 = rng.standard_normal((4, 3)).astype(np.float32) * np.float32(5.0)
+    eps_32 = rng.standard_normal((4, 3)).astype(np.float32)
+    sa_32 = np.array([0.99, 0.75, 0.35, 0.08], dtype=np.float32)[:, None]
+    som_32 = np.sqrt(np.float32(1.0) - sa_32 * sa_32).astype(np.float32)
+
+    def recover_x0(x0: jax.Array, eps: jax.Array, sa: jax.Array, som: jax.Array) -> jax.Array:
+        xt = sa * x0 + som * eps
+        vt = sa * eps - som * x0
+        return sa * xt - som * vt
+
+    out_32 = recover_x0(
+        jax.numpy.asarray(x0_32),
+        jax.numpy.asarray(eps_32),
+        jax.numpy.asarray(sa_32),
+        jax.numpy.asarray(som_32),
+    )
+    with jax.enable_x64(True):
+        inputs_64 = (
+            jax.numpy.asarray(x0_32, dtype=jax.numpy.float64),
+            jax.numpy.asarray(eps_32, dtype=jax.numpy.float64),
+            jax.numpy.asarray(sa_32, dtype=jax.numpy.float64),
+            jax.numpy.asarray(som_32, dtype=jax.numpy.float64),
+        )
+        ref_64 = recover_x0(*inputs_64)
+    kappa = mixed_condition_number(recover_x0, *inputs_64)
+    assert_forward_error(out_32, ref_64, condition=kappa, what="orthogonal v-prediction round-trip")
+
+    # Constant non-zero map has zero Jacobian; rounding of the output alone floors condition at 1.
+    const_kappa = mixed_condition_number(lambda x: jax.numpy.ones_like(x) * 3.0, np.array([2.0]))
+    assert const_kappa == 1.0
+
+
+@pytest.mark.parametrize(
+    ("call", "error"),
+    [
+        (lambda: mixed_condition_number(lambda: jax.numpy.ones(2)), ValueError),
+        (lambda: mixed_condition_number(lambda x: x, {}), ValueError),
+        (
+            lambda: mixed_condition_number(lambda x: x, np.ones(2, dtype=np.int32)),
+            TypeError,
+        ),
+        (
+            lambda: mixed_condition_number(jax.numpy.zeros_like, np.ones(2)),
+            ValueError,
+        ),
+        (
+            lambda: mixed_condition_number(lambda _: {}, np.ones(2)),
+            ValueError,
+        ),
+        (
+            lambda: mixed_condition_number(
+                lambda x: jax.numpy.ones_like(x, dtype=jax.numpy.int32),
+                np.ones(2),
+            ),
+            TypeError,
+        ),
+        (
+            lambda: mixed_condition_number(lambda x: x, np.array([np.nan, 1.0])),
+            ValueError,
+        ),
+        (
+            lambda: mixed_condition_number(lambda x: x * np.nan, np.ones(2)),
+            ValueError,
+        ),
+        (
+            lambda: mixed_condition_number(
+                lambda x: 1.0 + jax.numpy.sqrt(x),
+                np.array([0.0, 1.0]),
+            ),
+            ValueError,
+        ),
+        (
+            lambda: mixed_condition_number(
+                lambda x: jax.numpy.sum(jax.numpy.where(x > 0.0, x, jax.numpy.sqrt(x - 2.0))),
+                np.array([1.0, 2.5]),
+            ),
+            ValueError,
+        ),
+        (
+            lambda: mixed_condition_number(
+                lambda d: d["a"] * d["n"],
+                {"a": np.array([1.0]), "n": np.array([2], dtype=np.int32)},
+            ),
+            TypeError,
+        ),
+        (
+            lambda: mixed_condition_number(
+                lambda d: jax.numpy.where(d["flag"], d["a"], 0.0),
+                {"a": np.array([1.0]), "flag": np.array([True])},
+            ),
+            TypeError,
+        ),
+    ],
+    ids=[
+        "no inputs",
+        "empty input pytree",
+        "integer input",
+        "zero function value",
+        "empty output pytree",
+        "integer output",
+        "nan input",
+        "nan output",
+        "infinite jacobian",
+        "nan jacobian from dead masked branch",
+        "mixed float and integer pytree leaf",
+        "mixed float and bool pytree leaf",
+    ],
+)
+def test_mixed_condition_number_refuses_undefined_inputs_and_zero_values(
+    call: Callable[[], object], error: type[Exception]
+) -> None:
+    with pytest.raises(error):
+        call()
+
+
 @pytest.mark.parametrize(
     "non_finite",
     [np.nan, np.inf, -np.inf],
@@ -336,6 +479,76 @@ def test_forward_error_ratio_evaluates_each_leaf_at_its_own_scale_and_roundoff()
             condition=1.0,
             what="per-column tuple leaves",
         )
+
+
+def test_per_leaf_mixed_condition_number_and_unstable_formula_negative_control() -> None:
+    def multi_scale_map(x: jax.Array, y: jax.Array) -> dict[str, jax.Array]:
+        return {
+            "big": 1.0e6 * x,
+            "small": 1.0e3 * x - 999.0 * y,
+        }
+
+    x64 = np.array([1.0, 1.0], dtype=np.float64)
+    y64 = np.array([1.0, 1.0], dtype=np.float64)
+    kappas = mixed_condition_number(multi_scale_map, x64, y64)
+    assert isinstance(kappas, dict)
+    assert kappas["big"] == pytest.approx(1.0, abs=1e-12)
+    assert kappas["small"] == pytest.approx(1999.0, abs=1e-10)
+
+    x32 = np.array([1.0 + 1.0e-7, 1.0], dtype=np.float32)
+    y32 = np.array([1.0, 1.0], dtype=np.float32)
+    out_32 = multi_scale_map(jax.numpy.asarray(x32), jax.numpy.asarray(y32))
+    with jax.enable_x64(True):
+        out_64 = multi_scale_map(
+            jax.numpy.asarray(x32, dtype=jax.numpy.float64),
+            jax.numpy.asarray(y32, dtype=jax.numpy.float64),
+        )
+    assert_forward_error(out_32, out_64, condition=kappas, what="per-leaf conditioned multi-scale")
+
+    # Negative control: f(a, b) = a has mixed_condition_number == 1, so an unstable float32
+    # implementation (a + b) - b that cancels 20 bits when b >> a must fail assert_forward_error.
+    a_val = np.array([1.0 / 3.0], dtype=np.float32)
+    b_val = np.array([1.0e6], dtype=np.float32)
+    unstable_32 = (jax.numpy.asarray(a_val) + jax.numpy.asarray(b_val)) - jax.numpy.asarray(b_val)
+    kappa_exact = mixed_condition_number(
+        lambda a, _b: a,
+        a_val.astype(np.float64),
+        b_val.astype(np.float64),
+    )
+    assert kappa_exact == 1.0
+    with pytest.raises(AssertionError, match="above the threshold"):
+        assert_forward_error(
+            unstable_32,
+            a_val.astype(np.float64),
+            condition=kappa_exact,
+            what="catastrophically cancelling evaluation",
+        )
+
+
+def test_mixed_condition_number_refuses_downcast_outputs_and_nan_jacobians_at_all_widths() -> None:
+    with pytest.raises(TypeError, match="preserve float64 precision"):
+        mixed_condition_number(
+            lambda x: (
+                (x.astype(jax.numpy.float32) + jax.numpy.float32(1e4)) - jax.numpy.float32(1e4)
+            ),
+            np.array([1.0 / 3.0], dtype=np.float64),
+        )
+
+    # Dead masked branches with NaN reverse-mode derivatives must be refused whether output width
+    # is narrower than, equal to, or wider than the input width.
+    x_in = np.array([1.0, 2.5], dtype=np.float64)
+    for fn in (
+        lambda x: jax.numpy.sum(jax.numpy.where(x > 0.0, x, jax.numpy.sqrt(x - 2.0))),
+        lambda x: jax.numpy.where(x > 0.0, x + 1.0, jax.numpy.sqrt(x - 2.0)),
+        lambda x: jax.numpy.concatenate(
+            [jax.numpy.where(x > 0.0, x + 1.0, jax.numpy.sqrt(x - 2.0)), x[:1]]
+        ),
+    ):
+        with pytest.raises(ValueError, match="finite Jacobian"):
+            mixed_condition_number(fn, x_in)
+
+    with pytest.raises(ValueError, match="zero-size leaf"):
+        mixed_condition_number(lambda _: jax.numpy.zeros(0, dtype=jax.numpy.float64), x_in)
 
 
 def test_finite_ratio_overflow_reports_overflow_rather_than_non_finite_values() -> None:
@@ -510,4 +723,62 @@ def test_partial_zero_leaves_follow_dget04_and_all_zero_trees_are_refused() -> N
             {"w": np.zeros(3, dtype=np.float32), "b": np.zeros(2, dtype=np.float32)},
             {"w": np.zeros(3, dtype=np.float64), "b": np.zeros(2, dtype=np.float64)},
             condition=1.0,
+        )
+
+    def decoupled_zero_leaf(w: jax.Array, b: jax.Array) -> dict[str, jax.Array]:
+        return {"w_grad": 2.0 * w, "b_grad": jax.numpy.zeros_like(b)}
+
+    kappas = mixed_condition_number(
+        decoupled_zero_leaf,
+        np.ones(3, dtype=np.float64),
+        np.ones(2, dtype=np.float64),
+    )
+    assert kappas == {"w_grad": 1.0, "b_grad": 1.0}
+    assert_forward_error(
+        {"w_grad": np.full(3, 2.0, dtype=np.float32), "b_grad": np.zeros(2, dtype=np.float32)},
+        {"w_grad": np.full(3, 2.0, dtype=np.float64), "b_grad": np.zeros(2, dtype=np.float64)},
+        condition=kappas,
+        what="paired zero output leaf",
+    )
+
+    # Disparate unused large input beside tiny active output must not form 0.0 * inf = NaN
+    # or underflow the active sensitivity term to 1.0 when the true condition exceeds 1.
+    tiny_kappa = mixed_condition_number(
+        lambda _unused_big, tiny_active: tiny_active,
+        np.array([1.0e100], dtype=np.float64),
+        np.array([1.0e-250], dtype=np.float64),
+    )
+    assert tiny_kappa == 1.0
+    shifted_tiny_kappa = mixed_condition_number(
+        lambda _unused_big, tiny_active: tiny_active - 0.999e-250,
+        np.array([1.0e100], dtype=np.float64),
+        np.array([1.0e-250], dtype=np.float64),
+    )
+    assert math.isclose(shifted_tiny_kappa, 1000.0, rel_tol=1e-12)
+    with pytest.raises(ValueError, match="infinite at a zero output leaf"):
+        mixed_condition_number(
+            lambda unused_big, tiny_active: {
+                "keep": unused_big,
+                "zero_tiny": tiny_active - 1.0e-250,
+            },
+            np.array([1.0e100], dtype=np.float64),
+            np.array([1.0e-250], dtype=np.float64),
+        )
+
+    # Zero output leaf by cancellation with non-zero sensitivity has infinite relative condition.
+    with pytest.raises(ValueError, match="infinite at a zero output leaf"):
+        mixed_condition_number(
+            lambda r: {"r": r, "sum": jax.numpy.sum(r)},
+            np.array([1.0, -1.0], dtype=np.float64),
+        )
+    with pytest.raises(ValueError, match="every output leaf is zero"):
+        mixed_condition_number(
+            lambda x: {"a": jax.numpy.zeros_like(x), "b": jax.numpy.zeros_like(x)},
+            np.ones(2, dtype=np.float64),
+        )
+    with pytest.raises(ValueError, match="overflowed float64"):
+        mixed_condition_number(
+            lambda x, y: (x - y) + 1.0e-200,
+            np.array([1.0e200], dtype=np.float64),
+            np.array([1.0e200], dtype=np.float64),
         )

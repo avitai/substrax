@@ -220,10 +220,13 @@ from substrax.testing.accuracy import (
     assert_backward_error,
     assert_forward_error,
     assert_ulp_against_reference,
+    mixed_condition_number,
 )
 
 assert_backward_error(lambda v: a @ v, x, b, norm_a=float(np.linalg.norm(a, 1)), what="solve")
 assert_forward_error(x32, x64_reference, condition=1e3, what="float32 solve")
+kappa = mixed_condition_number(closed_form, *inputs_64)
+assert_forward_error(y32, y64_reference, condition=kappa, what="closed-form evaluation")
 assert_ulp_against_reference(y32, y_exact, max_ulp=1, what="kernel value")
 ```
 
@@ -234,7 +237,16 @@ solution known exactly or computed at higher precision: each leaf (regardless of
 including 2-D matrices) is scored as one infinity-norm block using its own `unit_roundoff` and `κ_l`
 known from how the test problem was built (never read back from the result) so a large-scale leaf
 never masks a small-scale leaf, and an all-zero reference leaf beside non-zero leaves contributes
-`0.0` when matched identically and `1 / u_l` otherwise (`dget04.f`, lines 162-166). Both ratios are compared with `THRESHOLD`,
+`0.0` when matched identically and `1 / u_l` otherwise (`dget04.f`, lines 162-166). For a
+differentiable closed-form reference expression over multiple floating-point inputs,
+`mixed_condition_number` computes Gohberg and Koltracht's (1993) mixed condition number
+`max(1, ‖|J_l(x)| |x|‖_∞ / ‖f_l(x)‖_∞)` per output leaf, returning a `float` for a single-array
+return or a matching pytree of `float` values for a container pytree, evaluated through a dense
+`(y.size, x.size)` `float64` Jacobian via `jax.jacrev` in scoped `float64` across every input leaf
+so disparate input and output-leaf scales do not inflate or dilute the bound.
+Pass the reference formula rather than the implementation under test so a wrong derivative cannot
+widen its own threshold, and note that this `κ` conditions the mathematical map rather than internal
+evaluation cancellation. Both ratios are compared with `THRESHOLD`,
 LAPACK's `THRESH` of 30, one value for every check. `u` is half the machine epsilon
 (`unit_roundoff`), as in LAPACK's `dlamch`.
 

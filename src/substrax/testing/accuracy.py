@@ -12,6 +12,11 @@ These are LAPACK's test ratios (``TESTING/LIN`` in Reference-LAPACK):
   ``max_l ‖x_l - x_ref_l‖_∞ / (κ_l ‖x_ref_l‖_∞ u_l)``, the worst-case normwise forward error across
   output leaves against a solution known exactly or computed at higher precision, in units of each
   leaf's ``κ_l u_l``, with the condition number ``κ_l`` known from how the test problem was built.
+* :func:`mixed_condition_number` is Gohberg and Koltracht's (1993) mixed condition number
+  ``max(1, ‖|J_l(x)| |x|‖_∞ / ‖f_l(x)‖_∞)`` per output leaf, an upper bound on relative
+  infinity-norm output error under componentwise input perturbations ``|Δx| ≤ u |x|`` evaluated in
+  ``float64`` for a closed-form map ``f`` of one or more floating-point inputs, where each input
+  element rounds relative to its own magnitude.
 
 Both ratios are compared with :data:`THRESHOLD`, LAPACK's ``THRESH``. As in LAPACK, ``u`` is half
 the machine epsilon (``INSTALL/dlamch.f``: ``EPS = EPSILON(ZERO) * 0.5``).
@@ -28,12 +33,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from typing import Final
+from typing import Final, overload
 
 import chex
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.flatten_util import ravel_pytree
 from numpy.typing import DTypeLike
 
 from substrax.typing import PyTree
@@ -46,6 +52,7 @@ __all__ = [
     "assert_ulp_against_reference",
     "backward_error_ratio",
     "forward_error_ratio",
+    "mixed_condition_number",
     "unit_roundoff",
 ]
 
@@ -285,12 +292,12 @@ def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _validate_forwar
         x_ref: The exact or higher-precision solution, with the same pytree container structure and
             per-leaf shapes.
         condition: Either a scalar condition number ``κ ≥ 1`` broadcast across all leaves, or a
-            pytree of scalar condition numbers ``κ_l ≥ 1`` matching ``x``'s structure.
-            For an invertible linear system
+            pytree of scalar condition numbers ``κ_l ≥ 1`` matching ``x``'s structure (as returned
+            by :func:`mixed_condition_number`). For an invertible linear system
             ``κ(A) = ‖A‖ ‖A⁻¹‖ ≥ 1``, a computed value can fall slightly below ``1`` only by
             rounding (whereas a value well below ``1`` indicates an error in computing ``κ(A)``);
             for a general nonlinear or constant map ``f(x)``, the differential sensitivity can
-            legitimately lie in ``[0, 1)``, and differential bounds floor ``κ`` at ``1.0``
+            legitimately lie in ``[0, 1)``, and :func:`mixed_condition_number` floors at ``1.0``
             because rounding the output itself contributes ``O(u)`` error.
 
     Returns:
@@ -321,6 +328,170 @@ def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _validate_forwar
         _leaf_forward_ratio(lx, lref_64, cond)
         for lx, lref_64, cond in zip(host_x, ref_64_leaves, conds, strict=True)
     )
+
+
+def _ravel_float64_inputs(
+    inputs: tuple[PyTree, ...],
+) -> tuple[jax.Array, Callable[[jax.Array], tuple[PyTree, ...]]]:
+    """Validate floating-point input leaves and ravel them into one ``float64`` vector."""
+    if not inputs:
+        raise ValueError("mixed_condition_number needs at least one input pytree")
+    for arg in inputs:
+        _working_dtype(arg)
+    inputs_64 = jax.tree.map(lambda leaf: jnp.asarray(np.asarray(leaf, dtype=np.float64)), inputs)
+    return ravel_pytree(inputs_64)
+
+
+def _validate_float64_outputs(out_eager: PyTree) -> tuple[list[np.ndarray], object]:
+    """Validate that ``out_eager`` is a non-empty finite ``float64`` pytree not all zero."""
+    raw_leaves, out_treedef = jax.tree.flatten(out_eager)
+    if not raw_leaves:
+        raise ValueError("an accuracy ratio needs at least one array, got an empty pytree")
+    host_leaves: list[np.ndarray] = []
+    has_nonzero_out = False
+    for raw in raw_leaves:
+        arr = np.asarray(raw)
+        if not jnp.issubdtype(arr.dtype, jnp.floating):
+            raise TypeError(f"an accuracy ratio needs floating-point leaves, got {arr.dtype}")
+        if arr.dtype != np.float64:
+            raise TypeError(
+                "mixed_condition_number requires fn to preserve float64 precision under "
+                f"jax.enable_x64(True), got output leaf dtype {arr.dtype}"
+            )
+        if arr.size == 0:
+            raise ValueError("an accuracy ratio needs non-empty array leaves, got a zero-size leaf")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("the mixed condition number requires finite inputs and values")
+        if float(np.max(np.abs(arr))) > 0.0:
+            has_nonzero_out = True
+        host_leaves.append(arr)
+    if not has_nonzero_out:
+        raise ValueError(
+            "the mixed condition number is undefined when every output leaf is zero; bound the "
+            "absolute error by the problem's scale instead"
+        )
+    return host_leaves, out_treedef
+
+
+def _leaf_mixed_kappas(
+    out_leaves: list[np.ndarray],
+    jac_np: np.ndarray,
+    x_abs: np.ndarray,
+) -> list[float]:
+    """Slice ``jac_np`` by output leaf and compute ``max(1, ‖|J_l| |x|‖_∞ / ‖f_l‖_∞)`` per leaf."""
+    x_mant, x_exp = np.frexp(x_abs)
+    x_exp64 = x_exp.astype(np.int64)
+    kappas: list[float] = []
+    offset = 0
+    for leaf in out_leaves:
+        end = offset + leaf.size
+        abs_jac = np.abs(jac_np[offset:end, :])
+        offset = end
+        y_norm = float(np.max(np.abs(leaf)))
+        j_mant, j_exp = np.frexp(abs_jac)
+        term_mant = j_mant * x_mant[None, :]
+        nonzero = term_mant > 0.0
+        if not bool(np.any(nonzero)):
+            kappas.append(1.0)
+            continue
+        if y_norm == 0.0:
+            raise ValueError(
+                "the mixed condition number is infinite at a zero output leaf with non-zero "
+                "input sensitivity; bound the absolute error on that leaf instead"
+            )
+        term_exp = j_exp.astype(np.int64) + x_exp64[None, :]
+        max_exp = int(np.max(term_exp[nonzero]))
+        shifts = np.clip(term_exp - max_exp, -1075, 0).astype(np.int32)
+        scaled_terms = np.where(nonzero, np.ldexp(term_mant, shifts), 0.0)
+        prod_mant = float(np.max(np.sum(scaled_terms, axis=1)))
+        mant_y, exp_y = math.frexp(y_norm)
+        try:
+            ratio = math.ldexp(prod_mant / mant_y, max_exp - exp_y)
+        except OverflowError as error:
+            raise ValueError("the mixed condition number overflowed float64") from error
+        kappas.append(ratio if ratio >= 1.0 else 1.0)
+    return kappas
+
+
+@overload
+def mixed_condition_number(
+    fn: Callable[..., jax.Array | np.ndarray],
+    *inputs: PyTree,
+) -> float: ...  # pragma: no cover
+
+
+@overload
+def mixed_condition_number(
+    fn: Callable[..., PyTree],
+    *inputs: PyTree,
+) -> PyTree: ...  # pragma: no cover
+
+
+def mixed_condition_number(  # noqa: DOC503  # TypeError raised by _validate_float64_outputs
+    fn: Callable[..., PyTree],
+    *inputs: PyTree,
+) -> float | PyTree:
+    """Return ``max(1, ‖|J_l(x)| |x|‖_∞ / ‖f_l(x)‖_∞)`` per output leaf in ``float64``.
+
+    Computes Gohberg and Koltracht's (1993) mixed condition number per output leaf, the tight
+    first-order upper bound on each leaf's relative infinity-norm output perturbation under
+    componentwise input perturbations ``|Δx| ≤ u |x|``, paired directly with
+    :func:`forward_error_ratio` (LAPACK ``dget04``). Returns a plain ``float`` when ``fn(*inputs)``
+    is a single array leaf, and a matching pytree of ``float`` values when ``fn(*inputs)`` returns a
+    container pytree, so disparate output-leaf scales never mask a sensitive small leaf.
+
+    Pass the reference formula for the quantity as ``fn`` where one exists rather than the
+    implementation under test, so a defect in the implementation's derivative cannot widen its own
+    bound. This number conditions the mathematical map with respect to its inputs and does not
+    bound rounding inside an evaluation that cancels internally (for example, ``(x + y) - y`` has
+    ``κ = 1``), so a failing :func:`assert_forward_error` with this ``κ`` flags an unstable
+    formula as well as a wrong one.
+
+    Differentiates across every leaf of ``inputs`` inside a scoped ``jax.enable_x64(True)``
+    context using :func:`jax.jacrev` (refusing reverse-mode dead-branch ``NaN`` Jacobians
+    consistently regardless of output dimension, and refusing functions that downcast outputs below
+    ``float64``), materializing a dense ``(y.size, x.size)`` ``float64`` Jacobian on the host for
+    test-sized problems.
+
+    Args:
+        fn: Differentiable ``float64``-preserving reference map taking ``*inputs`` and returning a
+            pytree of floating-point arrays.
+        *inputs: One or more input pytrees at which to evaluate ``fn`` and its Jacobian.
+
+    Returns:
+        A ``float`` (for a single-array return) or a matching pytree of ``float`` mixed condition
+        numbers, each clamped below at ``1.0`` for :func:`forward_error_ratio` (an all-zero output
+        leaf beside non-zero output leaves receives ``1.0`` when its first-order input sensitivity
+        ``‖|J_l(x)| |x|‖_∞`` is zero).
+
+    Raises:
+        ValueError: If no inputs are given, any input or output pytree or leaf is empty, any input,
+            value, or Jacobian entry is not finite, every output leaf of ``fn(*inputs)`` is zero, or
+            an output leaf is zero with ``‖|J_l(x)| |x|‖_∞ > 0`` (infinite relative condition).
+        TypeError: If any input or output leaf is not floating-point, or if ``fn`` downcasts an
+            output leaf below ``float64`` under ``jax.enable_x64(True)``.
+    """
+    with jax.enable_x64(True):
+        x_flat, unpack = _ravel_float64_inputs(inputs)
+        x_np = np.asarray(x_flat, dtype=np.float64)
+        if not np.all(np.isfinite(x_np)):
+            raise ValueError("the mixed condition number requires finite inputs and values")
+        out_eager = fn(*unpack(x_flat))
+        out_leaves, out_treedef = _validate_float64_outputs(out_eager)
+
+        def flat_fn(vector: jax.Array) -> jax.Array:
+            flat_out, _ = ravel_pytree(fn(*unpack(vector)))
+            return flat_out
+
+        y_size = sum(leaf.size for leaf in out_leaves)
+        jac_np = np.asarray(jax.jacrev(flat_fn)(x_flat), dtype=np.float64).reshape(
+            y_size, x_flat.size
+        )
+        if not np.all(np.isfinite(jac_np)):
+            raise ValueError("the mixed condition number requires a finite Jacobian")
+
+    kappas = _leaf_mixed_kappas(out_leaves, jac_np, np.abs(x_np))
+    return jax.tree.unflatten(out_treedef, kappas)
 
 
 def _format_range(values: list[float], fmt: str) -> str:
