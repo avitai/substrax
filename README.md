@@ -16,7 +16,7 @@ own.
 [![Docs](https://readthedocs.org/projects/substrax/badge/?version=latest)](https://substrax.readthedocs.io)
 [![PyPI](https://img.shields.io/pypi/v/substrax.svg)](https://pypi.org/project/substrax/)
 
-[Documentation](https://substrax.readthedocs.io) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/avitai/substrax/issues)
+[Documentation](https://substrax.readthedocs.io) - [Changelog](https://github.com/avitai/substrax/blob/main/CHANGELOG.md) - [Issues](https://github.com/avitai/substrax/issues)
 
 > **Research preview.** The API changes between releases while the stack is under active
 > development. Pin a version.
@@ -29,8 +29,8 @@ The Avitai dependency chain:
 substrax → calibrax → datarax → artifex → opifex
 ```
 
-The domain packages built on them (DiffBio, DiffAV, cellifex, fluctifex, seismifex, pertrax)
-depend on it too.
+Public domain packages built on them (DiffBio, DiffAV) and downstream scientific packages depend on
+it too.
 
 Each concern has one home and one test suite:
 
@@ -41,11 +41,11 @@ Each concern has one home and one test suite:
 | `substrax.artifacts` | Output directories resolved from an argument, `AVITAI_OUTPUT_DIR` or a per-run temporary directory, never the working tree |
 | `substrax.rng` | Keys from an explicit owner (`key_from`, no default seed), streams derived from a seed by name (`rngs_from_seed`), `split_key` and the interpreter-stable `fold_in_name` |
 | `substrax.optim` | `OptimizerConfig` in optax's terms, `create_transformation` and `create_optimizer` over optax with the schedule as the base learning rate and the weight-decay filter as a static mask, `current_learning_rate` read on device, `switch_at` from one transformation to another at a step, `update_with_line_search` for L-BFGS-style optimizers, `with_strong_state_types` |
-| `substrax.control_flow` | Loops whose step count depends on the data, differentiable under `jit` and `vmap`: `while_loop(..., kind=...)` lowered to `lax.while_loop` (forward mode), a checkpointed loop (reverse mode in a fixed number of checkpoints, by online treeverse) or nested scans up to `max_steps` (both modes); `scan` with the checkpointed lowering; write-once `buffers` updated in place; `unvmap_any`, `unvmap_all`, `unvmap_max`; ported from `patrick-kidger/equinox` |
-| `substrax.jacobians` | `block_jacobian` (one Jacobian per block of a per-block residual, reverse or forward mode by the block's shape) and `materialize_linear_map` (the matrix of a linear map), each optionally `batch_size` blocks or columns at a time with every chunk rematerialized, so memory is bounded under `jit`, `vmap` and both differentiation modes; ported from `brentyi/jaxls` |
+| `substrax.control_flow` | Loops whose step count depends on the data, differentiable under `jit` and `vmap`: `while_loop(..., kind=...)` lowered to `lax.while_loop` (forward mode), a checkpointed loop (reverse mode in a fixed number of checkpoints via online treeverse checkpointing, Stumm and Walther 2010, Wang and Moin 2009) or nested scans up to `max_steps` (both modes); `scan` with the checkpointed lowering; write-once `buffers` updated in place; `unvmap_any`, `unvmap_all`, `unvmap_max`, and transform guards (`nondifferentiable`, `nondifferentiable_backward`, `nonbatchable`, `nontraceable`) |
+| `substrax.jacobians` | `block_jacobian` (one Jacobian per block of a per-block residual, selecting reverse or forward mode by block shape) and `materialize_linear_map` (materializing a linear map into its dense matrix), each optionally `batch_size` blocks or columns at a time with chunk-level rematerialization (`jax.checkpoint`), so memory stays bounded under `jit`, `vmap`, and forward or reverse differentiation |
 | `substrax.math` | Singularity-safe, `NaN`-preserving, second-order-differentiable JAX math primitives with zero dependencies beyond JAX: `pow2_divisor`, `safe_sqrt`, `safe_root`, `safe_norm` (single-`sqrt` HLO), `scaled_norm`, `safe_hypot`, `floor_at`, `safe_asinh` (Blue 1978 radix-2 exponent scaling), `safe_divide` (exact zero-bias double-`where`), and `@jax.custom_jvp` `safe_arccos`, `safe_arcsin`, `safe_atan2` (overflow-free power-of-two rescaled tangent) |
 | `substrax.solver` | Traced solver outcomes and implicit-differentiation tangent guards with zero dependencies beyond JAX and NumPy: append-only `Status` integer outcome codes (`SUCCESS`, `TERMINATED`, `STALLED_SUCCESS`, `MAX_ITERS`, `STALLED`, `NONFINITE`, `CONVERGENCE_FAILURE`, `LINEAR_SOLVE_FAILED`, `STEP_TOO_SMALL`, `INITIAL_FAILURE`, `PRIMAL_INFEASIBLE`, `DUAL_INFEASIBLE`, `DEFAULT`), traced `is_successful` and `combine_statuses`, host-boundary `message`, and `@jax.custom_jvp` `guard_unconverged_tangents` |
-| `substrax.testing` | Opt-in test infrastructure: fresh-interpreter runs with a chosen JAX configuration and typed reports (`report`, `report_as`), trace, compile and work counters (`TraceCounter`, `substrax.testing.compiles`, `counted_calls`), value-asserting NNX gradient checks (`substrax.testing.gradients`), the shared example tests a repository configures in pyproject and runs with `substrax-notebooks test` (`substrax.testing.example_suite`, with the `notebooks` extra), and a pytest plugin with `x64`, `devices` and `accelerator` markers and jax configuration isolation |
+| `substrax.testing` | Opt-in test infrastructure: fresh-interpreter runs with a chosen JAX configuration and typed reports (`report`, `report_as`), trace, compile and work counters (`TraceCounter`, `substrax.testing.compiles`, `counted_calls`), value-asserting NNX gradient checks (`substrax.testing.gradients`), problem-conditioned LAPACK numerical accuracy ratios and ULP checks (`substrax.testing.accuracy`: `assert_backward_error`, `assert_forward_error`, `assert_ulp_against_reference`, `backward_error_ratio`, `forward_error_ratio`, `mixed_condition_number`, `unit_roundoff`, `THRESHOLD`), the shared example tests a repository configures in pyproject and runs with `substrax-notebooks test` (`substrax.testing.example_suite`, with the `notebooks` extra), and a pytest plugin with `x64`, `devices` and `accelerator` markers and jax configuration isolation |
 | `substrax.devices` | `detect_devices()` (platform, device kind, count), `require_gpu()` (raises `GPUUnavailableError` unless the default backend is a GPU), `DeviceLike` and `visible_devices()` for typed device parameters, device placement, the batch-size recommendation table, and the `substrax-devices` command (`--require-gpu` exits 1 unless the default backend is a GPU) |
 | `substrax.mesh` | Device meshes with `Auto` axes by default, mesh rules and partition-spec helpers, sharding strategies (data, FSDP, tensor, pipeline, multi-dimensional) on `flax.nnx.spmd` |
 | `substrax.spmd` | Data-parallel sharding, batch placement from a sharding or a prefix of the batch, `spmd_train_step`, and metric collectives |
@@ -54,8 +54,16 @@ Each concern has one home and one test suite:
 | `substrax.tracking` | Step-wise experiment logging with console, file, Weights & Biases and MLflow backends |
 | `substrax.compute` | A project's jobs run on a compute backend: the job spec, the worker every backend runs, the `ComputeBackend` protocol with `local`, `modal` and `skypilot` backends found through entry points, the accelerator, CPU and memory a job requests, a manifest recording the devices a run got, and the `substrax-compute` command |
 | `substrax.notebooks` | An example script's clean notebook written from it (`convert`) and the read-only check that the committed notebook is exactly the one `convert` writes (`check_pair`); a clean copy executed from the repository root within one budget for the whole run, with its provenance (`substrax.notebooks.run.execute_example`); the repository's settings, read from `[tool.substrax.examples]` (`substrax.notebooks.config`); the example's docs page made from that run, opening with the example's title, then the command that runs it, with every output and figure of the run, its provenance and no local paths (`generate_page`), the checks of a committed page against the script and against a run of it (`check_page`, `compare_with_run`); the example guide's mechanical rules checked on one example (`substrax.notebooks.conformance.check_example`); the `substrax-notebooks` command (`convert`, `check`, `page`, `test`) and the `example-conformance` pre-commit hook, which runs `check` on changed examples; the rules they apply are the shared example guide, `docs/guides/writing-examples.md`, with its template; installed with the `notebooks` extra |
-| `substrax.typing`, `substrax.nnx_typing`, `substrax.records`, `substrax.examples` | The shared type aliases (`PyTree`, `JsonValue`, `CheckpointState`; `NnxState` and `PathEntry` over jax and flax), typed reading and writing of JSON records, and a repository's example scripts with each one's path from the root |
+| `substrax.typing`, `substrax.nnx_typing`, `substrax.records`, `substrax.examples`, `substrax.recipes` | The shared type aliases (`PyTree`, `JsonValue`, `CheckpointState`; `NnxState` and `PathEntry` over jax and flax), typed reading and writing of JSON records, and a repository's example scripts and published-scale `recipes/` with each one's path from the root |
 <!-- --8<-- [end:subpackages] -->
+
+Outside the Python package, Substrax also provides repository-level automation reused across the
+stack: published-scale `recipes/` discovery and execution paired with `examples/` (`substrax.recipes`,
+`substrax-notebooks recipe`, and `substrax-notebooks recipe-page`), the reusable CI workflow
+`.github/workflows/python-gates.yml` (lint, sharded tests, combined and changed-line coverage,
+security, wheel build/import verification, and strict docs builds), composite GitHub Actions under
+`.github/actions/` (`already-tested`, `audit-lock`, `check-release`, `main-moved`), and pre-commit
+hooks in `.pre-commit-hooks.yaml` (`no-dependabot-config` and `example-conformance`).
 
 Not in Substrax: optimizer algorithms and schedules (optax, which Substrax assembles from a
 config), loss scaling and gradient accumulation
@@ -181,7 +189,7 @@ docs page as the output its run captures, never as files it writes into `docs/`.
 
 `run_python` runs code in a fresh interpreter with the JAX settings a test chooses, and the opt-in
 pytest plugin adds device markers and fails a test that changes jax's global configuration, as
-jax's own test harness does.
+jax's own test suite does.
 `TraceCounter` asserts how many times a jitted function traced, and
 `substrax.testing.compiles.expect_compiles(n)` how many XLA programs a block built, for example
 that a second training step compiles nothing. `counted_calls` counts the Python functions a block
@@ -189,7 +197,11 @@ and the threads it starts run, and with `substrax.testing.jax_calls` its compile
 placements, so a test bounds a code path's work per iteration by count instead of time.
 `substrax.testing.gradients` checks a module's
 gradient in its parameters or its input against finite differences in float64 and returns it, so
-a test asserts the gradient's value, not only that it exists. For Flax NNX libraries,
+a test asserts the gradient's value, not only that it exists.
+`substrax.testing.accuracy` gates floating-point accuracy using problem-conditioned LAPACK ratios
+(`assert_backward_error`, `assert_forward_error`, `mixed_condition_number`, `backward_error_ratio`,
+`forward_error_ratio`, `unit_roundoff`, `THRESHOLD`) and dtype-scaled ULP comparisons
+(`assert_ulp_against_reference`). For Flax NNX libraries,
 `substrax.testing.nnx_rules` finds seed literals, `nnx.Rngs` probes and fallbacks, ignored
 `trainable=` metadata, salted hashes, modes `.eval()` cannot reach or a call-time flag overrides,
 and no-op `super().__init__()` in source; `substrax.testing.nnx_premises` measures the framework
@@ -465,13 +477,13 @@ touches the code or the tests takes minutes, not seconds.
 
 ## Documentation
 
-<https://substrax.readthedocs.io> — one page per subpackage under *API Reference*.
+<https://substrax.readthedocs.io> - one page per subpackage under *API Reference*.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports go to the address in
-[SECURITY.md](SECURITY.md), not to a public issue.
+See [CONTRIBUTING.md](https://github.com/avitai/substrax/blob/main/CONTRIBUTING.md). Security reports go to the address in
+[SECURITY.md](https://github.com/avitai/substrax/blob/main/SECURITY.md), not to a public issue.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT - see [LICENSE](https://github.com/avitai/substrax/blob/main/LICENSE).
