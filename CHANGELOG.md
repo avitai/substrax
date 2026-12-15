@@ -7,6 +7,13 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `.github/actions/audit-lock/audit_lock.py`: forward `--timeout` (default `30`s, up from
+  `pip-audit`'s `15`s default) and retry transient missing-report service errors (`ReadTimeoutError`
+  / HTTP 5xx) up to 3 attempts with bounded exponential backoff (`2`s, `4`s) while preserving
+  immediate failure on reported advisories and non-service errors.
+
 ## [0.1.45] - 2026-12-09
 
 ### Added

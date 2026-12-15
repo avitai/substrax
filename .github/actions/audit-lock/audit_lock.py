@@ -29,8 +29,10 @@ import shutil
 import subprocess  # nosec B404 - runs uv and uvx with fixed arguments
 import sys
 import tempfile
+import time
 import tomllib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,21 @@ from typing import Any
 DESCRIPTION = "Audit every extra a uv lockfile resolves."
 IGNORE_TABLE = "[tool.substrax.audit-lock.ignore]"
 PIP_AUDIT_FINDINGS_EXIT = 1  # pip-audit's exit status when it reports an advisory
+DEFAULT_TIMEOUT_SECONDS = 30  # pip-audit defaults to 15s, which times out on slow osv.dev bursts
+DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_RETRY_BACKOFF_SECONDS = 2.0
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _AuditOptions:
+    """Invocation and retry settings for one ``pip-audit`` lockfile audit."""
+
+    pip_audit_version: str
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS
+    retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS
+
+
 # pip-audit's vulnerability services. On one datarax lock (2026-10-26) OSV reported 16 advisories
 # where PyPI reported 13, among them a high-severity nbconvert one, so neither alone is the audit.
 SERVICES = ("pypi", "osv")
@@ -203,8 +220,59 @@ def _label(group: Sequence[str]) -> str:
     return ", ".join(group) or "(none)"
 
 
+def _audit_service(
+    service: str,
+    requirements: Path,
+    project_dir: Path,
+    work_dir: Path,
+    options: _AuditOptions,
+    *,
+    sleep: Callable[[float], None] | None = None,
+) -> Mapping[str, Any]:
+    """Run pip-audit against one vulnerability service with bounded retry on service errors.
+
+    ``pip-audit`` exits 1 both when it finds an advisory (writing the JSON report) and when the
+    upstream advisory service returns a transient HTTP 5xx or socket timeout (writing no report).
+    Only the missing-report failure is retried, with bounded exponential backoff.
+    """
+    sleep_fn = time.sleep if sleep is None else sleep
+    report = work_dir / f"report-{service}.json"
+    for attempt in range(1, options.max_attempts + 1):
+        report.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(dir=work_dir) as cache_dir:  # fresh: no stale advisories
+            audited = subprocess.run(  # noqa: S603  # nosec B603 - uvx with fixed arguments
+                [_tool("uvx"), "--from", f"pip-audit=={options.pip_audit_version}", "pip-audit",
+                 "--requirement", str(requirements), "--disable-pip", "--no-deps",
+                 "--vulnerability-service", service, "--timeout", str(options.timeout_seconds),
+                 "--cache-dir", cache_dir, "--format", "json", "--output", str(report)],
+                cwd=project_dir, check=False,
+            )  # fmt: skip
+        if audited.returncode not in (0, PIP_AUDIT_FINDINGS_EXIT):  # findings: the caller judges
+            raise subprocess.CalledProcessError(audited.returncode, audited.args)
+        if report.exists():
+            return json.loads(report.read_text(encoding="utf-8"))
+        if attempt < options.max_attempts:
+            delay = options.retry_backoff_seconds * (2 ** (attempt - 1))
+            print(
+                f"audit-lock: pip-audit exited {audited.returncode} against the {service} service "
+                f"without a report (attempt {attempt}/{options.max_attempts}); "
+                f"retrying in {delay:g}s",
+                file=sys.stderr,
+            )
+            sleep_fn(delay)
+    raise SystemExit(
+        f"audit-lock: pip-audit exited {PIP_AUDIT_FINDINGS_EXIT} against the {service} service "
+        f"without a report after {options.max_attempts} attempts; its own error is printed above"
+    )
+
+
 def _audit_group(
-    group: Sequence[str], project_dir: Path, work_dir: Path, pip_audit_version: str
+    group: Sequence[str],
+    project_dir: Path,
+    work_dir: Path,
+    options: _AuditOptions,
+    *,
+    sleep: Callable[[float], None] | None = None,
 ) -> list[Mapping[str, Any]]:
     """Export one group of extras from the lock and return each service's pip-audit JSON report.
 
@@ -219,26 +287,10 @@ def _audit_group(
          *extras, "--output-file", str(requirements)],
         cwd=project_dir, check=True, stdout=subprocess.DEVNULL,
     )  # fmt: skip
-    reports: list[Mapping[str, Any]] = []
-    for service in SERVICES:
-        report = work_dir / f"report-{service}.json"
-        with tempfile.TemporaryDirectory(dir=work_dir) as cache_dir:  # fresh: no stale advisories
-            audited = subprocess.run(  # noqa: S603  # nosec B603 - uvx with fixed arguments
-                [_tool("uvx"), "--from", f"pip-audit=={pip_audit_version}", "pip-audit",
-                 "--requirement", str(requirements), "--disable-pip", "--no-deps",
-                 "--vulnerability-service", service, "--cache-dir", cache_dir,
-                 "--format", "json", "--output", str(report)],
-                cwd=project_dir, check=False,
-            )  # fmt: skip
-        if audited.returncode not in (0, PIP_AUDIT_FINDINGS_EXIT):  # findings: the caller judges
-            raise subprocess.CalledProcessError(audited.returncode, audited.args)
-        if not report.exists():  # exit 1 is also a service error, which writes no report
-            raise SystemExit(
-                f"audit-lock: pip-audit exited {audited.returncode} against the {service} service "
-                "without a report; its own error is printed above"
-            )
-        reports.append(json.loads(report.read_text()))
-    return reports
+    return [
+        _audit_service(service, requirements, project_dir, work_dir, options, sleep=sleep)
+        for service in SERVICES
+    ]
 
 
 def _summary(
@@ -270,18 +322,50 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("--pip-audit-version", required=True, help="the pip-audit release to run")
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help="socket timeout in seconds forwarded to pip-audit",
+    )
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=DEFAULT_MAX_ATTEMPTS,
+        help="maximum attempts per vulnerability service on transient missing-report failures",
+    )
+    parser.add_argument(
+        "--retry-backoff",
+        type=float,
+        default=DEFAULT_RETRY_BACKOFF_SECONDS,
+        help="initial exponential backoff delay in seconds between retries",
+    )
     arguments = parser.parse_args(argv)
+    if arguments.timeout <= 0:
+        raise SystemExit(f"audit-lock: --timeout must be positive, got {arguments.timeout}")
+    if arguments.max_attempts <= 0:
+        raise SystemExit(
+            f"audit-lock: --max-attempts must be positive, got {arguments.max_attempts}"
+        )
+    if arguments.retry_backoff < 0:
+        raise SystemExit(
+            f"audit-lock: --retry-backoff must be non-negative, got {arguments.retry_backoff}"
+        )
     project_dir = Path.cwd()
     project = tomllib.loads((project_dir / "pyproject.toml").read_text(encoding="utf-8"))
     ignored = load_ignored(project)
     extras = list(project.get("project", {}).get("optional-dependencies", {}))
     groups = extras_groups(extras, declared_conflicts(project))
+    options = _AuditOptions(
+        pip_audit_version=arguments.pip_audit_version,
+        timeout_seconds=arguments.timeout,
+        max_attempts=arguments.max_attempts,
+        retry_backoff_seconds=arguments.retry_backoff,
+    )
     reports: list[Mapping[str, Any]] = []
     for group in groups:
         with tempfile.TemporaryDirectory() as work_dir:
-            reports.extend(
-                _audit_group(group, project_dir, Path(work_dir), arguments.pip_audit_version)
-            )
+            reports.extend(_audit_group(group, project_dir, Path(work_dir), options))
     unignored = findings(reports, ignored)
     stale = stale_ignores(reports, ignored)
     not_audited = skipped(reports)
