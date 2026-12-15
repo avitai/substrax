@@ -264,8 +264,10 @@ jobs:
               --randomly-seed="$SEED")
           fi
           # A shard measures part of the suite: the coverage job holds the floor over all of them.
-          # shellcheck disable=SC2086
-          uv run --no-sync pytest $PYTEST_ARGS "${shard[@]}" --cov-fail-under=0 --cov-report=xml
+          # PYTEST_ARGS may contain quoted expressions (such as -m "not integration"), so shlex
+          # parses it without shell word-splitting, globbing, or Bash 4+ builtins.
+          python3 -c 'import os, shlex, subprocess, sys; sys.exit(subprocess.run(["uv", "run", "--no-sync", "pytest", *shlex.split(os.environ.get("PYTEST_ARGS", "")), *sys.argv[1:]], check=False).returncode)' \
+            "${shard[@]}" --cov-fail-under=0 --cov-report=xml
           # A name of its own, so the coverage job finds every shard's data side by side.
           mv .coverage ".coverage.shard-$GROUP"
 
@@ -329,9 +331,8 @@ jobs:
           collect() {
             # --verbosity=-1 follows the caller's arguments: after a caller's -v it still prints
             # one id a line. pytest's own status fails the step; grep only picks the ids out.
-            # shellcheck disable=SC2086
-            uv run --no-sync pytest $PYTEST_ARGS --collect-only --verbosity=-1 --no-cov \
-              --randomly-seed="$SEED" "$@" > "$work/raw"
+            python3 -c 'import os, shlex, subprocess, sys; sys.exit(subprocess.run(["uv", "run", "--no-sync", "pytest", *shlex.split(os.environ.get("PYTEST_ARGS", "")), *sys.argv[1:]], check=False).returncode)' \
+              --collect-only --verbosity=-1 --no-cov --randomly-seed="$SEED" "$@" > "$work/raw"
             grep '::' "$work/raw" || true
           }
           # BSD's wc right-aligns its count; the arithmetic leaves the bare number on any system.
@@ -449,7 +450,7 @@ jobs:
       # Every extra the lock resolves, in groups that respect [tool.uv] conflicts, each audited by
       # a pinned pip-audit with a fresh advisory cache.
       - name: Audit the locked dependencies
-        uses: avitai/substrax/.github/actions/audit-lock@66ea9c185db08074b91e1da55a5c34748ec19a67
+        uses: avitai/substrax/.github/actions/audit-lock@7e4073fad0d00b5db71aae2d39a81c83f8e80727
 
       # Bandit runs whatever the audit found, so a red job names every scan that failed. One run,
       # the engineering guide's gate: its log lists each finding at the threshold it judges.

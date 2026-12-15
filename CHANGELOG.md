@@ -9,6 +9,10 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `.github/workflows/python-gates.yml`: parse `PYTEST_ARGS` with Python `shlex.split` in the `test`
+  and `shards` jobs so quoted expressions (such as `-m "not integration"`) stay intact without shell
+  word-splitting, globbing, or Bash 4+ builtins, and update the `audit-lock` action pin to
+  `7e4073fad0d00b5db71aae2d39a81c83f8e80727`.
 - `.github/actions/audit-lock/audit_lock.py`: forward `--timeout` (default `30`s, up from
   `pip-audit`'s `15`s default) and retry transient missing-report service errors (`ReadTimeoutError`
   / HTTP 5xx) up to 3 attempts with bounded exponential backoff (`2`s, `4`s) while preserving
