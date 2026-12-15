@@ -206,7 +206,7 @@ def _largest_intermediate(fn: Callable[..., Any], *args: Any) -> int:
                 yield int(np.prod(aval.shape))
             for param in eqn.params.values():
                 for sub in param if isinstance(param, tuple | list) else (param,):
-                    if isinstance(sub, jax.extend.core.Jaxpr):  # ClosedJaxpr is this class
+                    if isinstance(sub, jax.extend.core.Jaxpr):
                         yield from walk(sub.jaxpr)
 
     return max(walk(jax.make_jaxpr(fn)(*args).jaxpr))

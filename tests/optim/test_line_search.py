@@ -8,6 +8,7 @@ import numpy as np
 import optax
 import pytest
 from flax import nnx
+from jax.typing import DTypeLike
 
 from substrax.optim import switch_at, update_with_line_search, with_strong_state_types
 from substrax.testing import TraceCounter
@@ -19,7 +20,7 @@ TARGET = jnp.asarray([1.0, -2.0, 3.0, 0.5])
 class Quartic(nnx.Module):
     """A convex quartic whose loss also reads a non-parameter variable."""
 
-    def __init__(self, *, rngs: nnx.Rngs, param_dtype: jnp.dtype = jnp.float32) -> None:
+    def __init__(self, *, rngs: nnx.Rngs, param_dtype: DTypeLike = jnp.float32) -> None:
         super().__init__()
         self.w = nnx.Param(jax.random.normal(rngs.params(), (4,), param_dtype))
         self.scale = nnx.BatchStat(jnp.asarray(2.0, param_dtype))

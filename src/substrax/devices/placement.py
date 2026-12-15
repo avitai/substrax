@@ -38,7 +38,7 @@ from enum import Enum
 
 import jax
 import numpy as np
-from jax.sharding import Mesh, NamedSharding, PartitionSpec, SingleDeviceSharding
+from jax.sharding import make_single_device_sharding, Mesh, NamedSharding, PartitionSpec
 
 from substrax.devices.info import DeviceLike, visible_devices
 from substrax.typing import PyTree
@@ -235,7 +235,7 @@ class DevicePlacement:
             ```
         """
         device = device or self.default_device
-        sharding = SingleDeviceSharding(device)
+        sharding = make_single_device_sharding(device)
         return jax.device_put(data, sharding)
 
     def replicate_across_devices(

@@ -48,7 +48,7 @@ def _is_struct(x: PyTree) -> bool:
 
 def filter_make_jaxpr(
     fun: Callable[..., Any],
-) -> Callable[..., tuple[jax.extend.core.ClosedJaxpr, PyTree, PyTree]]:
+) -> Callable[..., tuple[jax.extend.core.Jaxpr, PyTree, PyTree]]:
     """Return ``jax.make_jaxpr`` of ``fun`` for arguments and outputs that are any pytree.
 
     Arguments with a ``shape`` and ``dtype`` (arrays and ``jax.ShapeDtypeStruct``) are traced;
@@ -58,14 +58,14 @@ def filter_make_jaxpr(
         fun: The function to trace, called as ``fun(*args, **kwargs)``.
 
     Returns:
-        A function of example arguments returning the ``ClosedJaxpr``, the output's arrays as
+        A function of example arguments returning the ``Jaxpr``, the output's arrays as
         ``jax.ShapeDtypeStruct``, and the output's non-array leaves.
     """
 
     @ft.wraps(fun)
     def _make_jaxpr(
         *args: PyTree, **kwargs: PyTree
-    ) -> tuple[jax.extend.core.ClosedJaxpr, PyTree, PyTree]:
+    ) -> tuple[jax.extend.core.Jaxpr, PyTree, PyTree]:
         """Trace ``fun`` at the example arguments."""
         dynamic, static = partition((args, kwargs), _is_struct)
         dynamic_flat, dynamic_treedef = jtu.tree_flatten(dynamic)

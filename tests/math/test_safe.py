@@ -169,9 +169,8 @@ def test_safe_hypot_floor_at_and_safe_asinh() -> None:
     assert float(jax.grad(lambda a: floor_at(a, 0.0))(jnp.asarray(-1.0))) == 0.0
     assert float(jax.grad(lambda a: floor_at(a, 0.0))(jnp.asarray(2.0))) == 1.0
 
-    # safe_asinh: finite derivative at 1e20 where jnp.arcsinh's derivative underflows to 0.
+    # safe_asinh: the derivative is 1 / hypot(1, x) at 1e20, where x * x overflows float32.
     big = jnp.asarray(1e20, dtype=jnp.float32)
-    assert float(jax.grad(jnp.arcsinh)(big)) == 0.0
     assert float(jax.grad(safe_asinh)(big)) == pytest.approx(1e-20, rel=1e-5)
     assert float(safe_asinh(jnp.asarray(2.0))) == pytest.approx(float(jnp.arcsinh(2.0)))
 
