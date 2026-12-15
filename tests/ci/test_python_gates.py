@@ -232,7 +232,13 @@ def test_the_tests_run_in_the_callers_shards() -> None:
     )
 
 
-def _pytest_arguments(tmp_path: Path, *, shards: str, group: str) -> list[str]:
+def _pytest_arguments(
+    tmp_path: Path,
+    *,
+    shards: str,
+    group: str,
+    pytest_args: str = "tests/ -p randomly -v",
+) -> list[str]:
     """The arguments the test step gives pytest, its ``uv`` stubbed to print them one a line.
 
     The stub writes ``.coverage`` as pytest-cov does, for the step to hand on.
@@ -245,7 +251,7 @@ def _pytest_arguments(tmp_path: Path, *, shards: str, group: str) -> list[str]:
     (shim / "uv").chmod(0o755)
     env = {
         "PATH": os.pathsep.join([str(shim), os.environ.get("PATH", "")]),
-        "PYTEST_ARGS": "tests/ -p randomly -v",
+        "PYTEST_ARGS": pytest_args,
         "SHARDS": shards,
         "GROUP": group,
         "SEED": "4242",
@@ -281,6 +287,60 @@ def test_an_unsharded_run_passes_no_split_or_seed(tmp_path: Path) -> None:
 
     assert not [argument for argument in arguments if argument.startswith(("--splits", "--group"))]
     assert not [argument for argument in arguments if argument.startswith("--randomly-seed")]
+
+
+@pytest.mark.parametrize(
+    ("pytest_args", "expected_args"),
+    [
+        (
+            '-n auto -q -m "not integration"',
+            ["-n", "auto", "-q", "-m", "not integration"],
+        ),
+        (
+            "-n auto -q -m not(integration)",
+            ["-n", "auto", "-q", "-m", "not(integration)"],
+        ),
+        ("", []),
+    ],
+)
+def test_pytest_args_preserve_quoted_expressions_and_empty_values_in_test_job(
+    tmp_path: Path, pytest_args: str, expected_args: list[str]
+) -> None:
+    """Quoted multi-word marker expressions reach pytest intact without shell splitting."""
+    arguments = _pytest_arguments(tmp_path, shards="[1]", group="1", pytest_args=pytest_args)
+
+    assert arguments == [
+        "run",
+        "--no-sync",
+        "pytest",
+        *expected_args,
+        "--cov-fail-under=0",
+        "--cov-report=xml",
+    ]
+
+
+def test_pytest_args_pass_shell_metacharacters_and_globs_literally_in_test_job(
+    tmp_path: Path,
+) -> None:
+    """Shell command substitutions, separators, and globs are never evaluated or expanded."""
+    (tmp_path / "sentinel.txt").write_text("do not expand", encoding="utf-8")
+    arguments = _pytest_arguments(
+        tmp_path,
+        shards="[1]",
+        group="1",
+        pytest_args="$(whoami); id *.txt",
+    )
+
+    assert arguments == [
+        "run",
+        "--no-sync",
+        "pytest",
+        "$(whoami);",
+        "id",
+        "*.txt",
+        "--cov-fail-under=0",
+        "--cov-report=xml",
+    ]
 
 
 def _packages_step(manager: str) -> dict[str, Any]:
@@ -422,7 +482,12 @@ _COLLECTION = [f"tests/test_demo.py::test_{index}" for index in range(8)]
 
 
 def _partition(
-    tmp_path: Path, groups: dict[str, list[str]], *, floor: str = "1", padded_wc: bool = False
+    tmp_path: Path,
+    groups: dict[str, list[str]],
+    *,
+    floor: str = "1",
+    padded_wc: bool = False,
+    pytest_args: str = "tests/ -p randomly -v",
 ) -> subprocess.CompletedProcess[str]:
     """The partition step, its ``uv`` stubbed to collect ``groups`` and to record its arguments.
 
@@ -440,6 +505,8 @@ def _partition(
     (shim / "uv").write_text(
         "#!/usr/bin/env bash\n"
         'printf \'%s\\n\' "$*" >> "$LISTING/calls"\n'
+        f'"{sys.executable}" -c \'import json, sys; print(json.dumps(sys.argv[1:]))\' "$@" '
+        '>> "$LISTING/argv.jsonl"\n'
         "group=all\n"
         'while [ $# -gt 0 ]; do [ "$1" = --group ] && group=$2; shift; done\n'
         'cat "$LISTING/$group"\n'
@@ -456,7 +523,7 @@ def _partition(
         (shim / "wc").chmod(0o755)
     env = {
         "PATH": os.pathsep.join([str(shim), os.environ.get("PATH", "")]),
-        "PYTEST_ARGS": "tests/ -p randomly -v",
+        "PYTEST_ARGS": pytest_args,
         "SHARDS": json.dumps([int(group) for group in groups]),
         "SEED": "4242",
         "FLOOR": floor,
@@ -505,6 +572,53 @@ def test_the_shards_collect_as_the_test_job_does_with_ids_one_a_line(tmp_path: P
         f"{collect} --randomly-seed=4242",
         f"{collect} --randomly-seed=4242 --splits 2 --group 1 --splitting-algorithm least_duration",
         f"{collect} --randomly-seed=4242 --splits 2 --group 2 --splitting-algorithm least_duration",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pytest_args", "expected_args"),
+    [
+        (
+            '-n auto -q -m "not integration"',
+            ["-n", "auto", "-q", "-m", "not integration"],
+        ),
+        (
+            "-n auto -q -m not(integration)",
+            ["-n", "auto", "-q", "-m", "not(integration)"],
+        ),
+        ("", []),
+        ("$(whoami); id", ["$(whoami);", "id"]),
+    ],
+)
+def test_shards_collect_preserves_pytest_args_token_boundaries(
+    tmp_path: Path, pytest_args: str, expected_args: list[str]
+) -> None:
+    """The shards check parses ``PYTEST_ARGS`` with the same token boundaries as ``test``."""
+    result = _partition(
+        tmp_path,
+        {"1": _COLLECTION[:3], "2": _COLLECTION[3:]},
+        pytest_args=pytest_args,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    recorded = [
+        json.loads(line)
+        for line in (tmp_path / "listing" / "argv.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    base = [
+        "run",
+        "--no-sync",
+        "pytest",
+        *expected_args,
+        "--collect-only",
+        "--verbosity=-1",
+        "--no-cov",
+        "--randomly-seed=4242",
+    ]
+    assert recorded == [
+        base,
+        [*base, "--splits", "2", "--group", "1", "--splitting-algorithm", "least_duration"],
+        [*base, "--splits", "2", "--group", "2", "--splitting-algorithm", "least_duration"],
     ]
 
 
@@ -1047,6 +1161,18 @@ def test_no_script_interpolates_an_input() -> None:
     ]
 
     assert interpolated == []
+
+
+def test_no_script_uses_bash_4_only_mapfile_or_readarray() -> None:
+    """macOS runners ship Bash 3.2, where ``mapfile`` and ``readarray`` are unavailable."""
+    offending = [
+        f"{name}: {step.get('name', step['run'][:40])}"
+        for name, job in _jobs().items()
+        for step in job.get("steps", [])
+        if "run" in step and re.search(r"\b(?:mapfile|readarray)\b", str(step["run"]))
+    ]
+
+    assert offending == []
 
 
 def test_it_uses_no_stack_repository_but_substrax() -> None:
