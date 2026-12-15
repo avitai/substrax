@@ -28,12 +28,11 @@ dependencies = [
   # The checkpoint store passes Orbax's per-array metadata reader the epath.Path it declares;
   # Orbax itself requires etils[epath].
   "etils[epath]>=1.14.0",
-  "flax>=0.12.9",
-  # jax 0.11.2 renamed jax.experimental.hijax.HiPrimitive, which flax 0.12.9 imports at
-  # module load (google/flax#5566 fixes it on main, unreleased); the cap lifts with the
-  # flax release that imports 0.11.2, which tests/ci/test_jax_cap.py detects.
-  "jax>=0.11.1,<0.11.2",
-  "jaxlib>=0.11.1,<0.11.2",
+  # 0.12.10 is the first flax that imports on jax 0.11.2 and later: 0.12.9 subclasses
+  # jax.experimental.hijax.HiPrimitive, which jax 0.11.2 removed.
+  "flax>=0.12.10",
+  "jax>=0.11.1",
+  "jaxlib>=0.11.1",
   "numpy>=1.24,<2.6.0",
   # substrax.optim builds optimizers over optax; below 0.2.8 optax calls
   # jax.config.update("jax_pmap_shmap_merge"), which jax removed in 0.10.
@@ -80,7 +79,7 @@ cuda12 = [
   # Named for the CUDA major version, as JAX names its own extras. jax[cuda12] resolves
   # jax-cuda12-plugin[with-cuda], which brings the pjrt package and the CUDA wheels in
   # versions matched to jax.
-  "jax[cuda12]>=0.11.1,<0.11.2"
+  "jax[cuda12]>=0.11.1"
 ]
 dev = [
   "bandit[toml]>=1.8.6",
@@ -314,7 +313,10 @@ filterwarnings = [
   # A target-free restore returns arrays as they were stored, so orbax reads the saved
   # sharding file and warns. A restore onto a target carries its own placement and never
   # triggers this; tests/checkpoint pins both sides.
-  "ignore:Sharding info not provided:UserWarning"
+  "ignore:Sharding info not provided:UserWarning",
+  # orbax-checkpoint names this class in annotations it evaluates at import, 0.12.13 included.
+  # Only orbax's modules are exempt: the same warning from substrax's own code is an error.
+  "ignore:jax.sharding.SingleDeviceSharding is deprecated:DeprecationWarning:orbax.*"
 ]
 markers = [
   "contract: marks tests that pin repository policy",

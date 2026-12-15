@@ -82,10 +82,9 @@ uv add "substrax[modal]"   # the Modal compute backend
 ```
 
 <!-- --8<-- [start:requirements] -->
-Substrax requires Python 3.12 or later (CI runs 3.12 and 3.13), `jax` and `jaxlib` 0.11.1,
-`flax>=0.12.9`, `optax>=0.2.8`, `orbax-checkpoint>=0.11.33`, `etils[epath]>=1.14.0`,
-`numpy>=1.24,<2.6` and `pydantic>=2.10`. jax is capped below 0.11.2 until a flax release works with it
-(`pyproject.toml` records why). The `cuda12` and `metal` extras select the JAX backend.
+Substrax requires Python 3.12 or later (CI runs 3.12 and 3.13), `jax` and `jaxlib` `>=0.11.1`,
+`flax>=0.12.10`, `optax>=0.2.8`, `orbax-checkpoint>=0.11.33`, `etils[epath]>=1.14.0`,
+`numpy>=1.24,<2.6` and `pydantic>=2.10`. The `cuda12` and `metal` extras select the JAX backend.
 <!-- --8<-- [end:requirements] -->
 
 ## Quick start

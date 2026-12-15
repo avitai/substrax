@@ -7,7 +7,24 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Breaking
+
+- Requires `flax>=0.12.10`, the first release that imports on jax 0.11.2 and later. flax 0.12.9
+  subclasses `jax.experimental.hijax.HiPrimitive`, which jax 0.11.2 removed.
+
+### Changed
+
+- `jax`, `jaxlib` and `jax[cuda12]` have no upper bound; they were capped below 0.11.2. The lock
+  moves jax from 0.11.1 to 0.12.1 and flax from 0.12.9 to 0.12.12.
+- `DevicePlacement.place_on_device` builds its sharding with `jax.sharding.make_single_device_sharding`;
+  jax 0.12.1 deprecates `jax.sharding.SingleDeviceSharding`.
+
 ### Fixed
+
+- `tests/ci/test_flax_jax_pair.py` runs a flax Variable on the resolved jax and checks the declared
+  ranges. The test it replaces looked for the text `HiPrimitive` in flax's source, which
+  `VJPHiPrimitive` in flax 0.12.10 and later also contains, so it never reported that the cap could
+  go.
 
 - `.github/workflows/python-gates.yml`: parse `PYTEST_ARGS` with Python `shlex.split` in the `test`
   and `shards` jobs so quoted expressions (such as `-m "not integration"`) stay intact without shell

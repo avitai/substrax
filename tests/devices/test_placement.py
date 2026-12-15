@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.sharding import Mesh, SingleDeviceSharding
+from jax.sharding import Mesh
 
 from substrax.devices import (
     BatchSizeRecommendation,
@@ -106,7 +106,7 @@ class TestPlaceOnDevice:
         result = placement.place_on_device(data, device)
 
         assert isinstance(result, jax.Array)
-        assert isinstance(result.sharding, SingleDeviceSharding)
+        assert result.devices() == {device}
         np.testing.assert_allclose(np.asarray(result), np.ones((4, 8)))
 
     def test_place_pytree(

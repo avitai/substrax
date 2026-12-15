@@ -262,6 +262,9 @@ def floor_at(x: ArrayLike, min_value: ArrayLike) -> jax.Array:
 def safe_asinh(x: ArrayLike) -> jax.Array:
     """Inverse hyperbolic sine whose derivative ``1 / hypot(1, x)`` does not overflow.
 
+    Below jax 0.12.0 ``jnp.arcsinh`` differentiates through ``x * x``, so its float32 derivative
+    is 0 once ``x * x`` overflows.
+
     Args:
         x: Input values.
 
