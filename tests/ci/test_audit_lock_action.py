@@ -55,6 +55,16 @@ while [ $# -gt 0 ]; do
   if [ "$1" = "--output" ]; then output="$2"; shift; fi
   shift
 done
+if [ -n "${FAKE_FAIL_ONCE_SERVICE:-}" ] && [ "$service" = "$FAKE_FAIL_ONCE_SERVICE" ]; then
+  count_file="$FAKE_ATTEMPT_COUNTER"
+  count=0
+  if [ -f "$count_file" ]; then count=$(cat "$count_file"); fi
+  count=$((count + 1))
+  printf '%s' "$count" > "$count_file"
+  if [ "$count" -le "${FAKE_FAIL_COUNT:-1}" ]; then
+    exit 1
+  fi
+fi
 if [ -n "${FAKE_NO_REPORT:-}" ]; then
   : # pip-audit after a service error: it writes no report
 elif [ "$service" = "osv" ] && [ -n "${FAKE_REPORT_OSV:-}" ]; then
@@ -221,6 +231,9 @@ class TestMain:
         monkeypatch.delenv("FAKE_UV_EXIT", raising=False)
         monkeypatch.delenv("FAKE_PIP_AUDIT_EXIT", raising=False)
         monkeypatch.delenv("FAKE_NO_REPORT", raising=False)
+        monkeypatch.delenv("FAKE_FAIL_ONCE_SERVICE", raising=False)
+        monkeypatch.delenv("FAKE_FAIL_COUNT", raising=False)
+        monkeypatch.setenv("FAKE_ATTEMPT_COUNTER", str(tmp_path / "attempts.txt"))
         self.report(tmp_path, monkeypatch, _report(("pkg", [])))
         return project
 
@@ -269,7 +282,7 @@ class TestMain:
         assert len(audits) == 4
         for call in audits:
             assert f"--from pip-audit=={PIP_AUDIT_VERSION} pip-audit" in call
-            for flag in ("--requirement", "--disable-pip", "--no-deps", "--cache-dir"):
+            for flag in ("--requirement", "--disable-pip", "--no-deps", "--timeout", "--cache-dir"):
                 assert flag in call
             assert "--format json" in call
         cache_dirs = [re.search(r"--cache-dir (\S+)", call) for call in audits]
@@ -408,11 +421,51 @@ class TestMain:
     ) -> None:
         # pip-audit exits 1 both on an advisory and on a service error; only the advisory run
         # writes a report, so a missing one is the service failing, never a clean result.
+        sleeps: list[float] = []
+        monkeypatch.setattr(audit.time, "sleep", sleeps.append)
         monkeypatch.setenv("FAKE_PIP_AUDIT_EXIT", "1")
         monkeypatch.setenv("FAKE_NO_REPORT", "1")
 
         with pytest.raises(SystemExit, match=r"pip-audit .*pypi.* without a report"):
             self.run(audit)
+        assert sleeps == [2.0, 4.0]
+
+    def test_transient_service_failure_retries_with_backoff_and_succeeds(
+        self,
+        audit: ModuleType,
+        project: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        sleeps: list[float] = []
+        monkeypatch.setattr(audit.time, "sleep", sleeps.append)
+        monkeypatch.setenv("FAKE_FAIL_ONCE_SERVICE", "osv")
+        monkeypatch.setenv("FAKE_FAIL_COUNT", "2")
+
+        assert self.run(audit) == 0
+        assert sleeps == [2.0, 4.0]
+        err = capsys.readouterr().err
+        assert "attempt 1/3" in err
+        assert "attempt 2/3" in err
+        osv_calls = [c for c in self.calls(project) if "--vulnerability-service osv" in c]
+        assert len(osv_calls) == 4  # 3 attempts on group 1 + 1 attempt on group 2
+
+    def test_advisory_exit_with_report_is_not_retried(
+        self,
+        audit: ModuleType,
+        project: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        sleeps: list[float] = []
+        monkeypatch.setattr(audit.time, "sleep", sleeps.append)
+        self.report(tmp_path, monkeypatch, _report(("pkg", [_vuln("PYSEC-1")])))
+        monkeypatch.setenv("FAKE_PIP_AUDIT_EXIT", "1")
+
+        assert self.run(audit) == 1
+        assert sleeps == []
+        audits = [c for c in self.calls(project) if c.startswith("uvx ")]
+        assert len(audits) == 4
 
     @pytest.mark.usefixtures("project")
     def test_a_missing_uv_names_setup_uv(
