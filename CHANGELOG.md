@@ -7,6 +7,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.solver.guard_nonfinite_tangents`: single-argument `@jax.custom_jvp` tangent guard
+  whose primal body is a strictly linear identity and whose `defjvp` rule poisons first- and
+  higher-order derivatives to `NaN` whenever any primal entry is non-finite, enabling linear
+  tangent solvers inside `jax.lax.custom_root` to transpose cleanly under JAX 0.12+ deferred
+  reverse-mode differentiation while preserving refused-primal derivative poisoning.
+
 ### Breaking
 
 - Requires `flax>=0.12.10`, the first release that imports on jax 0.11.2 and later. flax 0.12.9
