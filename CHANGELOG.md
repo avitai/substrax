@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.46] - 2026-12-19
+
 ### Added
 
 - `substrax.solver.guard_nonfinite_tangents`: single-argument `@jax.custom_jvp` tangent guard
@@ -1763,7 +1765,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.45...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.46...HEAD
+[0.1.46]: https://github.com/avitai/substrax/compare/v0.1.45...v0.1.46
 [0.1.45]: https://github.com/avitai/substrax/compare/v0.1.44...v0.1.45
 [0.1.44]: https://github.com/avitai/substrax/compare/v0.1.43...v0.1.44
 [0.1.43]: https://github.com/avitai/substrax/compare/v0.1.42...v0.1.43
