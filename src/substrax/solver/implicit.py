@@ -71,6 +71,16 @@ def guard_unconverged_tangents(  # noqa: DOC502  # raised by _validate_converged
     return value
 
 
+def _scale_tangents_by_flag(flag: jax.Array, value_dot: jax.Array) -> jax.Array:
+    """Multiply ``value_dot`` by ``1`` when ``flag`` holds and by ``NaN`` otherwise."""
+    scale = jnp.where(
+        flag,
+        jnp.ones((), dtype=value_dot.dtype),
+        jnp.asarray(jnp.nan, dtype=value_dot.dtype),
+    )
+    return scale * value_dot
+
+
 def _guard_unconverged_tangents_jvp(
     primals: tuple[jax.Array, jax.Array],
     tangents: tuple[jax.Array, jax.Array],
@@ -79,15 +89,50 @@ def _guard_unconverged_tangents_jvp(
     value, is_converged = primals
     flag = _validate_converged_flag(is_converged)
     value_dot, _ = tangents
-    scale = jnp.where(
-        flag,
-        jnp.ones((), dtype=value_dot.dtype),
-        jnp.asarray(jnp.nan, dtype=value_dot.dtype),
-    )
-    return guard_unconverged_tangents(value, flag), scale * value_dot
+    return guard_unconverged_tangents(value, flag), _scale_tangents_by_flag(flag, value_dot)
 
 
 guard_unconverged_tangents.defjvp(_guard_unconverged_tangents_jvp)
 
 
-__all__ = ["guard_unconverged_tangents"]
+@jax.custom_jvp
+def guard_nonfinite_tangents(value: jax.Array) -> jax.Array:
+    """Return ``value`` unchanged while poisoning derivatives if any primal entry is non-finite.
+
+    Unlike :func:`guard_unconverged_tangents`, which consumes an external scalar boolean flag,
+    this single-argument guard inspects ``jnp.all(jnp.isfinite(value))`` strictly inside its
+    ``defjvp`` rule while keeping the primal body a pure linear identity (``return value``).
+    Keeping the primal body linear avoids emitting non-transposable ``is_finite`` / ``reduce_and``
+    primitives into linear traces, so linear tangent solvers passed to
+    :func:`jax.lax.custom_root` transpose cleanly under deferred reverse-mode differentiation
+    while still poisoning first- and higher-order derivatives whenever a primal solve is refused
+    with ``NaN`` or ``Inf``.
+
+    Args:
+        value: Solver output array for one solve instance (batch across instances with
+            :func:`jax.vmap` so each lane checks its own finiteness independently).
+
+    Returns:
+        Primal ``value`` unchanged; ``NaN`` tangents and cotangents when any entry of ``value``
+        is non-finite.
+    """
+    return value
+
+
+def _guard_nonfinite_tangents_jvp(
+    primals: tuple[jax.Array],
+    tangents: tuple[jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Multiply tangent vectors by ``1`` when ``value`` is finite and ``NaN`` otherwise."""
+    (value,) = primals
+    (value_dot,) = tangents
+    return (
+        guard_nonfinite_tangents(value),
+        _scale_tangents_by_flag(jnp.all(jnp.isfinite(value)), value_dot),
+    )
+
+
+guard_nonfinite_tangents.defjvp(_guard_nonfinite_tangents_jvp)
+
+
+__all__ = ["guard_nonfinite_tangents", "guard_unconverged_tangents"]

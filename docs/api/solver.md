@@ -17,6 +17,11 @@ with zero external dependencies beyond `jax`, `jax.numpy`, and `numpy`:
   boolean `is_converged` flag (batch across instances with `jax.vmap`), returning `value` unchanged
   on device without host synchronization while poisoning first- and higher-order derivatives to
   `NaN` whenever `~is_converged`.
+- `guard_nonfinite_tangents(value)`: single-argument `@jax.custom_jvp` guard whose primal body is
+  a pure linear identity (`return value`) and whose `defjvp` rule poisons first- and higher-order
+  derivatives to `NaN` whenever any entry of `value` is non-finite. Because the primal body emits
+  no non-linear `is_finite` or `reduce_and` primitives, linear tangent solvers passed to
+  `jax.lax.custom_root` transpose cleanly under deferred reverse-mode differentiation.
 
 ## Masking unconverged batch lanes for shared parameters
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import enum
 import inspect
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -20,6 +21,7 @@ import pytest
 
 from substrax.solver import (
     combine_statuses,
+    guard_nonfinite_tangents,
     guard_unconverged_tangents,
     is_successful,
     message,
@@ -382,4 +384,128 @@ class TestGuardUnconvergedTangents:
         )
         assert bool(
             jnp.all(jnp.isnan(jax.grad(lambda v: jnp.sum(cond_guarded(v, jnp.asarray(False))))(x0)))
+        )
+
+
+class TestGuardNonfiniteTangents:
+    """``guard_nonfinite_tangents`` stays linear in primals and poisons non-finite derivatives."""
+
+    def test_primal_trace_has_no_nonlinear_reductions_and_preserves_values(self) -> None:
+        vec = jnp.array([1.5, -2.0, 3.25], dtype=jnp.float32)
+        jaxpr = jax.make_jaxpr(guard_nonfinite_tangents)(vec)
+        prim_names = {eqn.primitive.name for eqn in jaxpr.jaxpr.eqns}
+        assert "reduce_and" not in prim_names
+        assert "is_finite" not in prim_names
+        np.testing.assert_array_equal(np.asarray(guard_nonfinite_tangents(vec)), np.asarray(vec))
+
+        refused = jnp.array([jnp.nan, jnp.inf, -jnp.inf], dtype=jnp.float32)
+        out = guard_nonfinite_tangents(refused)
+        assert bool(jnp.isnan(out[0]))
+        assert bool(jnp.isposinf(out[1]))
+        assert bool(jnp.isneginf(out[2]))
+
+    @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64, jnp.complex64, jnp.complex128])
+    def test_poisons_first_and_second_order_derivatives_on_nonfinite_primals(
+        self, dtype: jnp.dtype
+    ) -> None:
+        with jax.enable_x64(True):
+            finite_x = jnp.asarray([2.0, -3.0], dtype=dtype)
+            tangent = jnp.ones_like(finite_x)
+            val_ok, jvp_ok = jax.jvp(
+                lambda x: guard_nonfinite_tangents(x**2), (finite_x,), (tangent,)
+            )
+            np.testing.assert_array_equal(np.asarray(val_ok), np.asarray(finite_x**2))
+            np.testing.assert_array_equal(np.asarray(jvp_ok), np.asarray(2.0 * finite_x))
+
+            for bad_scalar in (jnp.nan, jnp.inf, -jnp.inf):
+                bad_x = jnp.asarray([bad_scalar, 1.0], dtype=dtype)
+                _, jvp_bad = jax.jvp(guard_nonfinite_tangents, (bad_x,), (tangent,))
+                assert bool(jnp.all(jnp.isnan(jvp_bad)))
+
+            if jnp.issubdtype(dtype, jnp.floating):
+                x0 = jnp.asarray([2.0, -1.5], dtype=dtype)
+                poison_offset = jnp.asarray([jnp.nan, 0.0], dtype=dtype)
+
+                def refused_fn(x: jax.Array) -> jax.Array:
+                    return jnp.sum(guard_nonfinite_tangents(x**3 + poison_offset))
+
+                assert bool(jnp.all(jnp.isnan(jax.grad(refused_fn)(x0))))
+                assert bool(jnp.all(jnp.isnan(jax.hessian(refused_fn)(x0))))
+
+                def ok_fn(x: jax.Array) -> jax.Array:
+                    return jnp.sum(guard_nonfinite_tangents(x**3))
+
+                np.testing.assert_array_equal(
+                    np.asarray(jax.grad(ok_fn)(x0)), np.asarray(3.0 * x0**2)
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(jax.hessian(ok_fn)(x0)), np.diag(np.asarray(6.0 * x0))
+                )
+
+    def test_composes_with_custom_root_linear_transpose_and_mixed_vmap(self) -> None:
+        a_good = jnp.array([[2.0, 0.5], [0.0, 4.0]], dtype=jnp.float32)
+        a_sing = jnp.array([[1.0, 0.0], [0.0, 0.0]], dtype=jnp.float32)
+        rhs = jnp.array([1.0, 2.0], dtype=jnp.float32)
+        weights = jnp.array([1.0, -1.0], dtype=jnp.float32)
+
+        def tangent_solve(lin_op: Callable[[jax.Array], jax.Array], b_vec: jax.Array) -> jax.Array:
+            def _solve(mv: Callable[[jax.Array], jax.Array], b_in: jax.Array) -> jax.Array:
+                mat = jax.jacfwd(mv)(jnp.zeros_like(b_in))
+                ok = jnp.abs(jnp.linalg.det(mat)) > 1e-6
+                safe_mat = jnp.where(ok, mat, jnp.eye(b_in.shape[0], dtype=b_in.dtype))
+                sol = jnp.linalg.solve(safe_mat, b_in)
+                return jnp.where(ok, sol, jnp.full_like(b_in, jnp.nan))
+
+            sol = jax.lax.custom_linear_solve(lin_op, b_vec, solve=_solve, transpose_solve=_solve)
+            return guard_nonfinite_tangents(sol)
+
+        def solve_root(mat: jax.Array, theta: jax.Array) -> jax.Array:
+            def _forward(_f: Callable[[jax.Array], jax.Array], _x0: jax.Array) -> jax.Array:
+                ok = jnp.abs(jnp.linalg.det(mat)) > 1e-6
+                safe_mat = jnp.where(ok, mat, jnp.eye(theta.shape[0], dtype=theta.dtype))
+                sol = jnp.linalg.solve(safe_mat, theta)
+                return jnp.where(ok, sol, jnp.full_like(theta, jnp.nan))
+
+            return jax.lax.custom_root(
+                lambda y: mat @ y - theta,
+                jnp.zeros_like(theta),
+                _forward,
+                tangent_solve,
+            )
+
+        # Exact inverse of [[2, 0.5], [0, 4]] is [[0.5, -0.0625], [0, 0.25]];
+        # all entries of inv_a, inv_a^T @ weights, and inv_a^T @ inv_a are exact binary floats.
+        inv_a = np.array([[0.5, -0.0625], [0.0, 0.25]], dtype=np.float32)
+        expected_grad = inv_a.T @ np.asarray(weights)
+        grad_val = jax.jit(jax.grad(lambda th: jnp.dot(solve_root(a_good, th), weights)))(rhs)
+        np.testing.assert_array_equal(np.asarray(grad_val), expected_grad)
+
+        jac_rev = jax.jit(jax.jacrev(lambda th: solve_root(a_good, th)))(rhs)
+        jac_fwd = jax.jit(jax.jacfwd(lambda th: solve_root(a_good, th)))(rhs)
+        np.testing.assert_array_equal(np.asarray(jac_rev), inv_a)
+        np.testing.assert_array_equal(np.asarray(jac_fwd), inv_a)
+
+        hess = jax.jit(jax.hessian(lambda th: 0.5 * jnp.sum(solve_root(a_good, th) ** 2)))(rhs)
+        np.testing.assert_array_equal(np.asarray(hess), inv_a.T @ inv_a)
+
+        mixed_grads = jax.jit(
+            jax.vmap(lambda m, th: jax.grad(lambda t: jnp.dot(solve_root(m, t), weights))(th))
+        )(jnp.stack([a_good, a_sing]), jnp.stack([rhs, rhs]))
+        np.testing.assert_array_equal(np.asarray(mixed_grads[0]), expected_grad)
+        assert bool(jnp.all(jnp.isnan(mixed_grads[1])))
+
+        # Standalone refused linear solve poisons derivatives w.r.t. RHS and operator.
+        assert bool(
+            jnp.all(
+                jnp.isnan(jax.grad(lambda b: jnp.sum(tangent_solve(lambda x: a_sing @ x, b)))(rhs))
+            )
+        )
+        assert bool(
+            jnp.all(
+                jnp.isnan(
+                    jax.hessian(
+                        lambda b: 0.5 * jnp.sum(tangent_solve(lambda x: a_sing @ x, b) ** 2)
+                    )(rhs)
+                )
+            )
         )
