@@ -7,6 +7,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- `.github/workflows/python-gates.yml`, `.github/workflows/{ci,codspeed,examples}.yml`,
+  `pyproject.toml`: bump the pinned `uv` version to `0.13.4`, default `locked-wheel-deps` to
+  `true` using strict lockfile constraints (`uv pip install -c`), add a weekly non-blocking
+  `upstream-compat.yml` canary (`--exclude-newer false`), and configure `[tool.uv]`
+  `required-version = ">=0.13.4"` with a 7-day external `exclude-newer` cooldown.
+
 ## [0.1.47] - 2026-12-20
 
 ### Added

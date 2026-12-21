@@ -437,7 +437,14 @@ convention = "google"
 max-args = 8
 
 [tool.uv]
+# Ignore external packages uploaded within the last 7 days when resolving or upgrading locks.
+exclude-newer = "7 days"
 python-preference = "only-managed"
+# 0.11.8 keeps uv.lock stable with relative exclude-newer; 0.13.4 drops the compromised emSign root.
+required-version = ">=0.13.4"
+
+[tool.uv.exclude-newer-package]
+substrax = false
 
 [tool.uv.pip]
 find-links = [

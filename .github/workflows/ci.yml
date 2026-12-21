@@ -67,7 +67,7 @@ jobs:
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
           # The uv python-gates.yml pins, so these jobs and the gates resolve alike.
-          version: "0.13.1"
+          version: "0.13.4"
           enable-cache: true
           prune-cache: true
 

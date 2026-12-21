@@ -1293,32 +1293,35 @@ def test_each_install_step_configures_git_auth_only_when_git_token_is_set(
     assert calls_with[0] == "gh auth setup-git --hostname github.com", calls_with
 
 
-def test_build_installs_wheel_from_pypi_by_default_and_from_lock_when_requested(
+def test_build_installs_wheel_with_locked_constraints_by_default_and_allows_unpinned_opt_out(
     tmp_path: Path,
 ) -> None:
-    """Public packages keep proving PyPI resolvability; repositories whose runtime dependencies
-    come from ``[tool.uv.sources]`` opt into ``locked-wheel-deps`` so the clean wheel install
-    resolves against the exported non-dev lock while still validating wheel metadata."""
+    """PR build verification constrains the wheel install to exported non-dev lockfile versions
+    via ``-c`` by default so day-0 external PyPI uploads cannot break unrelated PRs while still
+    validating wheel metadata; callers can opt into unpinned PyPI resolution with
+    ``locked-wheel-deps: false``."""
     declared = _workflow()["on"]["workflow_call"]["inputs"]["locked-wheel-deps"]
     step = _wheel_install_step()
     assert declared["type"] == "boolean"
-    assert declared["default"] == "false"
+    assert declared["default"] == "true"
     assert _env(step)["LOCKED_WHEEL_DEPS"] == "${{ inputs.locked-wheel-deps }}"
 
     default_res, default_calls = _run_shimmed_install(
-        tmp_path / "default", "build", gh_auth="", locked_wheel_deps="false"
+        tmp_path / "default", "build", gh_auth="", locked_wheel_deps="true"
     )
-    locked_res, locked_calls = _run_shimmed_install(
-        tmp_path / "locked", "build", gh_auth="", locked_wheel_deps="true"
+    unpinned_res, unpinned_calls = _run_shimmed_install(
+        tmp_path / "unpinned", "build", gh_auth="", locked_wheel_deps="false"
     )
 
     assert default_res.returncode == 0, default_res.stderr
-    assert locked_res.returncode == 0, locked_res.stderr
-    assert not any("uv export" in call for call in default_calls), default_calls
-    assert default_calls[-1] == "uv pip install dist/demo-0.1.0-py3-none-any.whl"
+    assert unpinned_res.returncode == 0, unpinned_res.stderr
     assert any(
-        call.startswith("uv export --frozen --no-dev --no-emit-project --no-hashes --output-file ")
-        for call in locked_calls
-    ), locked_calls
-    assert locked_calls[-1].startswith("uv pip install -r ")
-    assert locked_calls[-1].endswith(" dist/demo-0.1.0-py3-none-any.whl")
+        call.startswith(
+            "uv export --frozen --no-dev --no-emit-project --no-hashes --no-header --output-file "
+        )
+        for call in default_calls
+    ), default_calls
+    assert default_calls[-1].startswith("uv pip install -c ")
+    assert default_calls[-1].endswith(" dist/demo-0.1.0-py3-none-any.whl")
+    assert not any("uv export" in call for call in unpinned_calls), unpinned_calls
+    assert unpinned_calls[-1] == "uv pip install dist/demo-0.1.0-py3-none-any.whl"

@@ -42,7 +42,7 @@ on:
       uv-version:
         description: The uv the job installs, one version across the stack.
         type: string
-        default: "0.13.1"
+        default: "0.13.4"
     secrets:
       CODSPEED_TOKEN:
         description: A CodSpeed upload token, for a repository that does not use OIDC.
