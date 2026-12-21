@@ -192,11 +192,13 @@ in forward mode only, such as a `lax.while_loop`, with `modes=("fwd",)`. The gra
 computed in a mode that was checked: in reverse mode when `"rev"` is among them, and with
 `jax.jacfwd` otherwise, which takes one pass per component of what is differentiated.
 
-The step is 1e-6, PyTorch `gradcheck`'s default, not `check_grads`' own 1e-4. A central
-difference's truncation error grows as the step squared: at 1e-4 it failed correct gradients of
-modules with strong curvature along the direction, and of modules with a parameter within a step of
-a `leaky_relu` kink, where the difference straddles the kink. In float64 the rounding a smaller step
-brings stays near 1e-10 relative.
+The step defaults to `1e-6`, PyTorch `gradcheck`'s default, not `check_grads`' own `1e-4`, and can
+be overridden with `eps=` (a finite positive float). A central difference's truncation error grows
+as the step squared: at 1e-4 it failed correct gradients of modules with strong curvature along the
+direction, and of modules with a parameter within a step of a `leaky_relu` kink, where the
+difference straddles the kink. In float64 the rounding a smaller step brings stays near 1e-10
+relative. `check_parameter_gradients` also accepts `wrt=` (default `nnx.Param`), any Flax NNX
+filter selecting the state to differentiate while holding the rest fixed.
 
 The check runs on a float64 copy of the module, split in tree mode: a derivative summed over many
 output elements is below a float32 finite difference's resolution (`check_grads`'s default
