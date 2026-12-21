@@ -53,6 +53,7 @@ from substrax.control_flow import (
     while_loop,
 )
 from substrax.control_flow.errors import branched_error_if, error_if
+from substrax.devices import build_remat_offload_policy
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 
@@ -763,6 +764,27 @@ def test_scan_with_remat_matches_reference_in_primal_grad_and_vmap(
         got_batch = jax.jit(jax.vmap(jax.grad(scan_loss)))(batch_init)
         ref_batch = jax.jit(jax.vmap(jax.grad(ref_loss)))(batch_init)
         assert_forward_error(got_batch, ref_batch, condition=kappa_grad, what="scan remat vmap")
+
+
+def test_scan_checkpoint_name_tag_emits_host_offload_in_backward_jaxpr() -> None:
+    """Tagging the input carry allows name-based offload policies to emit host transfers."""
+    policy = build_remat_offload_policy(mode="state", checkpoint_names=("step_carry",))
+    remat = RematConfig(policy=policy, checkpoint_name_tag="step_carry")
+
+    def step(carry: jax.Array, x: jax.Array) -> tuple[jax.Array, None]:
+        return jnp.sin(carry + x) * jnp.asarray(0.9, dtype=carry.dtype) + carry * jnp.asarray(
+            0.1, dtype=carry.dtype
+        ), None
+
+    def loss(c0: jax.Array, xs: jax.Array) -> jax.Array:
+        cf, _ = scan(step, c0, xs, kind="lax", remat=remat)
+        return jnp.sum(cf * cf)
+
+    c0 = jnp.ones((8,), dtype=jnp.float32)
+    xs = jnp.ones((4, 8), dtype=jnp.float32)
+    jaxpr_text = str(jax.make_jaxpr(jax.grad(loss))(c0, xs))
+    assert "Host" in jaxpr_text or "pinned_host" in jaxpr_text
+    assert "device_put" in jaxpr_text
 
 
 def test_scan_remat_policy_changes_jaxpr_recomputation() -> None:
