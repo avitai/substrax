@@ -13,6 +13,7 @@ import pytest
 from flax import nnx
 
 from substrax.nnx_typing import NnxState
+from substrax.testing.accuracy import assert_forward_error
 from substrax.testing.gradients import check_input_gradients, check_parameter_gradients
 
 
@@ -270,3 +271,79 @@ def test_a_correct_gradient_near_a_kink_passes() -> None:
     one side.
     """
     check_parameter_gradients(_Scalar(5e-5), lambda m: jax.nn.leaky_relu(m.p[...], 0.2))
+
+
+@pytest.mark.parametrize(
+    "bad_eps", [0.0, -1e-6, float("nan"), float("inf"), True, False, np.bool_(True)]
+)
+def test_invalid_eps_is_refused_before_evaluating_loss(bad_eps: float) -> None:
+    called = False
+
+    def param_loss(module: _Affine) -> jax.Array:
+        nonlocal called
+        called = True
+        return _loss_in_parameters(module)
+
+    def input_loss(module: _Affine, x: jax.Array) -> jax.Array:
+        nonlocal called
+        called = True
+        return _loss_in_input(module, x)
+
+    with pytest.raises(ValueError, match="eps"):
+        check_parameter_gradients(_Affine(), param_loss, eps=bad_eps)
+    with pytest.raises(ValueError, match="eps"):
+        check_input_gradients(_Affine(), input_loss, _X, eps=bad_eps)
+    assert not called
+
+
+def test_explicit_eps_controls_finite_difference_step_on_params_and_inputs() -> None:
+    # Parameter sits 5e-7 from the leaky_relu kink: default 1e-6 straddles it, 1e-7 stays clear.
+    near_kink = _Scalar(5e-7)
+    with pytest.raises(AssertionError):
+        check_parameter_gradients(near_kink, lambda m: jax.nn.leaky_relu(m.p[...], 0.2))
+    grad = check_parameter_gradients(
+        near_kink, lambda m: jax.nn.leaky_relu(m.p[...], 0.2), eps=1e-7
+    )
+    assert_forward_error(_value(grad, "p"), np.float64(1.0), condition=1.0, what="kink param grad")
+
+    # Input sits 5e-7 from the leaky_relu kink: default 1e-6 straddles it, 1e-7 stays clear.
+    x_near = jnp.asarray(5e-7)
+    with pytest.raises(AssertionError):
+        check_input_gradients(_Affine(), lambda _m, x: jax.nn.leaky_relu(x, 0.2), x_near)
+    in_grad = check_input_gradients(
+        _Affine(), lambda _m, x: jax.nn.leaky_relu(x, 0.2), x_near, eps=1e-7
+    )
+    assert_forward_error(in_grad, np.float64(1.0), condition=1.0, what="kink input grad")
+
+
+class _CustomState(nnx.Variable[jax.Array]):
+    """Non-Param NNX variable differentiated via an explicit ``wrt`` filter."""
+
+
+class _MixedState(nnx.Module):
+    def __init__(self) -> None:
+        self.w = nnx.Param(jnp.array([2.0, -3.0], dtype=jnp.float32))
+        self.scale = _CustomState(jnp.array([4.0, 5.0], dtype=jnp.float32))
+
+
+def test_wrt_selects_only_matching_state_and_refuses_empty_selection() -> None:
+    grad_w = check_parameter_gradients(_Affine(), _loss_in_parameters, wrt=nnx.PathContains("w"))
+    assert set(grad_w.keys()) == {"w"}
+    assert_forward_error(
+        _value(grad_w, "w"), np.outer(_X, _C), condition=1.0, what="wrt filtered w grad"
+    )
+
+    mixed = _MixedState()
+    grad_scale = check_parameter_gradients(
+        mixed, lambda m: jnp.sum(m.w[...] * m.scale[...]), wrt=_CustomState
+    )
+    assert set(grad_scale.keys()) == {"scale"}
+    assert_forward_error(
+        _value(grad_scale, "scale"),
+        np.array([2.0, -3.0], dtype=np.float64),
+        condition=1.0,
+        what="wrt custom state grad",
+    )
+
+    with pytest.raises(ValueError, match="wrt"):
+        check_parameter_gradients(_Affine(), _loss_in_parameters, wrt=nnx.PathContains("missing"))

@@ -36,6 +36,7 @@ The module imports jax and flax, so ``substrax.testing`` does not import it.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from math import isfinite
 
 import jax
 import jax.numpy as jnp
@@ -54,14 +55,16 @@ _STEP = 1e-6
 """Finite-difference step along the unit direction, PyTorch ``gradcheck``'s float64 default."""
 
 
-def check_parameter_gradients[M: nnx.Module](  # noqa: DOC502  # raised by check_grads and _refuse_all_zero
+def check_parameter_gradients[M: nnx.Module](  # noqa: DOC502, DOC503  # propagated checker assertions
     module: M,
     loss: Callable[[M], jax.Array],
     *,
     modes: Sequence[str] = ("fwd", "rev"),
     allow_zero: bool = False,
+    eps: float | None = None,
+    wrt: nnx.filterlib.Filter = nnx.Param,
 ) -> NnxState:
-    """Check the gradient of ``loss`` in ``module``'s ``nnx.Param`` leaves, and return it.
+    """Check the gradient of ``loss`` in the selected module state, and return it.
 
     Args:
         module: The module; it is not changed.
@@ -70,15 +73,23 @@ def check_parameter_gradients[M: nnx.Module](  # noqa: DOC502  # raised by check
             is computed in reverse mode when ``"rev"`` is among them, and in forward mode otherwise.
         allow_zero: Accept a gradient that is zero everywhere; refused otherwise, since a loss
             that does not depend on the parameters passes a finite-difference check.
+        eps: Finite-difference step along the unit direction; ``None`` uses ``1e-6``.
+        wrt: Flax NNX filter selecting the differentiated state, as in ``nnx.Optimizer``.
+            Remaining state is held fixed in the float64 copy.
 
     Returns:
-        The gradient, in float64, with the structure of the module's ``nnx.Param`` state.
+        The gradient, in float64, with the structure of the selected state.
 
     Raises:
+        ValueError: If ``eps`` is not a finite positive number or ``None``, or ``wrt`` selects
+            no state.
         AssertionError: If the gradient differs from finite differences, or is zero everywhere
             and ``allow_zero`` is ``False``.
     """
-    graphdef, params, rest = nnx.split(module, nnx.Param, ..., graph=False)
+    step = _resolve_step(eps)
+    graphdef, params, rest = nnx.split(module, wrt, ..., graph=False)
+    if not jax.tree.leaves(params):
+        raise ValueError("wrt must select nonempty state for a gradient check")
     with jax.enable_x64(True):
         params64, rest64 = as_float64(params), as_float64(rest)
         direction = _unit_direction(params64)
@@ -86,28 +97,29 @@ def check_parameter_gradients[M: nnx.Module](  # noqa: DOC502  # raised by check
         def of_params(values: NnxState) -> jax.Array:
             return loss(nnx.merge(graphdef, values, rest64))
 
-        def along(step: jax.Array) -> jax.Array:
-            return of_params(jax.tree.map(lambda p, u: p + step * u, params64, direction))
+        def along(offset: jax.Array) -> jax.Array:
+            return of_params(jax.tree.map(lambda p, u: p + offset * u, params64, direction))
 
         check_grads(
             jax.jit(along),
             (jnp.zeros((), jnp.float64),),
             order=1,
             modes=tuple(modes),
-            eps=_STEP,
+            eps=step,
         )
         gradient: NnxState = _gradient(of_params, params64, modes)
     _refuse_all_zero(gradient, allow_zero=allow_zero)
     return gradient
 
 
-def check_input_gradients[M: nnx.Module](  # noqa: DOC502  # raised by check_grads and _refuse_all_zero
+def check_input_gradients[M: nnx.Module](  # noqa: DOC502  # raised by validators, check_grads and _refuse_all_zero
     module: M,
     loss: Callable[[M, jax.Array], jax.Array],
     value: ArrayLike,
     *,
     modes: Sequence[str] = ("fwd", "rev"),
     allow_zero: bool = False,
+    eps: float | None = None,
 ) -> jax.Array:
     """Check the gradient of ``loss`` in its input ``value``, and return it.
 
@@ -118,14 +130,17 @@ def check_input_gradients[M: nnx.Module](  # noqa: DOC502  # raised by check_gra
         modes: The autodiff modes to check, ``"fwd"`` and/or ``"rev"``. The returned gradient
             is computed in reverse mode when ``"rev"`` is among them, and in forward mode otherwise.
         allow_zero: Accept a gradient that is zero everywhere; refused otherwise.
+        eps: Finite-difference step along the unit direction; ``None`` uses ``1e-6``.
 
     Returns:
         The gradient in float64, shaped like ``value``.
 
     Raises:
+        ValueError: If ``eps`` is not a finite positive number or ``None``.
         AssertionError: If the gradient differs from finite differences, or is zero everywhere
             and ``allow_zero`` is ``False``.
     """
+    step = _resolve_step(eps)
     graphdef, state = nnx.split(module, graph=False)
     with jax.enable_x64(True):
         copy = nnx.merge(graphdef, as_float64(state))
@@ -135,15 +150,15 @@ def check_input_gradients[M: nnx.Module](  # noqa: DOC502  # raised by check_gra
         def of_input(x: jax.Array) -> jax.Array:
             return loss(copy, x)
 
-        def along(step: jax.Array) -> jax.Array:
-            return of_input(at + step * direction)
+        def along(offset: jax.Array) -> jax.Array:
+            return of_input(at + offset * direction)
 
         check_grads(
             jax.jit(along),
             (jnp.zeros((), jnp.float64),),
             order=1,
             modes=tuple(modes),
-            eps=_STEP,
+            eps=step,
         )
         gradient: jax.Array = _gradient(of_input, at, modes)
     _refuse_all_zero(gradient, allow_zero=allow_zero)
@@ -196,6 +211,15 @@ def _unit_direction[T](tree: T) -> T:
     ]
     norm = jnp.sqrt(sum(jnp.sum(jnp.abs(each) ** 2) for each in drawn))
     return jax.tree.unflatten(structure, [each / norm for each in drawn])
+
+
+def _resolve_step(eps: float | None) -> float:
+    """Validate and resolve the finite-difference step before evaluating the module."""
+    if eps is None:
+        return _STEP
+    if isinstance(eps, bool | np.bool_) or not isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be a finite positive number or None, got {eps!r}")
+    return float(eps)
 
 
 def _refuse_all_zero(gradient: NnxState | jax.Array, *, allow_zero: bool) -> None:
