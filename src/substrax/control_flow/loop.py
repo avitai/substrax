@@ -50,9 +50,10 @@ class RematConfig:
             ``jax.checkpoint_policies.dots_with_no_batch_dims_saveable`` or
             ``jax.checkpoint_policies.save_and_offload_only_these_names(...)``); ``None`` uses
             ``jax.checkpoint``'s default policy (save nothing).
-        checkpoint_name_tag: Optional name applied to each step's output carry via
-            :func:`jax.ad_checkpoint.checkpoint_name` so name-based policies can save or
-            offload step carries.
+        checkpoint_name_tag: Optional name applied to each step's input carry via
+            :func:`jax.ad_checkpoint.checkpoint_name` before invoking the step body so
+            name-based save/offload policies can save or offload the carry residual
+            consumed during backward differentiation.
         prevent_cse: Forwarded to :func:`jax.checkpoint` (defaults to ``False``, matching JAX's
             recommendation inside scanned bodies).
     """
@@ -169,8 +170,8 @@ def _wrap_scan_step[Carry, X, Y](
         tag = remat.checkpoint_name_tag
 
         def _tagged_step(carry: Carry, x: X) -> tuple[Carry, Y]:
-            next_carry, y = f(carry, x)
-            return jax.ad_checkpoint.checkpoint_name(next_carry, tag), y
+            tagged_carry = jax.ad_checkpoint.checkpoint_name(carry, tag)
+            return f(tagged_carry, x)
 
         step_fn = _tagged_step
     return jax.checkpoint(step_fn, policy=remat.policy, prevent_cse=remat.prevent_cse)
