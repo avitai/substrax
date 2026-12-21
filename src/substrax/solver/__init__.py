@@ -7,7 +7,12 @@ poisoning, and :func:`guard_nonfinite_tangents` for linearity-preserving finiten
 poisoning inside :func:`jax.lax.custom_root` tangent solvers.
 """
 
-from substrax.solver.implicit import guard_nonfinite_tangents, guard_unconverged_tangents
+from substrax.solver.implicit import (
+    guard_nonfinite_tangents,
+    guard_unconverged_tangents,
+    nan_when_false,
+    select_converged_or_fallback,
+)
 from substrax.solver.status import combine_statuses, is_successful, message, Status
 
 
@@ -18,4 +23,6 @@ __all__ = [
     "guard_unconverged_tangents",
     "is_successful",
     "message",
+    "nan_when_false",
+    "select_converged_or_fallback",
 ]

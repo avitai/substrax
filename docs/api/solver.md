@@ -22,6 +22,13 @@ with zero external dependencies beyond `jax`, `jax.numpy`, and `numpy`:
   derivatives to `NaN` whenever any entry of `value` is non-finite. Because the primal body emits
   no non-linear `is_finite` or `reduce_and` primitives, linear tangent solvers passed to
   `jax.lax.custom_root` transpose cleanly under deferred reverse-mode differentiation.
+- `nan_when_false(condition, value)`: returns `value` where `condition` holds and `NaN` elsewhere
+  without materializing an eager `NaN` constant on the masked branch, keeping `jax.debug_nans(True)`
+  green whenever all entries of `condition` are `True`.
+- `select_converged_or_fallback(solve_fn, args, fallback)`: `@jax.custom_jvp` wrapper that selects
+  between a solver's converged output and a fallback pytree while masking solver input tangents by
+  `is_converged` before linearization, preventing `0 * NaN` cotangent leakage into shared parameters
+  without evaluating `solve_fn` more than once.
 
 ## Masking unconverged batch lanes for shared parameters
 

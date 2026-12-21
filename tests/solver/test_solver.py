@@ -25,6 +25,8 @@ from substrax.solver import (
     guard_unconverged_tangents,
     is_successful,
     message,
+    nan_when_false,
+    select_converged_or_fallback,
     Status,
     status as status_module,
 )
@@ -509,3 +511,228 @@ class TestGuardNonfiniteTangents:
                 )
             )
         )
+
+
+_INEXACT_DTYPES = (
+    jnp.float16,
+    jnp.bfloat16,
+    jnp.float32,
+    jnp.float64,
+    jnp.complex64,
+    jnp.complex128,
+)
+
+
+class TestDebugNansAndStrictPromotion:
+    """Tangent guards and ``nan_when_false`` never materialize NaN on valid inputs."""
+
+    @pytest.mark.parametrize("dtype", _INEXACT_DTYPES)
+    def test_guards_pass_debug_nans_and_strict_promotion_across_dtypes(
+        self, dtype: jnp.dtype
+    ) -> None:
+        with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"), jax.debug_nans(True):
+            x = jnp.asarray([2.0, -3.0], dtype=dtype)
+            tangent = jnp.ones_like(x)
+            ok = jnp.asarray(True)
+
+            def f_unconv(v: jax.Array) -> jax.Array:
+                return guard_unconverged_tangents(v * v, ok)
+
+            def f_nonfin(v: jax.Array) -> jax.Array:
+                return guard_nonfinite_tangents(v * v)
+
+            for fn in (f_unconv, f_nonfin):
+                val_eager, jvp_eager = jax.jvp(fn, (x,), (tangent,))
+                val_jit, jvp_jit = jax.jit(lambda v, t, f=fn: jax.jvp(f, (v,), (t,)))(x, tangent)
+                expected_val = np.asarray([4.0, 9.0], dtype=dtype)
+                expected_jvp = np.asarray([4.0, -6.0], dtype=dtype)
+                np.testing.assert_array_equal(np.asarray(val_eager), expected_val)
+                np.testing.assert_array_equal(np.asarray(jvp_eager), expected_jvp)
+                np.testing.assert_array_equal(np.asarray(val_jit), expected_val)
+                np.testing.assert_array_equal(np.asarray(jvp_jit), expected_jvp)
+
+                if jnp.issubdtype(dtype, jnp.floating):
+                    g_eager = jax.grad(lambda v, f=fn: jnp.sum(f(v)))(x)
+                    g_jit = jax.jit(jax.grad(lambda v, f=fn: jnp.sum(f(v))))(x)
+                    np.testing.assert_array_equal(np.asarray(g_eager), expected_jvp)
+                    np.testing.assert_array_equal(np.asarray(g_jit), expected_jvp)
+
+    @pytest.mark.parametrize("dtype", _INEXACT_DTYPES)
+    def test_nan_when_false_passes_debug_nans_when_all_true_and_masks_false(
+        self, dtype: jnp.dtype
+    ) -> None:
+        with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"):
+            x = jnp.asarray([2.0, -3.0, 0.0], dtype=dtype)
+            all_true = jnp.asarray([True, True, True])
+            scalar_true = jnp.asarray(True)
+
+            with jax.debug_nans(True):
+                out_vec = nan_when_false(all_true, x)
+                out_scalar = jax.jit(nan_when_false)(scalar_true, x)
+                np.testing.assert_array_equal(np.asarray(out_vec), np.asarray(x))
+                np.testing.assert_array_equal(np.asarray(out_scalar), np.asarray(x))
+                if jnp.issubdtype(dtype, jnp.floating):
+                    g = jax.jit(jax.grad(lambda v: jnp.sum(nan_when_false(all_true, v))))(x)
+                    np.testing.assert_array_equal(np.asarray(g), np.ones(3, dtype=dtype))
+
+            mixed = jnp.asarray([True, False, True])
+            masked = jax.jit(nan_when_false)(mixed, x)
+            assert np.asarray(masked)[0] == np.asarray(x)[0]
+            assert bool(jnp.isnan(masked[1]))
+            assert np.asarray(masked)[2] == np.asarray(x)[2]
+            if jnp.issubdtype(dtype, jnp.floating):
+                g_mixed = jax.grad(lambda v: jnp.nansum(nan_when_false(mixed, v * v)))(x)
+                expected_g = np.asarray([4.0, 0.0, 0.0], dtype=dtype)
+                np.testing.assert_array_equal(np.asarray(g_mixed), expected_g)
+
+    def test_nan_when_false_refuses_invalid_dtypes(self) -> None:
+        with pytest.raises(TypeError, match="boolean"):
+            nan_when_false(jnp.asarray(1, dtype=jnp.int32), jnp.asarray(1.0))
+        with pytest.raises(TypeError, match="inexact"):
+            nan_when_false(jnp.asarray(True), jnp.asarray(1, dtype=jnp.int32))
+
+
+class TestSelectConvergedOrFallback:
+    """``select_converged_or_fallback`` preserves exact fallback AD without 0*NaN leakage."""
+
+    def test_mixed_vmap_shared_parameter_and_non_inexact_leaves(self) -> None:
+        counter = TraceCounter()
+
+        def fake_solve(
+            args: tuple[jax.Array, jax.Array],
+        ) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
+            x, offsets = args
+            ok = x[0] > jnp.zeros((), dtype=x.dtype)
+            sol = guard_unconverged_tangents(2.0 * x + offsets.astype(x.dtype), ok)
+            return (sol, 3.0 * sol), ok
+
+        def _batched(
+            theta: jax.Array, xs: jax.Array, offsets: jax.Array, fallbacks: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            def lane(x: jax.Array, off: jax.Array, fb: jax.Array) -> tuple[jax.Array, jax.Array]:
+                (s1, s2), ok = select_converged_or_fallback(
+                    fake_solve,
+                    (x * theta, off),
+                    (fb, 0.5 * fb),
+                )
+                return jnp.sum(s1 + s2), ok
+
+            totals, oks = jax.vmap(lane)(xs, offsets, fallbacks)
+            return jnp.sum(totals), oks
+
+        run = jax.jit(counter.wrap(jax.value_and_grad(_batched, argnums=(0, 3), has_aux=True)))
+
+        with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"):
+            theta = jnp.float64(3.0)
+            xs_mixed = jnp.array([[1.0, 2.0], [-1.0, 2.0], [2.0, 0.5]], dtype=jnp.float64)
+            xs_all_ok = jnp.array([[1.0, 2.0], [1.5, 2.0], [2.0, 0.5]], dtype=jnp.float64)
+            offsets = jnp.array([[1, 2], [3, 4], [5, 6]], dtype=jnp.int32)
+            fallbacks = jnp.array([[10.0, 20.0], [5.0, 7.0], [1.0, 2.0]], dtype=jnp.float64)
+
+            with counter.expect(new_traces=1):
+                (val, oks), (g_theta, g_fb) = run(theta, xs_mixed, offsets, fallbacks)
+                with jax.debug_nans(True):
+                    (_, oks_all), (g_theta_all, _) = run(theta, xs_all_ok, offsets, fallbacks)
+
+            np.testing.assert_array_equal(np.asarray(oks), [True, False, True])
+            np.testing.assert_array_equal(np.asarray(oks_all), [True, True, True])
+            # Converged lanes contribute 4 * (2 * x * theta + off) => d/dtheta = 8 * sum(x)
+            # Lane 0: 8 * (1 + 2) = 24; lane 2: 8 * (2 + 0.5) = 20 => 44.0 (exact in IEEE-754).
+            assert float(g_theta) == 44.0
+            # Lane 1 falls back to (fb, 0.5 * fb) => sum = 1.5 * sum(fb) => grad wrt fb = 1.5.
+            np.testing.assert_array_equal(
+                np.asarray(g_fb),
+                np.array([[0.0, 0.0], [1.5, 1.5], [0.0, 0.0]], dtype=np.float64),
+            )
+            # All-ok: 8 * ((1+2) + (1.5+2) + (2+0.5)) = 8 * 9 = 72.0.
+            assert float(g_theta_all) == 72.0
+            assert jnp.isfinite(val)
+
+    def test_first_and_second_order_derivatives_on_converged_and_fallback_branches(self) -> None:
+        def fake_solve(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+            ok = x[0] > jnp.zeros((), dtype=x.dtype)
+            return guard_unconverged_tangents(x * x, ok), ok
+
+        with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"):
+            x_ok = jnp.array([2.0, -3.0], dtype=jnp.float64)
+            x_bad = jnp.array([-2.0, 3.0], dtype=jnp.float64)
+
+            def f(x: jax.Array) -> jax.Array:
+                out, _ = select_converged_or_fallback(fake_solve, x, 3.0 * x)
+                return out
+
+            np.testing.assert_array_equal(np.asarray(jax.jacfwd(f)(x_ok)), np.diag([4.0, -6.0]))
+            np.testing.assert_array_equal(np.asarray(jax.jacrev(f)(x_ok)), np.diag([4.0, -6.0]))
+            np.testing.assert_array_equal(np.asarray(jax.jacfwd(f)(x_bad)), np.diag([3.0, 3.0]))
+            np.testing.assert_array_equal(np.asarray(jax.jacrev(f)(x_bad)), np.diag([3.0, 3.0]))
+
+            def loss(x: jax.Array) -> jax.Array:
+                return jnp.sum(f(x) ** 2)
+
+            # Converged: f(x) = x^2 => sum(x^4), Hessian = diag(12 * x^2) = diag([48, 108]).
+            np.testing.assert_array_equal(
+                np.asarray(jax.hessian(loss)(x_ok)), np.diag([48.0, 108.0])
+            )
+            # Fallback: f(x) = 3x => sum(9 x^2), Hessian = diag([18, 18]).
+            np.testing.assert_array_equal(
+                np.asarray(jax.hessian(loss)(x_bad)), np.diag([18.0, 18.0])
+            )
+
+    def test_refuses_invalid_flag_or_mismatched_fallback_structure(self) -> None:
+        with pytest.raises(TypeError, match="boolean"):
+            select_converged_or_fallback(
+                lambda x: (x, jnp.int32(1)),
+                jnp.ones(2),
+                jnp.zeros(2),
+            )
+        with pytest.raises(ValueError, match="scalar"):
+            select_converged_or_fallback(
+                lambda x: (x, jnp.array([True, False])),
+                jnp.ones(2),
+                jnp.zeros(2),
+            )
+        with pytest.raises(ValueError, match="structure"):
+            select_converged_or_fallback(
+                lambda x: ((x, x), jnp.asarray(True)),
+                jnp.ones(2),
+                jnp.zeros(2),
+            )
+
+    def test_broadcastable_non_inexact_and_mixed_dtype_fallbacks_differentiate_cleanly(
+        self,
+    ) -> None:
+        # Non-inexact broadcastable leaf: int32[2] solution paired with scalar int32(0) fallback.
+        def solve_with_int(x: jax.Array) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
+            ok = x[0] > jnp.zeros((), dtype=x.dtype)
+            return (2.0 * x, jnp.array([1, 2], dtype=jnp.int32)), ok
+
+        with jax.numpy_dtype_promotion("strict"):
+            x_ok = jnp.array([1.0, 2.0], dtype=jnp.float32)
+            (sel, idx), (sel_t, _) = jax.jvp(
+                lambda v: select_converged_or_fallback(
+                    solve_with_int,
+                    v,
+                    (jnp.zeros((), dtype=jnp.float32), jnp.int32(0)),
+                )[0],
+                (x_ok,),
+                (jnp.ones_like(x_ok),),
+            )
+            np.testing.assert_array_equal(np.asarray(sel), np.array([2.0, 4.0], dtype=jnp.float32))
+            np.testing.assert_array_equal(
+                np.asarray(sel_t), np.array([2.0, 2.0], dtype=jnp.float32)
+            )
+            np.testing.assert_array_equal(np.asarray(idx), np.array([1, 2], dtype=jnp.int32))
+
+        # Mixed inexact/non-inexact under default promotion: float32 solution, int32 fallback.
+        def solve_float(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+            ok = x[0] > 0.0
+            return 2.0 * x, ok
+
+        grad_ok = jax.grad(
+            lambda v: jnp.sum(select_converged_or_fallback(solve_float, v, jnp.int32(0))[0])
+        )(jnp.array([1.0, 2.0], dtype=jnp.float32))
+        grad_fb = jax.grad(
+            lambda v: jnp.sum(select_converged_or_fallback(solve_float, v, jnp.int32(0))[0])
+        )(jnp.array([-1.0, 2.0], dtype=jnp.float32))
+        np.testing.assert_array_equal(np.asarray(grad_ok), np.array([2.0, 2.0], dtype=jnp.float32))
+        np.testing.assert_array_equal(np.asarray(grad_fb), np.array([0.0, 0.0], dtype=jnp.float32))
