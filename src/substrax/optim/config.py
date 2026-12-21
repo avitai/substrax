@@ -13,9 +13,12 @@ OptimizerType = Literal["adam", "adamw", "sgd", "rmsprop", "adagrad", "lamb", "r
 OPTIMIZER_TYPES: Final[tuple[str, ...]] = get_args(OptimizerType)
 DECOUPLED_DECAY_TYPES: Final = frozenset({"adamw", "lamb"})
 MOMENTUM_TYPES: Final = frozenset({"sgd", "rmsprop"})
+# Optax saturates its int32 consecutive-error counter, so int32 max cannot be exceeded and
+# optax.apply_if_finite never gives up and applies a non-finite update.
+NEVER_APPLY_NON_FINITE: Final[int] = (1 << 31) - 1
 
 
-# The eleven fields mirror optax's arguments, each a documented knob; one over pylint's ten.
+# The twelve fields mirror optax's arguments and optional non-finite guard; over pylint's ten.
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OptimizerConfig:  # pylint: disable=too-many-instance-attributes
     """What an optimizer is, in optax's terms.
@@ -47,6 +50,10 @@ class OptimizerConfig:  # pylint: disable=too-many-instance-attributes
         gradient_clip_norm: Global-norm clipping applied before the update, or ``None``.
         gradient_clip_value: Element-wise clipping applied before the update, or ``None``.
         wrt: The filter naming the parameters the optimizer updates.
+        max_consecutive_nonfinite: Optional cap passed to ``optax.apply_if_finite`` inside
+            :func:`create_optimizer`, or ``None`` (default) to leave the optimizer unwrapped.
+            Pass :data:`NEVER_APPLY_NON_FINITE` to skip non-finite updates indefinitely without
+            giving up.
     """
 
     optimizer_type: OptimizerType = "adam"
@@ -60,17 +67,19 @@ class OptimizerConfig:  # pylint: disable=too-many-instance-attributes
     gradient_clip_norm: float | None = None
     gradient_clip_value: float | None = None
     wrt: nnx.filterlib.Filter = nnx.Param
+    max_consecutive_nonfinite: int | None = None
 
     def __post_init__(self) -> None:  # noqa: DOC502
         """Refuse a specification optax would silently misread.
 
         Raises:
             TypeError: If ``weight_decay_filter`` is a string, which NNX reads as a tag, not
-                a path.
+                a path, or ``max_consecutive_nonfinite`` is not an ``int`` or ``None``.
             ValueError: If ``optimizer_type`` is not one built here, both clip fields are set
                 or a clip is not positive, ``weight_decay`` is negative or set for an
                 optimizer without decoupled decay, ``momentum`` is set for an optimizer that
-                has none, or a constant ``learning_rate`` is not positive.
+                has none, a constant ``learning_rate`` is not positive, or
+                ``max_consecutive_nonfinite`` is outside ``[1, NEVER_APPLY_NON_FINITE]``.
         """
         _check_optimizer_type(self.optimizer_type)
         _check_clipping(self.gradient_clip_norm, self.gradient_clip_value)
@@ -78,6 +87,7 @@ class OptimizerConfig:  # pylint: disable=too-many-instance-attributes
         _check_momentum(self.optimizer_type, self.momentum)
         _check_filter(self.weight_decay_filter)
         _check_learning_rate(self.learning_rate)
+        _check_max_consecutive_nonfinite(self.max_consecutive_nonfinite)
 
 
 def _check_optimizer_type(optimizer_type: str) -> None:
@@ -126,3 +136,17 @@ def _check_filter(weight_decay_filter: nnx.filterlib.Filter | None) -> None:
 def _check_learning_rate(learning_rate: float | optax.Schedule) -> None:
     if not callable(learning_rate) and learning_rate <= 0.0:
         raise ValueError(f"learning_rate must be positive, got {learning_rate}")
+
+
+def _check_max_consecutive_nonfinite(limit: object) -> None:
+    """Reject consecutive non-finite limits outside optax's signed ``int32`` range."""
+    if limit is None:
+        return
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError(
+            f"max_consecutive_nonfinite must be an int or None, got {type(limit).__name__}"
+        )
+    if limit <= 0 or limit > NEVER_APPLY_NON_FINITE:
+        raise ValueError(
+            f"max_consecutive_nonfinite must be in [1, {NEVER_APPLY_NON_FINITE}], got {limit}"
+        )

@@ -14,6 +14,7 @@ from substrax.optim.build import create_optimizer, create_transformation
 from substrax.optim.config import (
     DECOUPLED_DECAY_TYPES,
     MOMENTUM_TYPES,
+    NEVER_APPLY_NON_FINITE,
     OPTIMIZER_TYPES,
     OptimizerConfig,
     OptimizerType,
@@ -33,6 +34,7 @@ __all__ = [
     "DECOUPLED_DECAY_TYPES",
     "EXCLUDE_BIAS_AND_NORM_SCALE",
     "MOMENTUM_TYPES",
+    "NEVER_APPLY_NON_FINITE",
     "OPTIMIZER_TYPES",
     "OptimizerConfig",
     "OptimizerType",

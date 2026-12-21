@@ -42,6 +42,11 @@ def create_transformation(  # noqa: DOC502
 def create_optimizer[M: nnx.Module](model: M, config: OptimizerConfig) -> nnx.Optimizer[M]:
     """Build an ``nnx.Optimizer`` over ``create_transformation`` for ``config.wrt``.
 
+    When ``config.max_consecutive_nonfinite`` is set, wraps the transformation in
+    ``optax.apply_if_finite`` so non-finite gradients are skipped without corrupting
+    optimizer state or advancing the schedule count. Leaving it ``None`` preserves the
+    unwrapped optimizer state structure.
+
     Args:
         model: The model the optimizer updates.
         config: The specification.
@@ -49,7 +54,13 @@ def create_optimizer[M: nnx.Module](model: M, config: OptimizerConfig) -> nnx.Op
     Returns:
         The optimizer; step it with ``optimizer.update(model, grads)``.
     """
-    return nnx.Optimizer(model, create_transformation(model, config), wrt=config.wrt)
+    transformation = create_transformation(model, config)
+    if config.max_consecutive_nonfinite is not None:
+        transformation = optax.apply_if_finite(
+            transformation,
+            max_consecutive_errors=config.max_consecutive_nonfinite,
+        )
+    return nnx.Optimizer(model, transformation, wrt=config.wrt)
 
 
 def _base_transformation(

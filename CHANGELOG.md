@@ -9,6 +9,10 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.optim.NEVER_APPLY_NON_FINITE` and `OptimizerConfig.max_consecutive_nonfinite`:
+  opt-in `optax.apply_if_finite` wrapping inside `create_optimizer` (default `None` to preserve
+  unwrapped optimizer state trees and existing checkpoints, while allowing callers to skip
+  non-finite updates up to a positive limit or indefinitely with `NEVER_APPLY_NON_FINITE`).
 - `substrax.control_flow.RematConfig` and `scan(..., remat=...)`: optional per-step
   `jax.checkpoint` rematerialization policy and `jax.ad_checkpoint.checkpoint_name` carry tagging
   for both `"lax"` and `"checkpointed"` scan lowerings.
