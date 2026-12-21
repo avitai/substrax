@@ -26,6 +26,7 @@ from substrax.spmd.data_parallel import (
     create_data_parallel_sharding,
     place_batch_on_shards,
     place_nnx_state_on_shards,
+    replicate_module_on_mesh,
     spmd_train_step,
 )
 
@@ -43,5 +44,6 @@ __all__ = [
     "reduce_min",
     "reduce_sum",
     "reduce_sum_collective",
+    "replicate_module_on_mesh",
     "spmd_train_step",
 ]

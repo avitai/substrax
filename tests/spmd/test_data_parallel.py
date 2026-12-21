@@ -24,6 +24,7 @@ from substrax.runtime import child_environment, JaxRuntime
 from substrax.spmd import (
     create_data_parallel_sharding,
     place_batch_on_shards,
+    replicate_module_on_mesh,
     spmd_train_step,
 )
 
@@ -435,3 +436,148 @@ class TestSpmdTrainStep:
             loss_last = spmd_train_step(model, optimizer, loss_fn, batch)
 
         assert float(loss_last) < float(loss_first)
+
+    def test_respects_custom_wrt_and_updates_batch_stats_in_graph_and_tree_modes(self) -> None:
+        """``spmd_train_step`` honors ``optimizer.wrt`` and preserves ``BatchStat`` updates."""
+
+        class _PartialModel(nnx.Module):
+            def __init__(self, *, rngs: nnx.Rngs) -> None:
+                self.bn = nnx.BatchNorm(2, rngs=rngs)
+                self.frozen = nnx.Linear(2, 2, rngs=rngs)
+                self.trainable = nnx.Linear(2, 1, rngs=rngs)
+
+            def __call__(self, x: jax.Array) -> jax.Array:
+                return self.trainable(self.frozen(self.bn(x)))
+
+        def loss_fn(m: _PartialModel, b: dict[str, jax.Array]) -> jax.Array:
+            return jnp.mean((m(b["x"]) - b["y"]) ** 2)
+
+        batch = {
+            "x": jnp.array([[1.0, 2.0], [3.0, 4.0]], dtype=jnp.float32),
+            "y": jnp.zeros((2, 1), dtype=jnp.float32),
+        }
+
+        losses: list[float] = []
+        for graph_mode in (True, False):
+            model = _PartialModel(rngs=nnx.Rngs(0))
+            model.train()
+            optimizer = nnx.Optimizer(model, optax.sgd(0.1), wrt=nnx.PathContains("trainable"))
+            frozen_before = jnp.copy(model.frozen.kernel[...])
+            trainable_before = jnp.copy(model.trainable.kernel[...])
+            bn_mean_before = jnp.copy(model.bn.mean[...])
+
+            compiled = nnx.jit(spmd_train_step, static_argnums=(2,), graph=graph_mode)
+            loss = compiled(model, optimizer, loss_fn, batch)
+            losses.append(float(loss))
+
+            np.testing.assert_array_equal(
+                np.asarray(model.frozen.kernel[...]), np.asarray(frozen_before)
+            )
+            assert not bool(jnp.array_equal(model.trainable.kernel[...], trainable_before))
+            assert not bool(jnp.array_equal(model.bn.mean[...], bn_mean_before))
+
+        assert losses[0] == pytest.approx(losses[1], rel=1e-6)
+
+    def test_works_under_import_time_tree_mode_flag(self) -> None:
+        """Runs in a child interpreter with ``NNX_GRAPH_MODE=false`` set before import."""
+        script = (
+            "import flax; assert flax.config.nnx_graph_mode is False; "
+            "import jax, jax.numpy as jnp, optax; from flax import nnx; "
+            "from substrax.spmd import spmd_train_step; "
+            "m = nnx.Linear(2, 1, rngs=nnx.Rngs(0)); "
+            "opt = nnx.Optimizer(m, optax.sgd(0.1), wrt=nnx.Param); "
+            "b = {'x': jnp.ones((4, 2)), 'y': jnp.zeros((4, 1))}; "
+            "step = nnx.jit(spmd_train_step, static_argnums=(2,)); "
+            "loss = step(m, opt, lambda mod, x: jnp.mean((mod(x['x']) - x['y']) ** 2), b); "
+            "assert bool(jnp.isfinite(loss))"
+        )
+        env = child_environment(
+            JaxRuntime(platforms=("cpu",), preallocate=False),
+            env={"NNX_GRAPH_MODE": "false"},
+        )
+        result = subprocess.run(  # noqa: S603  # fixed python executable and inline test script
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+
+class TestReplicateModuleOnMesh:
+    """Tests for ``replicate_module_on_mesh`` on variables, plain array buffers, and optimizers."""
+
+    @pytest.mark.devices(2)
+    def test_replicates_variables_plain_buffers_and_optimizer_onto_mesh(self) -> None:
+        class _BufferedModel(nnx.Module):
+            def __init__(self, *, rngs: nnx.Rngs) -> None:
+                self.linear = nnx.Linear(2, 1, rngs=rngs)
+                self.schedule = jnp.linspace(0.1, 1.0, 4, dtype=jnp.float32)
+
+            def __call__(self, x: jax.Array) -> jax.Array:
+                return self.linear(x) * self.schedule[0]
+
+        mesh = DeviceMeshManager.create_data_parallel_mesh(num_devices=2)
+        replicated = NamedSharding(mesh, PartitionSpec())
+        model = _BufferedModel(rngs=nnx.Rngs(0))
+        optimizer = nnx.Optimizer(model, optax.adam(1e-2), wrt=nnx.Param)
+        kernel_before = np.asarray(model.linear.kernel[...])
+        schedule_before = np.asarray(model.schedule)
+
+        replicate_module_on_mesh(model, mesh)
+        replicate_module_on_mesh(optimizer, mesh)
+
+        assert model.linear.kernel[...].sharding == replicated
+        assert model.schedule.sharding == replicated
+        np.testing.assert_array_equal(np.asarray(model.linear.kernel[...]), kernel_before)
+        np.testing.assert_array_equal(np.asarray(model.schedule), schedule_before)
+        opt_arrays = [
+            leaf for leaf in jax.tree.leaves(nnx.state(optimizer)) if isinstance(leaf, jax.Array)
+        ]
+        assert opt_arrays
+        assert all(leaf.sharding == replicated for leaf in opt_arrays)
+
+        # End-to-end SPMD step on the 2-device mesh with replicated state and a sharded batch.
+        sharding = create_data_parallel_sharding(mesh)
+        batch = place_batch_on_shards(
+            {"x": jnp.ones((4, 2), dtype=jnp.float32), "y": jnp.zeros((4, 1), dtype=jnp.float32)},
+            sharding,
+        )
+
+        def loss_fn(m: _BufferedModel, b: dict[str, jax.Array]) -> jax.Array:
+            return jnp.mean((m(b["x"]) - b["y"]) ** 2)
+
+        step = nnx.jit(spmd_train_step, static_argnums=(2,))
+        with jax.set_mesh(mesh):
+            loss = step(model, optimizer, loss_fn, batch)
+        assert bool(jnp.isfinite(loss))
+
+    @pytest.mark.devices(2)
+    def test_replicates_already_sharded_auto_arrays_and_non_subscriptable_variables(self) -> None:
+        """Re-replicates sharded arrays on ``Auto`` meshes and preserves ``None``/pytree vars."""
+
+        class _RichModule(nnx.Module):
+            def __init__(self, *, rngs: nnx.Rngs) -> None:
+                self.linear = nnx.Linear(2, 2, rngs=rngs)
+                self.empty_cache = nnx.Cache(None)
+                self.counter = nnx.Variable(0)
+                self.pair = nnx.Variable((jnp.ones(2), jnp.zeros(3)))
+
+        mesh = DeviceMeshManager.create_data_parallel_mesh(num_devices=2)
+        replicated = NamedSharding(mesh, PartitionSpec())
+        sharded_rows = NamedSharding(mesh, PartitionSpec("data"))
+
+        model = _RichModule(rngs=nnx.Rngs(0))
+        model.linear.kernel[...] = jax.device_put(model.linear.kernel[...], sharded_rows)
+        assert model.linear.kernel[...].sharding == sharded_rows
+
+        replicate_module_on_mesh(model, mesh)
+
+        assert model.linear.kernel[...].sharding == replicated
+        assert model.empty_cache.get_value() is None
+        assert model.counter.get_value() == 0
+        first, second = model.pair.get_value()
+        assert first.sharding == replicated
+        assert second.sharding == replicated
