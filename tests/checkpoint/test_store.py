@@ -1,8 +1,8 @@
 """The checkpoint store: named items, one metadata record, strict writes.
 
 A checkpoint is a step holding named items (``model``, ``optimizer``, ``rng``,
-``data_iterator``, ``extensions``), each an Orbax ``PyTreeSave`` item, beside one
-``CheckpointMetadata`` record. Writes never silently replace or reorder steps, a restore
+``data_iterator``, ``extensions``), each an Orbax V1 checkpointable, beside one
+``CheckpointMetadata`` JSON record. Writes never silently replace or reorder steps, a restore
 onto templates places every array on the template's device, and nothing touches the
 filesystem before the first save.
 """
@@ -215,8 +215,15 @@ class TestSaveAndRestore:
         store = OrbaxCheckpointStore(tmp_path / "ckpt")
         store.save(1, {"data_iterator": {"history": [0.5], "w": jnp.ones(3)}})
 
-        with pytest.raises(ValueError, match="do not match"):
+        with pytest.raises(ValueError, match="do not match") as caught:
             store.restore(1, templates={"data_iterator": {"history": [], "w": jnp.ones(3)}})
+
+        seen: set[int] = set()
+        current: BaseException | None = caught.value
+        while current is not None:
+            assert id(current) not in seen
+            seen.add(id(current))
+            current = current.__cause__
 
     def test_a_template_for_an_item_the_checkpoint_lacks_raises(
         self, tmp_path: Path, model: SimpleModel
@@ -288,17 +295,25 @@ class TestWriteRules:
     def test_a_write_orbax_declines_raises(
         self, tmp_path: Path, model: SimpleModel, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import orbax.checkpoint as ocp  # type: ignore[import-untyped]  # noqa: PLC0415
+        from orbax.checkpoint import v1 as ocp  # noqa: PLC0415
 
         store = OrbaxCheckpointStore(tmp_path / "ckpt")
         store.save(1, {"model": nnx.state(model)})
-        monkeypatch.setattr(ocp.CheckpointManager, "save", lambda *_args, **_kwargs: False)
+        monkeypatch.setattr(
+            ocp.training.Checkpointer,
+            "save_checkpointables_async",
+            lambda *_args, **_kwargs: None,
+        )
 
         with pytest.raises(CheckpointNotWrittenError) as caught:
             store.save(2, {"model": nnx.state(model)})
 
         assert caught.value.reason == "rejected"
         assert caught.value.latest_step == 1
+
+    def test_a_boolean_step_is_refused(self, tmp_path: Path, model: SimpleModel) -> None:
+        with pytest.raises(ValueError, match="non-negative"):
+            OrbaxCheckpointStore(tmp_path / "ckpt").save(True, {"model": nnx.state(model)})
 
     def test_a_refusal_names_the_steps(self, tmp_path: Path, model: SimpleModel) -> None:
         store = OrbaxCheckpointStore(tmp_path / "ckpt")
@@ -592,33 +607,24 @@ class TestSerializationSafety:
 
 
 class TestOnDiskLayout:
-    """Each item is one Orbax item holding the pytree under a single ``tree`` node.
+    """Each item is a direct Orbax V1 checkpointable, bare arrays included."""
 
-    The node is what lets an item that is a bare array, such as the ``rng`` key, pass
-    Orbax 0.11.33's ``if not item`` check; the floor lane in CI runs this file on it.
-    """
-
-    def test_each_item_holds_its_tree_under_one_node(
+    def test_each_item_is_a_direct_v1_checkpointable(
         self, tmp_path: Path, model: SimpleModel
     ) -> None:
-        import orbax.checkpoint as ocp  # type: ignore[import-untyped]  # noqa: PLC0415
+        from orbax.checkpoint import v1 as ocp  # noqa: PLC0415
 
         store = OrbaxCheckpointStore(tmp_path / "ckpt")
         store.save(1, {"model": nnx.state(model), "rng": jax.random.key(3)})
         store.close()
 
-        with ocp.CheckpointManager(store.directory) as manager:
-            raw = manager.restore(
-                1,
-                args=ocp.args.Composite(  # type: ignore[reportCallIssue]
-                    model=ocp.args.PyTreeRestore(),  # type: ignore[reportCallIssue]
-                    rng=ocp.args.PyTreeRestore(),  # type: ignore[reportCallIssue]
-                ),
+        with ocp.training.Checkpointer(str(store.directory)) as checkpointer:
+            raw = checkpointer.load_checkpointables(
+                1, abstract_checkpointables={"model": None, "rng": None}
             )
-        assert set(raw["model"]) == {"tree"}
-        assert set(raw["rng"]) == {"tree"}
+        assert set(raw["model"]) == {"dense1", "dense2"}
         assert jnp.array_equal(
-            jax.random.key_data(raw["rng"]["tree"]), jax.random.key_data(jax.random.key(3))
+            jax.random.key_data(raw["rng"]), jax.random.key_data(jax.random.key(3))
         )
 
     def test_a_bare_array_item_round_trips_onto_a_template(self, tmp_path: Path) -> None:

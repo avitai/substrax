@@ -9,6 +9,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.checkpoint`: native `best=(metric, mode)` preservation on `OrbaxCheckpointStore`
+  (composing Orbax V1 `LatestN` and `BestN` via `AnyPreservationPolicy` with finite-metric
+  validation, newest-tie preservation, and unscored-step isolation), asynchronous persistence via
+  `save_async` and `wait_until_finished` on `CheckpointStore` and `OrbaxCheckpointStore`, and the
+  `BestMode` public export.
 - `substrax.optim.NEVER_APPLY_NON_FINITE` and `OptimizerConfig.max_consecutive_nonfinite`:
   opt-in `optax.apply_if_finite` wrapping inside `create_optimizer` (default `None` to preserve
   unwrapped optimizer state trees and existing checkpoints, while allowing callers to skip
@@ -34,6 +39,10 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
+- `substrax.checkpoint.OrbaxCheckpointStore`: migrated from Orbax V0 (`CheckpointManager`,
+  `PyTreeSave`/`JsonSave`, and the legacy single-`tree` item wrapper) to Orbax V1
+  (`orbax.checkpoint.v1.training.Checkpointer`, direct checkpointables, and `JsonHandler` for
+  `metadata` and `dtypes`), removing the direct `etils[epath]` runtime dependency.
 - Requires `jax>=0.12.1`, `jaxlib>=0.12.1` (`jax[cuda12]>=0.12.1`), `optax>=0.2.9`, and
   `orbax-checkpoint>=0.12.13` (first release providing Orbax V1 `orbax.checkpoint.v1` with
   `Checkpointer.delete` and `active_processes`). The `checkpoint-orbax-floor` CI job tracks

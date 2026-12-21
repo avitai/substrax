@@ -49,7 +49,7 @@ Each concern has one home and one test suite:
 | `substrax.devices` | `detect_devices()` (platform, device kind, count), `require_gpu()` (raises `GPUUnavailableError` unless the default backend is a GPU), `DeviceLike` and `visible_devices()` for typed device parameters, device placement, the batch-size recommendation table, and the `substrax-devices` command (`--require-gpu` exits 1 unless the default backend is a GPU) |
 | `substrax.mesh` | Device meshes with `Auto` axes by default, mesh rules and partition-spec helpers, sharding strategies (data, FSDP, tensor, pipeline, multi-dimensional) on `flax.nnx.spmd` |
 | `substrax.spmd` | Data-parallel sharding, batch placement from a sharding or a prefix of the batch, `spmd_train_step`, and metric collectives |
-| `substrax.checkpoint` | One `CheckpointStore` protocol and one Orbax implementation, `OrbaxCheckpointStore`, over `CheckpointManager` |
+| `substrax.checkpoint` | One `CheckpointStore` protocol and one Orbax V1 implementation, `OrbaxCheckpointStore`, over `orbax.checkpoint.v1.training.Checkpointer` |
 | `substrax.callbacks` | The training-callback protocol, `CallbackList`, `BestMetricTracker`, `EarlyStopping` and `EarlyStoppingCallback` |
 | `substrax.tracking` | Step-wise experiment logging with console, file, Weights & Biases and MLflow backends |
 | `substrax.compute` | A project's jobs run on a compute backend: the job spec, the worker every backend runs, the `ComputeBackend` protocol with `local`, `modal` and `skypilot` backends found through entry points, the accelerator, CPU and memory a job requests, a manifest recording the devices a run got, and the `substrax-compute` command |
@@ -83,7 +83,7 @@ uv add "substrax[modal]"   # the Modal compute backend
 
 <!-- --8<-- [start:requirements] -->
 Substrax requires Python 3.12 or later (CI runs 3.12 and 3.13), `jax` and `jaxlib` `>=0.12.1`,
-`flax>=0.12.10`, `optax>=0.2.9`, `orbax-checkpoint>=0.12.13`, `etils[epath]>=1.14.0`,
+`flax>=0.12.10`, `optax>=0.2.9`, `orbax-checkpoint>=0.12.13`,
 `numpy>=1.24,<2.6` and `pydantic>=2.10`. The `cuda12` and `metal` extras select the JAX backend.
 <!-- --8<-- [end:requirements] -->
 
@@ -285,11 +285,13 @@ gradient afterwards is wrong by the axis size (see `substrax.spmd`).
 
 ### Checkpoint
 
-`OrbaxCheckpointStore` writes a step-addressed store: a checkpoint is a step holding named
-items, the things a training loop owns (`model`, `optimizer`, `rng`, `data_iterator`,
-`extensions`), each a `PyTreeSave` item, beside one `CheckpointMetadata` record. Restoring
-onto templates places every array on its template's device, so a checkpoint written on
-`cuda:0` restores in a CPU-only process.
+`OrbaxCheckpointStore` writes a step-addressed store over Orbax V1: a checkpoint is a step holding
+named items, the things a training loop owns (`model`, `optimizer`, `rng`, `data_iterator`,
+`extensions`), each stored as a native Orbax V1 checkpointable, beside one `CheckpointMetadata`
+JSON record. Retention composes Orbax's native newest (`max_to_keep`) and optional
+`best=(metric, mode)` preservation policies, and `save_async` / `wait_until_finished` expose
+background persistence. Restoring onto templates places every array on its template's device, so a
+checkpoint written on `cuda:0` restores in a CPU-only process.
 
 ```python
 from flax import nnx

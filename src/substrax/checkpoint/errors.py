@@ -28,7 +28,7 @@ class CheckpointNotWrittenError(RuntimeError):
         detail = {
             "exists": "it is already written; pass overwrite=True to replace it",
             "below_latest": f"it is below the latest step {latest_step}",
-            "rejected": "the Orbax manager declined the write",
+            "rejected": "the Orbax checkpointer declined the write",
         }[reason]
         super().__init__(f"checkpoint step {step} was not written: {detail}")
 

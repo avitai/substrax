@@ -19,10 +19,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-import orbax.checkpoint as ocp
 import pytest
 from _helpers import raw_metadata, SimpleModel
 from flax import nnx
+from orbax.checkpoint import v1 as ocp
 
 from substrax.checkpoint import (
     CheckpointDtypeMismatchError,
@@ -52,25 +52,22 @@ def _key_data(key: jax.Array) -> jax.Array:
 
 
 @pytest.fixture
-def orbax_metadata_reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
-    """Every item directory whose dtypes are read through Orbax's per-array metadata."""
-    reads: list[Path] = []
-    original = ocp.PyTreeCheckpointHandler.metadata
+def orbax_metadata_reads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, str]]:
+    """Every ``(step_dir, checkpointable_name)`` read through Orbax V1's per-item metadata."""
+    reads: list[tuple[Path, str]] = []
+    original = ocp.metadata
 
-    def counted(self: Any, directory: Any) -> Any:
-        reads.append(Path(directory))
-        return original(self, directory)
+    def counted(path: Any, *, checkpointable_name: str = "AUTO") -> Any:
+        reads.append((Path(path), checkpointable_name))
+        return original(path, checkpointable_name=checkpointable_name)
 
-    monkeypatch.setattr(ocp.PyTreeCheckpointHandler, "metadata", counted)
+    monkeypatch.setattr(ocp, "metadata", counted)
     return reads
 
 
 def _recorded_dtypes(store: OrbaxCheckpointStore, step: int) -> dict[str, Any]:
-    """The ``dtypes`` item Orbax's ``JsonSave`` wrote for ``step``, read from disk.
-
-    Orbax's JSON handler names its file ``metadata`` whatever the item is called.
-    """
-    path = store.directory / str(step) / "dtypes" / "metadata"
+    """The ``dtypes`` item Orbax V1's ``JsonHandler`` wrote for ``step``, read from disk."""
+    path = store.directory / str(step) / "dtypes" / "data.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -110,7 +107,7 @@ def test_save_records_every_array_dtype(tmp_path: Path) -> None:
 
 
 def test_a_recorded_checkpoint_is_checked_without_reading_array_metadata(
-    tmp_path: Path, orbax_metadata_reads: list[Path]
+    tmp_path: Path, orbax_metadata_reads: list[tuple[Path, str]]
 ) -> None:
     store = _saved(tmp_path, {"extensions": {"table": np.ones((2,), np.float64)}})
 
@@ -122,7 +119,7 @@ def test_a_recorded_checkpoint_is_checked_without_reading_array_metadata(
 
 
 def test_a_checkpoint_without_recorded_dtypes_is_checked_from_orbax_metadata(
-    tmp_path: Path, orbax_metadata_reads: list[Path]
+    tmp_path: Path, orbax_metadata_reads: list[tuple[Path, str]]
 ) -> None:
     store = _saved(
         tmp_path, {"model": _model_state(), "extensions": {"table": np.ones((2,), np.float64)}}
@@ -136,11 +133,11 @@ def test_a_checkpoint_without_recorded_dtypes_is_checked_from_orbax_metadata(
         DtypeMismatch(item="extensions", leaf="table", saved="float64", restored="float32"),
     )
     # Only the templated item is read.
-    assert orbax_metadata_reads == [store.directory / "1" / "extensions"]
+    assert orbax_metadata_reads == [(store.directory / "1", "extensions")]
 
 
 def test_every_item_without_recorded_dtypes_is_read_once(
-    tmp_path: Path, orbax_metadata_reads: list[Path]
+    tmp_path: Path, orbax_metadata_reads: list[tuple[Path, str]]
 ) -> None:
     store = _saved(
         tmp_path, {"model": _model_state(), "extensions": {"table": np.ones((2,), np.float64)}}
@@ -158,12 +155,12 @@ def test_every_item_without_recorded_dtypes_is_read_once(
 
     assert {mismatch.item for mismatch in raised.value.mismatches} == {"model", "extensions"}
     assert sorted(orbax_metadata_reads) == sorted(
-        [store.directory / "1" / "model", store.directory / "1" / "extensions"]
+        [(store.directory / "1", "model"), (store.directory / "1", "extensions")]
     )
 
 
 def test_cast_dtypes_reads_no_array_metadata(
-    tmp_path: Path, orbax_metadata_reads: list[Path]
+    tmp_path: Path, orbax_metadata_reads: list[tuple[Path, str]]
 ) -> None:
     store = _saved(tmp_path, {"extensions": {"table": np.ones((2,), np.float64)}})
     _drop_recorded_dtypes(store, 1)
@@ -356,3 +353,25 @@ class TestWithoutTemplates:
 
         with pytest.raises(CheckpointDtypeMismatchError, match="table"):
             store.restore(1)
+
+    def test_concurrent_x64_and_x32_restores_preserve_global_x64_setting(
+        self, x64_root: Path
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+        global_before = bool(jax.enable_x64.get_global())
+
+        def restore_x64() -> Any:
+            with jax.enable_x64(True), OrbaxCheckpointStore(x64_root) as store:
+                return store.restore(1).items["extensions"]["table"].dtype
+
+        def restore_x32() -> Any:
+            with jax.enable_x64(False), OrbaxCheckpointStore(x64_root) as store:
+                return store.restore(1, cast_dtypes=True).items["extensions"]["table"].dtype
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f64 = pool.submit(restore_x64)
+            f32 = pool.submit(restore_x32)
+            assert f64.result(timeout=30) == jnp.float64
+            assert f32.result(timeout=30) == jnp.float32
+        assert bool(jax.enable_x64.get_global()) == global_before

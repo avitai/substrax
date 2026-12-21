@@ -102,7 +102,7 @@ class CheckpointMetadata:
         """Read the JSON form, refusing a record this substrax cannot interpret.
 
         Args:
-            payload: The record as Orbax's ``JsonRestore`` returns it.
+            payload: The record as Orbax's ``JsonHandler`` returns it.
 
         Returns:
             The metadata record.
