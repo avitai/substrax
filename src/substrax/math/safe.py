@@ -30,6 +30,8 @@ and exact power-of-two tangent rescaling.
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
@@ -317,6 +319,56 @@ def safe_divide(
     use_fill = (den == 0.0) & ~jnp.isnan(num)
     safe_den = jnp.where(use_fill, 1.0, den)
     return jnp.where(use_fill, fill_value, num / safe_den)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(1,))
+def _safe_log_impl(x: jax.Array, fill_value: float) -> jax.Array:
+    """Internal custom-JVP natural logarithm with zero derivative at 0 and NaN on ``x < 0``."""
+    zero = jnp.zeros((), dtype=x.dtype)
+    at_zero = x == zero
+    safe = jnp.where(at_zero, jnp.ones((), dtype=x.dtype), x)
+    return jnp.where(at_zero, jnp.asarray(fill_value, dtype=x.dtype), jnp.log(safe))
+
+
+def _safe_log_jvp(
+    fill_value: float,
+    primals: tuple[jax.Array],
+    tangents: tuple[jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Compute primal and domain-preserving tangent for :func:`safe_log`."""
+    (x,), (t,) = primals, tangents
+    zero = jnp.zeros((), dtype=x.dtype)
+    one = jnp.ones((), dtype=x.dtype)
+    at_zero = x == zero
+    safe_x = jnp.where(at_zero, one, x)
+    if jnp.issubdtype(x.dtype, jnp.complexfloating):
+        deriv = jnp.where(at_zero, zero, one / safe_x)
+    else:
+        in_domain = x >= zero
+        denom = in_domain.astype(x.dtype)
+        deriv = jnp.where(at_zero, zero, (denom / denom) / safe_x)
+    return _safe_log_impl(x, fill_value), deriv * t
+
+
+_safe_log_impl.defjvp(_safe_log_jvp)
+
+
+def safe_log(x: ArrayLike, *, fill_value: float = 0.0) -> jax.Array:
+    """Element-wise natural logarithm with zero derivative at ``0`` and ``NaN`` preservation.
+
+    Returns ``jnp.log(x)`` for ``x > 0`` with zero additive epsilon bias, ``fill_value`` with
+    zero first- and second-order derivatives at ``x == +/-0.0``, and ``NaN`` (in both primal
+    and derivative) where ``x < 0`` or ``x`` is ``NaN``.
+
+    Args:
+        x: Input values (integers are promoted to default floating-point precision).
+        fill_value: Value returned where ``x == +/-0.0``.
+
+    Returns:
+        Natural logarithm of ``x`` away from zero, ``fill_value`` at zero, and ``NaN`` on
+        negative or ``NaN`` inputs.
+    """
+    return _safe_log_impl(_as_floating(x), fill_value)
 
 
 @jax.custom_jvp

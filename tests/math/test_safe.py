@@ -19,11 +19,13 @@ from substrax.math import (
     safe_atan2,
     safe_divide,
     safe_hypot,
+    safe_log,
     safe_norm,
     safe_root,
     safe_sqrt,
     scaled_norm,
 )
+from substrax.testing.accuracy import assert_forward_error
 
 
 def _magnitude_grid() -> jax.Array:
@@ -384,3 +386,94 @@ def test_pow2_divisor_exact_radix2_truncation_stop_gradient_and_dtypes() -> None
             np.asarray(pow2_divisor(f64_sub)),
             np.asarray(jax.jit(pow2_divisor)(f64_sub)),
         )
+
+
+def test_safe_log_exact_primals_zero_derivatives_nan_preservation_and_transforms() -> None:
+    grid = _magnitude_grid()
+    ref_log = np.log(np.asarray(grid, dtype=np.float64))
+    # For elementwise log(x), |J(x)| |x| = 1_N, so mixed 1-norm kappa = max(1, N / ||log(x)||_1).
+    kappa_grid = max(1.0, float(ref_log.size / np.sum(np.abs(ref_log))))
+    assert_forward_error(safe_log(grid), ref_log, condition=kappa_grid, what="safe_log eager")
+    assert_forward_error(
+        jax.jit(safe_log)(grid), ref_log, condition=kappa_grid, what="safe_log jit"
+    )
+
+    # At +/-0.0: returns fill_value with exact zero first and second derivatives.
+    for z in (jnp.asarray(0.0), jnp.asarray(-0.0)):
+        assert float(safe_log(z)) == 0.0
+        assert float(safe_log(z, fill_value=-2.0)) == -2.0
+        assert float(jax.grad(safe_log)(z)) == 0.0
+        assert float(jax.grad(jax.grad(safe_log))(z)) == 0.0
+
+    # Away from zero: exact derivatives 1/x and -1/x^2 (at x=2.0: 0.5 and -0.25 are exact binary).
+    two = jnp.asarray(2.0, dtype=jnp.float32)
+    assert float(jax.grad(safe_log)(two)) == 0.5
+    assert float(jax.grad(jax.grad(safe_log))(two)) == -0.25
+
+    # Complex inputs preserve exact holomorphic derivative 1/z away from 0 and 0 at 0.
+    with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"), jax.debug_nans(True):
+        for c_dt in (jnp.complex64, jnp.complex128):
+            z_vals = jnp.asarray([-1.0 + 1.0j, -1.0j, 0.0 + 0.0j], dtype=c_dt)
+            z_tan = jnp.ones_like(z_vals)
+            c_val, c_jvp = jax.jvp(safe_log, (z_vals,), (z_tan,))
+            assert c_val.dtype == c_dt
+            assert c_jvp.dtype == c_dt
+            # 1 / (-1 + 1j) = -0.5 - 0.5j, 1 / (-1j) = +1j, and 0 at 0 are exact binary floats.
+            np.testing.assert_array_equal(
+                np.asarray(c_jvp),
+                np.array([-0.5 - 0.5j, 1.0j, 0.0 + 0.0j], dtype=c_dt),
+            )
+    z_nan = jnp.asarray(jnp.nan + 0.0j, dtype=jnp.complex64)
+    _, z_nan_t = jax.jvp(safe_log, (z_nan,), (jnp.asarray(1.0 + 0.0j, dtype=jnp.complex64),))
+    assert bool(jnp.isnan(z_nan_t))
+
+    # Entropy term x * safe_log(x) is exact 0 with finite derivative 0 at x = 0.
+    def entropy_term(x: jax.Array) -> jax.Array:
+        return x * safe_log(x)
+
+    assert float(entropy_term(jnp.asarray(0.0))) == 0.0
+    assert float(jax.grad(entropy_term)(jnp.asarray(0.0))) == 0.0
+
+    # Domain errors (x < 0) and NaN propagate NaN in primal and gradient.
+    assert bool(jnp.isnan(safe_log(jnp.asarray(jnp.nan))))
+    assert bool(jnp.all(jnp.isnan(safe_log(jnp.array([-1.0, -1e-7, -jnp.inf])))))
+    assert bool(jnp.isnan(jax.grad(safe_log)(jnp.asarray(-1.0))))
+    assert float(safe_log(jnp.asarray(jnp.inf))) == float(jnp.inf)
+
+    # Strict dtype promotion, debug_nans on valid non-negative inputs, float64, half dtypes,
+    # integer promotion, vmap, and NNX tree mode (graph=False).
+    with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"), jax.debug_nans(True):
+        for dt in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
+            arr = jnp.asarray([0.0, 1.0, 4.0], dtype=dt)
+            out = jax.jit(jax.vmap(safe_log))(arr)
+            assert out.dtype == dt
+            assert float(out[0]) == 0.0
+            assert float(out[1]) == 0.0
+            grad_out = jax.jit(jax.grad(lambda v: jnp.sum(safe_log(v))))(arr)
+            assert grad_out.dtype == dt
+            assert float(grad_out[0]) == 0.0
+            assert float(grad_out[1]) == 1.0
+            assert float(grad_out[2]) == 0.25
+
+    int_out = safe_log(jnp.array([0, 1], dtype=jnp.int32))
+    assert jnp.issubdtype(int_out.dtype, jnp.floating)
+    np.testing.assert_array_equal(np.asarray(int_out), np.array([0.0, 0.0], dtype=np.float32))
+
+    class _LogModule(nnx.Module):
+        def __init__(self) -> None:
+            self.scale = nnx.Param(jnp.array([1.0, 2.0], dtype=jnp.float32))
+
+        def __call__(self, x: jax.Array) -> jax.Array:
+            return safe_log(self.scale[...] * x)
+
+    mod = _LogModule()
+    out_tree = nnx.jit(lambda m, v: m(v), graph=False)(
+        mod, jnp.array([0.0, 1.0], dtype=jnp.float32)
+    )
+    assert float(out_tree[0]) == 0.0
+    assert_forward_error(
+        out_tree[1],
+        np.log(np.float64(2.0)),
+        condition=float(1.0 / np.log(2.0)),
+        what="safe_log nnx tree mode",
+    )
