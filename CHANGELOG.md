@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.48] - 2026-12-21
+
 ### Added
 
 - `substrax.devices`: added `supports_pinned_host`, `build_remat_offload_policy`,
@@ -1848,7 +1850,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.47...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.48...HEAD
+[0.1.48]: https://github.com/avitai/substrax/compare/v0.1.47...v0.1.48
 [0.1.47]: https://github.com/avitai/substrax/compare/v0.1.46...v0.1.47
 [0.1.46]: https://github.com/avitai/substrax/compare/v0.1.45...v0.1.46
 [0.1.45]: https://github.com/avitai/substrax/compare/v0.1.44...v0.1.45
