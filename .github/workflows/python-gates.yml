@@ -56,6 +56,12 @@ on:
         description: The runner the tests and the build run on; macOS only from a nightly caller.
         type: string
         default: ubuntu-latest
+      slim-os:
+        description: >-
+          Lightweight runner for venv-free security, coverage, and docs jobs (defaults to GitHub's
+          1-vCPU ubuntu-slim container at $0.002/min).
+        type: string
+        default: ubuntu-slim
       already-tested:
         description: The caller's already-tested output; 'true' stands down work its pull request ran.
         type: string
@@ -68,6 +74,14 @@ on:
         description: The uv every job installs, one version across the stack.
         type: string
         default: "0.13.4"
+      bandit-version:
+        description: The pinned bandit release executed via isolated uvx in the security job.
+        type: string
+        default: "1.9.4"
+      coverage-version:
+        description: The pinned coverage release executed via isolated uvx in the coverage job.
+        type: string
+        default: "7.16.0"
       test-shards:
         description: >-
           JSON list 1..N: the suite runs in N pytest-split groups per Python, one job each, which
@@ -94,6 +108,18 @@ on:
           external PyPI uploads cannot break unrelated PRs while still verifying wheel metadata.
         type: boolean
         default: true
+      has-docs:
+        description: >-
+          Whether the repository builds an MkDocs site. Set false on docs-less repositories to
+          avoid provisioning an empty docs runner.
+        type: boolean
+        default: true
+      jax-cache:
+        description: >-
+          Enable persistent JAX XLA compilation caching (read-only restore on pull requests,
+          first-shard write on push to prevent multi-shard races and 10 GiB cache eviction).
+        type: boolean
+        default: false
     secrets:
       git-token:
         description: >-
@@ -104,8 +130,9 @@ on:
 jobs:
   lint:
     name: Lint
-    # Never stood down for an already-tested tree: a merge saves the pre-commit cache main must
-    # hold, which every pull request restores.
+    # Never stood down at the job level for an already-tested tree: a merge must ensure main holds
+    # a warm pre-commit cache. When already-tested is 'true', probe the cache first and skip the
+    # sync, pyright, and pre-commit steps whenever main's pre-commit cache is already warm.
     if: ${{ !inputs.only-security }}
     runs-on: ubuntu-latest
     env:
@@ -116,7 +143,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Probe pre-commit hook cache
+        id: precommit_probe
+        if: ${{ inputs.already-tested == 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ fromJSON(inputs.python-versions)[0] }}-${{ hashFiles('.pre-commit-config.yaml') }}
+          lookup-only: true
+
       - name: Set up uv
+        if: ${{ inputs.already-tested != 'true' || steps.precommit_probe.outputs.cache-hit != 'true' }}
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
           version: ${{ inputs.uv-version }}
@@ -124,6 +161,7 @@ jobs:
           prune-cache: true
 
       - name: Install the environment from the lock
+        if: ${{ inputs.already-tested != 'true' || steps.precommit_probe.outputs.cache-hit != 'true' }}
         env:
           SYNC_ARGS: ${{ inputs.sync-args }}
           GH_TOKEN: ${{ secrets.git-token }}
@@ -139,15 +177,17 @@ jobs:
           uv sync --locked $SYNC_ARGS
 
       - name: Pyright
+        if: ${{ inputs.already-tested != 'true' || steps.precommit_probe.outputs.cache-hit != 'true' }}
         run: uv run --no-sync pyright --warnings
 
       # Asked for, never inferred from the file being there: a repository that lost the script
       # would otherwise pass without the check.
       - name: Derived status matches the README
-        if: ${{ inputs.derive-status }}
+        if: ${{ inputs.derive-status && (inputs.already-tested != 'true' || steps.precommit_probe.outputs.cache-hit != 'true') }}
         run: uv run --no-sync python scripts/derive_status.py --check
 
       - name: Restore the pre-commit hook environments
+        if: ${{ inputs.already-tested != 'true' || steps.precommit_probe.outputs.cache-hit != 'true' }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/pre-commit
@@ -155,9 +195,11 @@ jobs:
 
       # The file is named: with no file name the command validates nothing and exits 0.
       - name: Validate the pre-commit configuration
+        if: ${{ inputs.already-tested != 'true' || steps.precommit_probe.outputs.cache-hit != 'true' }}
         run: uv run --no-sync pre-commit validate-config .pre-commit-config.yaml
 
       - name: Pre-commit
+        if: ${{ inputs.already-tested != 'true' || steps.precommit_probe.outputs.cache-hit != 'true' }}
         env:
           # The test job runs the suite, Security runs Bandit with its report, and pyright ran above.
           SKIP: pytest,bandit,pyright
@@ -165,7 +207,6 @@ jobs:
 
   test:
     name: Test (Python ${{ matrix.python-version }}, ${{ inputs.os }}, shard ${{ matrix.group }})
-    needs: lint
     if: ${{ !inputs.only-security && inputs.already-tested != 'true' }}
     runs-on: ${{ inputs.os }}
     strategy:
@@ -240,6 +281,33 @@ jobs:
           done
           brew install "${packages[@]}"
 
+      - name: Configure JAX persistent compilation cache
+        if: ${{ inputs.jax-cache }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/jax-cache"
+          {
+            echo "JAX_COMPILATION_CACHE_DIR=$RUNNER_TEMP/jax-cache"
+            echo "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=1.0"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore JAX compilation cache (read-only on pull requests)
+        if: ${{ inputs.jax-cache && github.event_name != 'push' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/jax-cache
+          key: jax-xla-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            jax-xla-${{ runner.os }}-py${{ matrix.python-version }}-
+
+      - name: Restore and save JAX compilation cache (main first shard only)
+        if: ${{ inputs.jax-cache && github.event_name == 'push' && matrix.group == fromJSON(inputs.test-shards)[0] }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/jax-cache
+          key: jax-xla-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            jax-xla-${{ runner.os }}-py${{ matrix.python-version }}-
+
       - name: Export the caller's test environment
         if: ${{ inputs.test-env != '' }}
         env:
@@ -262,15 +330,29 @@ jobs:
             shard=(--splits "$splits" --group "$GROUP" --splitting-algorithm least_duration
               --randomly-seed="$SEED")
           fi
-          # A shard measures part of the suite: the coverage job holds the floor over all of them.
+          # A shard measures part of the suite: the coverage job holds the floor over all of them,
+          # while an unsharded run holds the same configured floor inline in the next step.
           # PYTEST_ARGS may contain quoted expressions (such as -m "not integration"), so shlex
           # parses it without shell word-splitting, globbing, or Bash 4+ builtins.
           python3 -c 'import os, shlex, subprocess, sys; sys.exit(subprocess.run(["uv", "run", "--no-sync", "pytest", *shlex.split(os.environ.get("PYTEST_ARGS", "")), *sys.argv[1:]], check=False).returncode)' \
             "${shard[@]}" --cov-fail-under=0 --cov-report=xml
-          # A name of its own, so the coverage job finds every shard's data side by side.
-          mv .coverage ".coverage.shard-$GROUP"
+          if [ "$splits" -gt 1 ]; then
+            # A name of its own, so the coverage job finds every shard's data side by side.
+            mv .coverage ".coverage.shard-$GROUP"
+          fi
+
+      - name: Coverage over the unsharded suite
+        if: ${{ fromJSON(inputs.test-shards)[1] == null }}
+        run: |
+          uv run --no-sync coverage report
+          uv run --no-sync coverage xml
+
+      - name: Coverage on changed lines (unsharded, at least 80%)
+        if: ${{ fromJSON(inputs.test-shards)[1] == null && github.event_name == 'pull_request' && matrix.python-version == fromJSON(inputs.python-versions)[0] }}
+        run: uvx --from diff-cover==10.6.0 diff-cover coverage.xml --compare-branch=origin/main --fail-under=80 --show-uncovered
 
       - name: Hand the shard's coverage to the coverage job
+        if: ${{ fromJSON(inputs.test-shards)[1] != null }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.python-version }}-${{ matrix.group }}
@@ -284,7 +366,6 @@ jobs:
   # with the whole collection for the run's seed. A caller that runs the suite whole has none.
   shards:
     name: Test shards partition the suite
-    needs: lint
     if: ${{ !inputs.only-security && inputs.already-tested != 'true' && fromJSON(inputs.test-shards)[1] != null }}
     runs-on: ubuntu-latest
     env:
@@ -357,15 +438,12 @@ jobs:
   coverage:
     name: Coverage (Python ${{ matrix.python-version }})
     needs: test
-    if: ${{ !inputs.only-security && inputs.already-tested != 'true' }}
-    runs-on: ubuntu-latest
+    if: ${{ !inputs.only-security && inputs.already-tested != 'true' && fromJSON(inputs.test-shards)[1] != null }}
+    runs-on: ${{ inputs.slim-os }}
     strategy:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(inputs.python-versions) }}
-    env:
-      # UV_PYTHON holds the matrix version through every uv command, as in the lint job.
-      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -379,19 +457,6 @@ jobs:
           enable-cache: true
           prune-cache: true
 
-      - name: Install the environment from the lock
-        env:
-          SYNC_ARGS: ${{ inputs.sync-args }}
-          GH_TOKEN: ${{ secrets.git-token }}
-        run: |
-          if [ -n "${GH_TOKEN:-}" ]; then
-            gh auth setup-git --hostname github.com
-          fi
-          uv python install "$UV_PYTHON"
-          uv venv
-          # shellcheck disable=SC2086
-          uv sync --locked $SYNC_ARGS
-
       # merge-multiple lays every shard's file side by side in shards/, one shard or many:
       # without it download-artifact writes one artifact into the path and several into a
       # directory each (src/download-artifact.ts, v8.0.2).
@@ -402,13 +467,15 @@ jobs:
           path: shards
           merge-multiple: true
 
-      # The configured floor ([tool.coverage.report] fail_under) over the whole suite. Every shard
-      # is here: this job runs only when each passed, and a shard with no data fails its upload.
+      # The configured floor ([tool.coverage.report] fail_under) over the whole suite. Runs via
+      # isolated uvx so combining shard SQLite files never installs the heavy ML environment.
       - name: Coverage over every shard
+        env:
+          COVERAGE_VERSION: ${{ inputs.coverage-version }}
         run: |
-          uv run --no-sync coverage combine shards
-          uv run --no-sync coverage report
-          uv run --no-sync coverage xml
+          uvx --from "coverage==$COVERAGE_VERSION" coverage combine shards
+          uvx --from "coverage==$COVERAGE_VERSION" coverage report
+          uvx --from "coverage==$COVERAGE_VERSION" coverage xml
 
       # The package-wide floor lets a pull request add an untested module; this holds the lines a
       # pull request changes to 80%, from the coverage the shards measured.
@@ -419,10 +486,7 @@ jobs:
   security:
     name: Security
     if: ${{ inputs.already-tested != 'true' }}
-    runs-on: ubuntu-latest
-    env:
-      # UV_PYTHON holds the first listed version through every uv command, as in the lint job.
-      UV_PYTHON: ${{ fromJSON(inputs.python-versions)[0] }}
+    runs-on: ${{ inputs.slim-os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -433,40 +497,27 @@ jobs:
           enable-cache: true
           prune-cache: true
 
-      - name: Install the environment from the lock
-        env:
-          SYNC_ARGS: ${{ inputs.sync-args }}
-          GH_TOKEN: ${{ secrets.git-token }}
-        run: |
-          if [ -n "${GH_TOKEN:-}" ]; then
-            gh auth setup-git --hostname github.com
-          fi
-          uv python install "$UV_PYTHON"
-          uv venv
-          # shellcheck disable=SC2086
-          uv sync --locked $SYNC_ARGS
-
       # Every extra the lock resolves, in groups that respect [tool.uv] conflicts, each audited by
-      # a pinned pip-audit with a fresh advisory cache.
+      # a pinned pip-audit with a fresh advisory cache (reads uv.lock directly; no venv needed).
       - name: Audit the locked dependencies
         uses: avitai/substrax/.github/actions/audit-lock@7e4073fad0d00b5db71aae2d39a81c83f8e80727
 
       # Bandit runs whatever the audit found, so a red job names every scan that failed. One run,
-      # the engineering guide's gate: its log lists each finding at the threshold it judges.
+      # the engineering guide's gate, via isolated uvx without installing the project environment.
       - name: Bandit
         if: ${{ !cancelled() }}
         env:
           PACKAGE: ${{ inputs.package }}
           BANDIT_TARGETS: ${{ inputs.bandit-targets }}
+          BANDIT_VERSION: ${{ inputs.bandit-version }}
         run: |
           targets=${BANDIT_TARGETS:-src/$PACKAGE}
           # targets is a list of paths, split on purpose.
           # shellcheck disable=SC2086
-          uv run --no-sync bandit -r $targets -c pyproject.toml -ll
+          uvx --from "bandit==$BANDIT_VERSION" bandit -r $targets -c pyproject.toml -ll
 
   build:
     name: Build (Python ${{ matrix.python-version }}, ${{ inputs.os }})
-    needs: lint
     if: ${{ !inputs.only-security && inputs.already-tested != 'true' }}
     runs-on: ${{ inputs.os }}
     strategy:
@@ -547,9 +598,8 @@ jobs:
 
   docs:
     name: Docs
-    needs: lint
-    if: ${{ !inputs.only-security && inputs.already-tested != 'true' }}
-    runs-on: ubuntu-latest
+    if: ${{ !inputs.only-security && inputs.already-tested != 'true' && inputs.has-docs }}
+    runs-on: ${{ inputs.slim-os }}
     env:
       # UV_PYTHON holds the first listed version through every uv command, as in the lint job.
       UV_PYTHON: ${{ fromJSON(inputs.python-versions)[0] }}

@@ -23,7 +23,7 @@ concurrency:
 jobs:
   already_tested:
     name: Tree already tested
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       skip: ${{ steps.compare.outputs.skip }}
     steps:
@@ -50,6 +50,7 @@ jobs:
       already-tested: ${{ needs.already_tested.outputs.skip }}
       only-security: ${{ github.event_name == 'schedule' }}
       derive-status: true
+      jax-cache: true
 
   checkpoint-orbax-floor:
     name: Checkpoint tests on the Orbax floor
@@ -93,7 +94,7 @@ jobs:
     # a proven merge and the daily audit stand work down, a pull request may skip nothing.
     if: always()
     needs: [already_tested, gates, checkpoint-orbax-floor]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
