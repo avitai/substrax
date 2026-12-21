@@ -31,13 +31,13 @@ dependencies = [
   # 0.12.10 is the first flax that imports on jax 0.11.2 and later: 0.12.9 subclasses
   # jax.experimental.hijax.HiPrimitive, which jax 0.11.2 removed.
   "flax>=0.12.10",
-  "jax>=0.11.1",
-  "jaxlib>=0.11.1",
+  "jax>=0.12.1",
+  "jaxlib>=0.12.1",
   "numpy>=1.24,<2.6.0",
-  # substrax.optim builds optimizers over optax; below 0.2.8 optax calls
-  # jax.config.update("jax_pmap_shmap_merge"), which jax removed in 0.10.
-  "optax>=0.2.8",
-  "orbax-checkpoint>=0.11.33",
+  # substrax.optim builds optimizers over optax; 0.2.9 tracks jax 0.12+.
+  "optax>=0.2.9",
+  # Orbax V1 (orbax.checkpoint.v1) with Checkpointer.delete and active_processes requires 0.12.13+.
+  "orbax-checkpoint>=0.12.13",
   # substrax.records validates JSON records; 2.10 is the first release that builds a schema for
   # a recursive PEP 695 alias (substrax.typing.JsonValue).
   "pydantic>=2.10"
@@ -79,7 +79,7 @@ cuda12 = [
   # Named for the CUDA major version, as JAX names its own extras. jax[cuda12] resolves
   # jax-cuda12-plugin[with-cuda], which brings the pjrt package and the CUDA wheels in
   # versions matched to jax.
-  "jax[cuda12]>=0.11.1"
+  "jax[cuda12]>=0.12.1"
 ]
 dev = [
   "bandit[toml]>=1.8.6",

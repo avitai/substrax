@@ -32,6 +32,13 @@ and uses semantic versioning while the public API stabilizes.
   linearizes `solve_fn` once and masks input tangents by `is_converged`, giving exact fallback
   derivatives without `0 * NaN` cotangent leakage into shared parameters across `jax.vmap`.
 
+### Breaking
+
+- Requires `jax>=0.12.1`, `jaxlib>=0.12.1` (`jax[cuda12]>=0.12.1`), `optax>=0.2.9`, and
+  `orbax-checkpoint>=0.12.13` (first release providing Orbax V1 `orbax.checkpoint.v1` with
+  `Checkpointer.delete` and `active_processes`). The `checkpoint-orbax-floor` CI job tracks
+  `orbax-checkpoint==0.12.13`.
+
 ### Changed
 
 - `substrax.spmd.spmd_train_step`: differentiate explicitly over `optimizer.wrt` via `nnx.split`
