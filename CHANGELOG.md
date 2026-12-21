@@ -7,6 +7,22 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.solver.nan_when_false`: returns `value` where `condition` holds and `NaN` elsewhere
+  without materializing an eager `NaN` constant on the masked branch, preserving strict dtype
+  promotion and `jax.debug_nans(True)` compatibility when `condition` is all `True`.
+- `substrax.solver.select_converged_or_fallback`: `@jax.custom_jvp` fallback selector that
+  linearizes `solve_fn` once and masks input tangents by `is_converged`, giving exact fallback
+  derivatives without `0 * NaN` cotangent leakage into shared parameters across `jax.vmap`.
+
+### Fixed
+
+- `substrax.solver.guard_unconverged_tangents` and `substrax.solver.guard_nonfinite_tangents`:
+  avoid materializing an eager `NaN` constant in `_scale_tangents_by_flag` so valid finite solves
+  pass under `jax.debug_nans(True)` and `jax.numpy_dtype_promotion("strict")` across real and
+  complex floating dtypes.
+
 ## [0.1.46] - 2026-12-19
 
 ### Added
