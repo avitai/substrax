@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.47] - 2026-12-20
+
 ### Added
 
 - `substrax.checkpoint`: native `best=(metric, mode)` preservation on `OrbaxCheckpointStore`
@@ -1820,7 +1822,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.46...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.47...HEAD
+[0.1.47]: https://github.com/avitai/substrax/compare/v0.1.46...v0.1.47
 [0.1.46]: https://github.com/avitai/substrax/compare/v0.1.45...v0.1.46
 [0.1.45]: https://github.com/avitai/substrax/compare/v0.1.44...v0.1.45
 [0.1.44]: https://github.com/avitai/substrax/compare/v0.1.43...v0.1.44
