@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Literal
 
 import jax
@@ -252,6 +253,113 @@ def scan[Carry, X, Y](  # noqa: DOC502  # raised by _scan_length
         checkpoints=checkpoints,
     )
     return carry, ys
+
+
+def _validate_positive_int(name: str, value: object) -> int:
+    """Validate that ``value`` is a positive, non-bool ``int``."""
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"{name} must be a positive int >= 1, got {value!r}")
+    return value
+
+
+def _resolve_segmented_scan_length(xs: PyTree | None, length: int | None, num_segments: int) -> int:
+    """Validate ``num_segments`` and resolve the positive scan length for segmented scan."""
+    _validate_positive_int("num_segments", num_segments)
+    if xs is None:
+        return _validate_positive_int("length", length)
+    if length is not None:
+        _validate_positive_int("length", length)
+    total_steps = _scan_length(xs, length)
+    if total_steps < 1:
+        raise ValueError(f"segmented_remat_scan requires length >= 1, got {total_steps}")
+    return total_steps
+
+
+def segmented_remat_scan[Carry, X, Y](  # noqa: DOC502  # ValueError raised via _resolve_segmented_scan_length
+    f: Callable[[Carry, X], tuple[Carry, Y]],
+    init: Carry,
+    xs: X | None = None,
+    *,
+    length: int | None = None,
+    num_segments: int,
+    policy: Callable[..., bool] | None = None,
+    prevent_cse: bool = False,
+) -> tuple[Carry, Y]:
+    """Run a two-level ``jax.remat`` segmented ``lax.scan`` with ``O(num_segments)`` memory.
+
+    Partitions ``length`` sequential steps into ``min(num_segments, length)`` outer segments,
+    each wrapped in ``jax.remat`` (defaulting to ``jax.checkpoint_policies.nothing_saveable``
+    with ``prevent_cse=False``), so peak reverse-mode memory scales with
+    ``num_segments + ceil(length / num_segments)`` instead of ``length``. When ``length`` is
+    not divisible by ``num_segments``, trailing padded steps skip ``f`` via ``lax.cond``
+    (preserving exact forward values and reverse-mode gradients even at singular terminal
+    states) and slice outputs back to ``length``.
+
+    When ``xs is None``, ``f`` receives the ``int32`` step index ``k`` in ``[0, length)``.
+
+    Args:
+        f: Scan step function ``(carry, x_or_idx) -> (next_carry, y)``.
+        init: Initial carry PyTree.
+        xs: Optional per-step input PyTree with leading axis ``length``; if ``None``, ``f`` is
+            passed the scalar ``int32`` step index ``k``.
+        length: Total number of steps (required when ``xs is None``).
+        num_segments: Positive number of outer rematerialized segments (clamped to ``length``).
+        policy: Optional ``jax.checkpoint`` policy callable (defaults to
+            ``jax.checkpoint_policies.nothing_saveable``).
+        prevent_cse: Forwarded to ``jax.remat`` (defaults to ``False``, eliminating redundant
+            optimization barriers across scanned segments).
+
+    Returns:
+        Tuple ``(final_carry, ys)`` matching ``jax.lax.scan(f, init, xs, length=length)``.
+
+    Raises:
+        ValueError: If ``num_segments < 1``, ``length`` is missing or non-positive, or ``xs``
+            leading axes disagree with ``length``.
+    """
+    total_steps = _resolve_segmented_scan_length(xs, length, num_segments)
+
+    init_arr = jtu.tree_map(jnp.asarray, init)
+    xs_arr = None if xs is None else jtu.tree_map(jnp.asarray, xs)
+    remat_policy = jax.checkpoint_policies.nothing_saveable if policy is None else policy
+
+    nseg = min(num_segments, total_steps)
+    seg_len = (total_steps + nseg - 1) // nseg
+    padded_total = nseg * seg_len
+    has_padding = padded_total > total_steps
+    step_grid = jnp.arange(padded_total, dtype=jnp.int32).reshape((nseg, seg_len))
+    last_idx = jnp.int32(total_steps - 1)
+    limit_idx = jnp.int32(total_steps)
+
+    zero_y: Any = None
+    if has_padding:
+        sample_x: Any = (
+            jnp.int32(0) if xs_arr is None else jtu.tree_map(lambda leaf: leaf[0], xs_arr)
+        )
+        _, y_struct = jax.eval_shape(f, init_arr, sample_x)
+        zero_y = jtu.tree_map(lambda s: jnp.zeros(s.shape, dtype=s.dtype), y_struct)
+
+    def _inner_step(carry: Carry, k: jax.Array) -> tuple[Carry, Y]:
+        safe_k = jnp.minimum(k, last_idx) if has_padding else k
+        step_in: Any = safe_k if xs_arr is None else jtu.tree_map(lambda leaf: leaf[safe_k], xs_arr)
+        if not has_padding:
+            return f(carry, step_in)
+        return lax.cond(
+            k < limit_idx,
+            lambda args: f(args[0], args[1]),
+            lambda args: (args[0], zero_y),
+            (carry, step_in),
+        )
+
+    @partial(jax.remat, policy=remat_policy, prevent_cse=prevent_cse)
+    def _segment_step(carry: Carry, seg_indices: jax.Array) -> tuple[Carry, Y]:
+        return lax.scan(_inner_step, carry, seg_indices)
+
+    final_carry, ys_2d = lax.scan(_segment_step, init_arr, step_grid)
+    ys_flat = jtu.tree_map(
+        lambda leaf: leaf.reshape((padded_total, *leaf.shape[2:]))[:total_steps],
+        ys_2d,
+    )
+    return final_carry, ys_flat
 
 
 def _scan_length(xs: PyTree, length: int | None) -> int:
