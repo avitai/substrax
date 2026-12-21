@@ -9,6 +9,9 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.math.safe_log`: exact-primal, `NaN`-preserving natural logarithm with zero first- and
+  second-order derivatives at `+/-0.0` (customizable `fill_value`, strict dtype promotion, and
+  `jax.debug_nans(True)` safe on non-negative inputs).
 - `substrax.solver.nan_when_false`: returns `value` where `condition` holds and `NaN` elsewhere
   without materializing an eager `NaN` constant on the masked branch, preserving strict dtype
   promotion and `jax.debug_nans(True)` compatibility when `condition` is all `True`.
