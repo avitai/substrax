@@ -17,6 +17,7 @@ from substrax.optim import (
     create_transformation,
     current_learning_rate,
     EXCLUDE_BIAS_AND_NORM_SCALE,
+    NEVER_APPLY_NON_FINITE,
     OptimizerConfig,
     OptimizerType,
     weight_decay_mask,
@@ -93,6 +94,7 @@ class TestConfig:
             None,
         )
         assert (config.gradient_clip_norm, config.gradient_clip_value) == (None, None)
+        assert config.max_consecutive_nonfinite is None
         assert config.wrt is nnx.Param
 
     def test_both_clip_fields_raise(self) -> None:
@@ -401,3 +403,85 @@ class TestCurrentLearningRate:
         optimizer = create_optimizer(model, OptimizerConfig(learning_rate=1e-3))
 
         assert optimizer.wrt is nnx.Param
+
+
+class TestOptInNonFiniteGuarding:
+    """Opt-in ``max_consecutive_nonfinite`` wraps ``create_optimizer`` without breaking defaults."""
+
+    def test_never_apply_non_finite_equals_int32_max(self) -> None:
+        assert int(np.iinfo(np.int32).max) == NEVER_APPLY_NON_FINITE
+
+    @pytest.mark.parametrize("bad_type", [True, False, 1.5, "3"])
+    def test_non_integer_or_bool_limit_raises_type_error(self, bad_type: Any) -> None:
+        with pytest.raises(TypeError, match="max_consecutive_nonfinite"):
+            OptimizerConfig(learning_rate=1e-3, max_consecutive_nonfinite=bad_type)
+
+    @pytest.mark.parametrize("bad_value", [0, -1, -10, NEVER_APPLY_NON_FINITE + 1])
+    def test_out_of_range_limit_raises_value_error(self, bad_value: int) -> None:
+        with pytest.raises(ValueError, match="max_consecutive_nonfinite"):
+            OptimizerConfig(learning_rate=1e-3, max_consecutive_nonfinite=bad_value)
+
+    def test_default_none_does_not_wrap_optimizer_or_transformation(self, model: KnobModel) -> None:
+        config = OptimizerConfig(learning_rate=1e-3)
+        optimizer = create_optimizer(model, config)
+        assert not isinstance(optimizer.opt_state, optax.ApplyIfFiniteState)
+
+        guarded_cfg = OptimizerConfig(
+            learning_rate=1e-3,
+            max_consecutive_nonfinite=NEVER_APPLY_NON_FINITE,
+        )
+        tx = create_transformation(model, guarded_cfg)
+        tx_state = tx.init(nnx.state(model, nnx.Param))
+        assert not isinstance(tx_state, optax.ApplyIfFiniteState)
+
+    def test_never_apply_non_finite_skips_bad_steps_and_preserves_schedule(
+        self, model: KnobModel
+    ) -> None:
+        schedule = optax.warmup_cosine_decay_schedule(0.0, 1e-3, warmup_steps=4, decay_steps=20)
+        config = OptimizerConfig(
+            learning_rate=schedule,
+            max_consecutive_nonfinite=NEVER_APPLY_NON_FINITE,
+        )
+        optimizer = create_optimizer(model, config)
+        assert isinstance(optimizer.opt_state, optax.ApplyIfFiniteState)
+
+        optimizer.update(model, _unit_grads(model))
+        optimizer.update(model, _unit_grads(model))
+        saved_params = _params(model)
+        saved_lr = float(current_learning_rate(optimizer))
+        assert saved_lr == pytest.approx(_at(schedule, 1))
+
+        nan_grads = _grads_like(model, lambda p: jnp.full_like(p, jnp.nan))
+        inf_grads = _grads_like(model, lambda p: jnp.full_like(p, jnp.inf))
+        for _ in range(5):
+            optimizer.update(model, nan_grads)
+            optimizer.update(model, inf_grads)
+
+        for path, value in jax.tree_util.tree_leaves_with_path(_params(model)):
+            expected = dict(jax.tree_util.tree_leaves_with_path(saved_params))[path]
+            np.testing.assert_array_equal(value, expected)
+        assert float(current_learning_rate(optimizer)) == pytest.approx(saved_lr)
+
+        # Recovery on a subsequent finite gradient step works cleanly.
+        optimizer.update(model, _unit_grads(model))
+        assert float(current_learning_rate(optimizer)) == pytest.approx(_at(schedule, 2))
+        for leaf in jax.tree.leaves(_params(model)):
+            assert bool(np.all(np.isfinite(leaf)))
+
+    def test_small_consecutive_limit_matches_optax_apply_if_finite_semantics(
+        self, model: KnobModel
+    ) -> None:
+        config = OptimizerConfig(learning_rate=1e-3, max_consecutive_nonfinite=2)
+        optimizer = create_optimizer(model, config)
+        saved_params = _params(model)
+        nan_grads = _grads_like(model, lambda p: jnp.full_like(p, jnp.nan))
+
+        optimizer.update(model, nan_grads)
+        optimizer.update(model, nan_grads)
+        for path, value in jax.tree_util.tree_leaves_with_path(_params(model)):
+            expected = dict(jax.tree_util.tree_leaves_with_path(saved_params))[path]
+            np.testing.assert_array_equal(value, expected)
+
+        # Third consecutive non-finite update exceeds max_consecutive_nonfinite=2.
+        optimizer.update(model, nan_grads)
+        assert any(bool(np.any(np.isnan(leaf))) for leaf in jax.tree.leaves(_params(model)))
