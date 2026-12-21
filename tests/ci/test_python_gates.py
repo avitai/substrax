@@ -34,14 +34,19 @@ INPUTS = {
     "brew-packages",
     "import-modules",
     "os",
+    "slim-os",
     "already-tested",
     "only-security",
     "uv-version",
+    "bandit-version",
+    "coverage-version",
     "test-shards",
     "bandit-targets",
     "derive-status",
     "locked-wheel-deps",
     "min-collected-tests",
+    "has-docs",
+    "jax-cache",
 }
 SECRETS = {"git-token"}
 JOBS = {"lint", "test", "shards", "coverage", "security", "build", "docs"}
@@ -145,7 +150,10 @@ def test_lint_checks_the_derived_status_only_for_a_caller_that_asks() -> None:
 
     assert declared["type"] == "boolean"
     assert declared["default"] == "false"
-    assert step["if"] == "${{ inputs.derive-status }}"
+    assert step["if"] == (
+        "${{ inputs.derive-status && (inputs.already-tested != 'true'"
+        " || steps.precommit_probe.outputs.cache-hit != 'true') }}"
+    )
     assert step["run"] == "uv run --no-sync python scripts/derive_status.py --check"
 
 
@@ -157,11 +165,30 @@ def test_pre_commit_leaves_the_suite_bandit_and_pyright_to_the_jobs_that_run_the
     assert not {"ruff", "ruff-format"} & skipped
 
 
-def test_lint_is_never_stood_down_for_an_already_tested_tree() -> None:
-    """Lint saves the pre-commit cache main must hold, so a merge still runs it."""
+def test_lint_probes_the_pre_commit_cache_on_already_tested_merges() -> None:
+    """Lint keeps warming the pre-commit cache main must hold, but skips the heavy sync and
+    checks when an already-tested merge sees the pre-commit cache is already warm."""
     condition = _jobs()["lint"].get("if", "")
+    steps = _steps("lint")
+    probe = next(
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("actions/cache/restore@")
+        and step.get("with", {}).get("lookup-only") == "true"
+    )
+    pyright = next(step for step in steps if "pyright --warnings" in str(step.get("run", "")))
 
     assert "already-tested" not in condition
+    assert probe["if"] == "${{ inputs.already-tested == 'true' }}"
+    assert probe["with"]["path"] == "~/.cache/pre-commit"
+    assert "steps.precommit_probe.outputs.cache-hit != 'true'" in pyright["if"]
+
+
+@pytest.mark.parametrize("job", ["test", "shards", "build", "docs"])
+def test_parallel_gate_jobs_do_not_wait_on_lint(job: str) -> None:
+    """Running test, shards, build, and docs alongside lint removes lint's wall-clock latency
+    from every pull request without relaxing any required gate."""
+    assert "needs" not in _jobs()[job]
 
 
 def test_lint_restores_the_hook_environments_before_running_the_hooks() -> None:
@@ -463,7 +490,7 @@ def test_a_sharded_run_checks_its_shards_against_the_whole_collection() -> None:
     spec = _jobs()["shards"]
     floor = _workflow()["on"]["workflow_call"]["inputs"]["min-collected-tests"]
 
-    assert spec["needs"] == "lint"
+    assert "needs" not in spec
     assert spec["runs-on"] == "ubuntu-latest"
     assert "fromJSON(inputs.test-shards)[1] != null" in spec["if"]
     assert floor["default"] == "1"
@@ -654,7 +681,8 @@ def test_a_collection_below_the_callers_floor_fails_before_any_comparison(tmp_pa
 
 
 def test_each_shard_reports_its_coverage_for_the_coverage_job_to_hold(tmp_path: Path) -> None:
-    """A shard measures part of the suite, so its own floor is off and its data goes on."""
+    """A multi-shard run hands each shard's data to the coverage job; a single-shard run holds
+    the coverage floor inline without spinning up an extra runner."""
     arguments = _pytest_arguments(tmp_path, shards="[1, 2]", group="1")
     upload = next(
         step
@@ -666,15 +694,33 @@ def test_each_shard_reports_its_coverage_for_the_coverage_job_to_hold(tmp_path: 
     assert "--cov-report=xml" in arguments
     assert (tmp_path / ".coverage.shard-1").is_file()
     assert not (tmp_path / ".coverage").exists()
+    assert upload["if"] == "${{ fromJSON(inputs.test-shards)[1] != null }}"
     assert upload["with"]["name"] == "coverage-${{ matrix.python-version }}-${{ matrix.group }}"
     assert upload["with"]["path"] == ".coverage.shard-${{ matrix.group }}"
     assert upload["with"]["include-hidden-files"] == "true"
     assert upload["with"]["if-no-files-found"] == "error"
 
+    single_inline = next(
+        step for step in _steps("test") if step.get("name") == "Coverage over the unsharded suite"
+    )
+    single_diff = next(
+        step
+        for step in _steps("test")
+        if step.get("name") == "Coverage on changed lines (unsharded, at least 80%)"
+    )
+    assert single_inline["if"] == "${{ fromJSON(inputs.test-shards)[1] == null }}"
+    assert "coverage report" in single_inline["run"]
+    assert "--fail-under" not in single_inline["run"]
+    assert "fromJSON(inputs.test-shards)[1] == null" in single_diff["if"]
+    assert (
+        "diff-cover coverage.xml --compare-branch=origin/main --fail-under=80" in single_diff["run"]
+    )
+
 
 def test_the_coverage_job_holds_each_pythons_shards_together_to_the_floors() -> None:
-    """Each Python's shards are combined and reported against the configured floor, and the lines a
-    pull request changes are held to 80% on the first Python, as one unsharded leg held them."""
+    """Each Python's shards are combined and reported against the configured floor on the slim
+    runner without installing the full project environment, and the lines a pull request changes
+    are held to 80% on the first Python."""
     spec = _jobs()["coverage"]
     download = next(
         step
@@ -690,7 +736,9 @@ def test_the_coverage_job_holds_each_pythons_shards_together_to_the_floors() -> 
     )
 
     assert spec["needs"] == "test"
-    assert spec["runs-on"] == "ubuntu-latest"
+    assert spec["runs-on"] == "${{ inputs.slim-os }}"
+    assert "fromJSON(inputs.test-shards)[1] != null" in spec["if"]
+    assert "uv sync" not in runs
     assert spec["strategy"]["matrix"]["python-version"] == "${{ fromJSON(inputs.python-versions) }}"
     assert download["with"]["pattern"] == "coverage-${{ matrix.python-version }}-*"
     assert download["with"]["path"] == "shards"
@@ -737,10 +785,10 @@ def test_the_coverage_job_combines_one_shard_or_many(tmp_path: Path, shards: int
             cwd=tmp_path,
             check=True,
         )
-    shim = tmp_path / "bin" / "uv"
+    shim = tmp_path / "bin" / "uvx"
     shim.parent.mkdir()
     shim.write_text(
-        '#!/bin/sh\n[ "$1 $2 $3" = "run --no-sync coverage" ] || exit 97\nshift 3\n'
+        '#!/bin/sh\n[ "$1" = "--from" ] && [ "$3" = "coverage" ] || exit 97\nshift 3\n'
         f'exec "{sys.executable}" -m coverage "$@"\n',
         encoding="utf-8",
     )
@@ -749,7 +797,11 @@ def test_the_coverage_job_combines_one_shard_or_many(tmp_path: Path, shards: int
     done = subprocess.run(  # noqa: S603  # nosec B603 - bash with the workflow's own script
         [shutil.which("bash") or "bash", "-e", "-c", str(step["run"])],
         cwd=tmp_path,
-        env={**os.environ, "PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"},
+        env={
+            **os.environ,
+            "PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}",
+            "COVERAGE_VERSION": "7.16.0",
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -782,9 +834,9 @@ def test_bandit_runs_whatever_the_audit_found_and_its_failure_fails_the_job() ->
 
 
 def _bandit_command(tmp_path: Path, targets: str) -> list[str]:
-    """The arguments the Bandit step passes, run with ``uv`` replaced by a recorder."""
+    """The arguments the Bandit step passes, run with ``uvx`` replaced by a recorder."""
     bandit = next(step for step in _steps("security") if "bandit " in str(step.get("run", "")))
-    recorder = tmp_path / "uv"
+    recorder = tmp_path / "uvx"
     recorder.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$RECORD"\n', encoding="utf-8")
     recorder.chmod(0o755)
     record = tmp_path / "record"
@@ -792,6 +844,7 @@ def _bandit_command(tmp_path: Path, targets: str) -> list[str]:
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "PACKAGE": "demo",
         "BANDIT_TARGETS": targets,
+        "BANDIT_VERSION": "1.9.4",
         "RECORD": str(record),
     }
     bash = shutil.which("bash")
@@ -804,14 +857,17 @@ def test_bandit_scans_the_package_unless_the_caller_names_its_targets(tmp_path: 
     """A repository whose code Bandit must read lies outside ``src/<package>`` names every target.
 
     calibrax scans its examples, and a flat-layout repository has no ``src``. The default stays
-    the package, so a caller that passes nothing runs the guide's command unchanged.
+    the package, so a caller that passes nothing runs the guide's command unchanged, via isolated
+    ``uvx`` on the slim runner without syncing the project environment.
     """
+    assert _jobs()["security"]["runs-on"] == "${{ inputs.slim-os }}"
+    assert "uv sync" not in _runs("security")
     default = _bandit_command(tmp_path, "")
     named = _bandit_command(tmp_path, "src/demo examples")
 
     assert default == [
-        "run",
-        "--no-sync",
+        "--from",
+        "bandit==1.9.4",
         "bandit",
         "-r",
         "src/demo",
@@ -820,8 +876,8 @@ def test_bandit_scans_the_package_unless_the_caller_names_its_targets(tmp_path: 
         "-ll",
     ]
     assert named == [
-        "run",
-        "--no-sync",
+        "--from",
+        "bandit==1.9.4",
         "bandit",
         "-r",
         "src/demo",
@@ -1004,12 +1060,11 @@ def test_the_import_check_reads_the_installed_wheel_not_the_source_tree(tmp_path
 
 
 # The jobs that install the project's environment, and the Python each installs it on.
+# Security and coverage run isolated tools via `uvx` without syncing the project environment.
 FIRST_PYTHON = "${{ fromJSON(inputs.python-versions)[0] }}"
 ENVIRONMENT_PYTHON = {
     "lint": FIRST_PYTHON,
     "test": "${{ matrix.python-version }}",
-    "coverage": "${{ matrix.python-version }}",
-    "security": FIRST_PYTHON,
     "shards": FIRST_PYTHON,
     "docs": FIRST_PYTHON,
 }
@@ -1140,12 +1195,42 @@ def test_each_environment_job_installs_on_its_python_whatever_python_version_say
     assert version == _running_python()
 
 
-def test_the_docs_build_strictly_with_no_path_filter() -> None:
+def test_the_docs_build_strictly_on_the_slim_runner_when_enabled() -> None:
+    spec = _jobs()["docs"]
     docs = next(step for step in _steps("docs") if "mkdocs build" in str(step.get("run", "")))
 
+    assert spec["runs-on"] == "${{ inputs.slim-os }}"
+    assert "inputs.has-docs" in spec["if"]
     assert "mkdocs build --strict" in docs["run"]
     assert _env(docs)["DOCS_SYNC_ARGS"] == "${{ inputs.docs-sync-args }}"
     assert docs["run"].index("unset GH_TOKEN") < docs["run"].index("mkdocs build")
+
+
+def test_jax_compilation_cache_is_opt_in_and_writes_only_from_main_first_shard() -> None:
+    """Opt-in XLA persistent cache restores read-only on PRs and saves only from the first shard
+    on push so parallel shards never race-upload duplicate caches past GitHub's 10 GiB cap."""
+    declared = _workflow()["on"]["workflow_call"]["inputs"]["jax-cache"]
+    steps = _steps("test")
+    pr_restore = next(
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("actions/cache/restore@")
+        and "jax-cache" in str(step.get("with", {}).get("path", ""))
+    )
+    main_cache = next(
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("actions/cache@")
+        and "jax-cache" in str(step.get("with", {}).get("path", ""))
+    )
+
+    assert declared["type"] == "boolean"
+    assert declared["default"] == "false"
+    assert pr_restore["if"] == "${{ inputs.jax-cache && github.event_name != 'push' }}"
+    assert main_cache["if"] == (
+        "${{ inputs.jax-cache && github.event_name == 'push'"
+        " && matrix.group == fromJSON(inputs.test-shards)[0] }}"
+    )
 
 
 def test_no_script_interpolates_an_input() -> None:
@@ -1278,7 +1363,7 @@ def _run_shimmed_install(
     return result, calls
 
 
-@pytest.mark.parametrize("job", sorted(JOBS))
+@pytest.mark.parametrize("job", sorted((*ENVIRONMENT_PYTHON, "build")))
 def test_each_install_step_configures_git_auth_only_when_git_token_is_set(
     tmp_path: Path, job: str
 ) -> None:

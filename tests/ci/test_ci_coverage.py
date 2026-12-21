@@ -16,8 +16,13 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 CAP_OVERRIDES = ("--no-cov", "-o addopts", "--override-ini")
 # The test job in python-gates.yml stands down only for a tree its pull request already proved,
-# or on the daily audit, which runs nothing but the dependency audit.
+# or on the daily audit, which runs nothing but the dependency audit. The coverage job adds the
+# multi-shard guard because unsharded runs enforce the same floor inline at the end of `test`.
 GATE_CONDITION = "${{ !inputs.only-security && inputs.already-tested != 'true' }}"
+SHARDED_COVERAGE_CONDITION = (
+    "${{ !inputs.only-security && inputs.already-tested != 'true'"
+    " && fromJSON(inputs.test-shards)[1] != null }}"
+)
 
 
 def _load_workflow(path: Path) -> dict[str, Any]:
@@ -55,12 +60,16 @@ def coverage_cap_violations(
         problems.append(f"the coverage job needs {coverage.get('needs')}, not the test job")
     if not {"push", "pull_request"} <= set(workflow["on"]):
         problems.append(f"CI runs on {sorted(workflow['on'])}, not on both push and pull_request")
-    # The one condition either job may carry is the already-tested gate: they stand down only
-    # where the same tree already reported coverage on the pull request that produced it.
+    # The one condition either job may carry is the already-tested gate (plus the multi-shard
+    # guard on `coverage`, since unsharded runs report inline in `test`).
+    allowed = {
+        "test": (None, GATE_CONDITION),
+        "coverage": (None, GATE_CONDITION, SHARDED_COVERAGE_CONDITION),
+    }
     problems += [
         f"the {name} job only runs when {job['if']}"
         for name, job in (("test", test), ("coverage", coverage))
-        if job.get("if") not in (None, GATE_CONDITION)
+        if job.get("if") not in allowed[name]
     ]
     problems += [
         f"the pytest command overrides the floor with {override}"

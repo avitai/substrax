@@ -14,6 +14,12 @@ and uses semantic versioning while the public API stabilizes.
   `true` using strict lockfile constraints (`uv pip install -c`), add a weekly non-blocking
   `upstream-compat.yml` canary (`--exclude-newer false`), and configure `[tool.uv]`
   `required-version = ">=0.13.4"` with a 7-day external `exclude-newer` cooldown.
+- `.github/workflows/python-gates.yml`: run `test`, `shards`, `build`, and `docs` in parallel
+  with `lint`, switch `security`, `coverage`, and `docs` to `ubuntu-slim` (`slim-os` input),
+  run `security` and `coverage` via isolated `uvx` without syncing the full project environment,
+  enforce single-shard coverage and `diff-cover` inline inside `test`, add a `lookup-only`
+  pre-commit cache probe in `lint` for already-tested merges, and add explicit `has-docs` and
+  opt-in `jax-cache` (`JAX_COMPILATION_CACHE_DIR`) inputs.
 
 ## [0.1.47] - 2026-12-20
 
