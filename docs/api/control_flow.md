@@ -40,9 +40,11 @@ final_value(jnp.array(1.0))  # 1.5 ** 6: six steps from 1.0 reach 11.39
 `checkpoints=None` derives the count from `max_steps`, about `sqrt(2 * max_steps)`, which keeps
 recomputation optimal for that many steps. `checkpoints=max_steps` stores every step.
 
-`scan(f, init, xs, length, *, buffers, kind, checkpoints)` is `lax.scan` with `kind="lax"`, and
-with `kind="checkpointed"` the same scan run as a checkpointed loop. `checkpoints="all"` stores
-every step.
+`scan(f, init, xs, length, *, buffers, kind, checkpoints, remat)` is `lax.scan` with `kind="lax"`,
+and with `kind="checkpointed"` the same scan run as a checkpointed loop. `checkpoints="all"` stores
+every step. Passing `remat=RematConfig(policy=..., checkpoint_name_tag=..., prevent_cse=False)`
+wraps each scan step with `jax.checkpoint` (and optional `jax.ad_checkpoint.checkpoint_name` carry
+tagging) for both `"lax"` and `"checkpointed"` lowerings.
 
 ## Buffers
 

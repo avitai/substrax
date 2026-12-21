@@ -7,9 +7,11 @@ Ported from ``patrick-kidger/equinox`` (``b112222``, Apache-2.0,
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import jax
+import jax.ad_checkpoint
 import jax.numpy as jnp
 import jax.tree_util as jtu
 from jax import lax
@@ -18,6 +20,55 @@ from substrax.control_flow.bounded import bounded_while_loop
 from substrax.control_flow.checkpointed import checkpointed_while_loop
 from substrax.control_flow.common import common_rewrite
 from substrax.typing import PyTree
+
+
+def _validate_remat_fields(
+    policy: object, checkpoint_name_tag: object, prevent_cse: object
+) -> None:
+    """Validate runtime types and values of :class:`RematConfig` fields."""
+    if policy is not None and not callable(policy):
+        raise TypeError(f"policy must be callable or None, got {type(policy).__name__}")
+    if checkpoint_name_tag is not None:
+        if not isinstance(checkpoint_name_tag, str):
+            raise TypeError(
+                "checkpoint_name_tag must be a str or None, "
+                f"got {type(checkpoint_name_tag).__name__}"
+            )
+        if not checkpoint_name_tag:
+            raise ValueError("checkpoint_name_tag must be a non-empty string")
+    if not isinstance(prevent_cse, bool):
+        raise TypeError(f"prevent_cse must be a bool, got {type(prevent_cse).__name__}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RematConfig:
+    """Rematerialization policy and optional carry checkpoint tag for :func:`scan`.
+
+    Attributes:
+        policy: Optional ``jax.checkpoint`` policy callable (such as
+            ``jax.checkpoint_policies.dots_with_no_batch_dims_saveable`` or
+            ``jax.checkpoint_policies.save_and_offload_only_these_names(...)``); ``None`` uses
+            ``jax.checkpoint``'s default policy (save nothing).
+        checkpoint_name_tag: Optional name applied to each step's output carry via
+            :func:`jax.ad_checkpoint.checkpoint_name` so name-based policies can save or
+            offload step carries.
+        prevent_cse: Forwarded to :func:`jax.checkpoint` (defaults to ``False``, matching JAX's
+            recommendation inside scanned bodies).
+    """
+
+    policy: Callable[..., bool] | None = None
+    checkpoint_name_tag: str | None = None
+    prevent_cse: bool = False
+
+    def __post_init__(self) -> None:  # noqa: DOC502  # raised by _validate_remat_fields
+        """Validate policy callable, checkpoint tag string, and boolean flag.
+
+        Raises:
+            TypeError: If ``policy`` is neither ``None`` nor callable, ``checkpoint_name_tag``
+                is neither ``None`` nor a ``str``, or ``prevent_cse`` is not a ``bool``.
+            ValueError: If ``checkpoint_name_tag`` is an empty string.
+        """
+        _validate_remat_fields(self.policy, self.checkpoint_name_tag, self.prevent_cse)
 
 
 def while_loop[Carry](
@@ -105,6 +156,25 @@ def while_loop[Carry](
     raise ValueError(f"Unrecognised kind of while loop '{kind}'")
 
 
+def _wrap_scan_step[Carry, X, Y](
+    f: Callable[[Carry, X], tuple[Carry, Y]],
+    remat: RematConfig | None,
+) -> Callable[[Carry, X], tuple[Carry, Y]]:
+    """Wrap a scan step with optional carry checkpoint naming and ``jax.checkpoint``."""
+    if remat is None:
+        return f
+    step_fn = f
+    if remat.checkpoint_name_tag is not None:
+        tag = remat.checkpoint_name_tag
+
+        def _tagged_step(carry: Carry, x: X) -> tuple[Carry, Y]:
+            next_carry, y = f(carry, x)
+            return jax.ad_checkpoint.checkpoint_name(next_carry, tag), y
+
+        step_fn = _tagged_step
+    return jax.checkpoint(step_fn, policy=remat.policy, prevent_cse=remat.prevent_cse)
+
+
 def scan[Carry, X, Y](  # noqa: DOC502  # raised by _scan_length
     f: Callable[[Carry, X], tuple[Carry, Y]],
     init: Carry,
@@ -114,6 +184,7 @@ def scan[Carry, X, Y](  # noqa: DOC502  # raised by _scan_length
     buffers: Callable[[Carry], Any] | None = None,
     kind: Literal["lax", "checkpointed"],
     checkpoints: int | Literal["all"] | None = None,
+    remat: RematConfig | None = None,
 ) -> tuple[Carry, Y]:
     """Run ``jax.lax.scan``, optionally checkpointed to reduce memory.
 
@@ -133,6 +204,9 @@ def scan[Carry, X, Y](  # noqa: DOC502  # raised by _scan_length
         kind: The scan lowered to: ``"lax"`` or ``"checkpointed"``.
         checkpoints: Only for ``kind="checkpointed"``: the number of checkpoints, ``None`` for
             a number proportional to ``sqrt(length)``, or ``"all"`` to checkpoint every step.
+        remat: Optional :class:`RematConfig` wrapping each scan step with ``jax.checkpoint``
+            (and optional ``checkpoint_name`` carry tagging) for both ``"lax"`` and
+            ``"checkpointed"`` lowerings.
 
     Returns:
         As ``jax.lax.scan``.
@@ -141,9 +215,10 @@ def scan[Carry, X, Y](  # noqa: DOC502  # raised by _scan_length
         ValueError: If the leading axes of ``xs`` and ``length`` disagree.
     """
     init, xs = jtu.tree_map(jnp.asarray, (init, xs))
+    step_fn = _wrap_scan_step(f, remat)
 
     if kind == "lax":
-        return lax.scan(f, init, xs, length)
+        return lax.scan(step_fn, init, xs, length)
 
     length = _scan_length(xs, length)
 
@@ -156,15 +231,15 @@ def scan[Carry, X, Y](  # noqa: DOC502  # raised by _scan_length
         return True
 
     def body_fun(val: PyTree) -> PyTree:
-        """Apply ``f`` at index ``i`` and write its output into ``ys``."""
+        """Apply ``step_fn`` at index ``i`` and write its output into ``ys``."""
         i, carry, ys = val
         x = jtu.tree_map(lambda z: z[i], xs)
-        carry, y = f(carry, x)
+        carry, y = step_fn(carry, x)
         ys = jtu.tree_map(lambda z, zs: zs.at[i].set(z), y, ys)
         return i + 1, carry, ys
 
     x0 = jtu.tree_map(lambda z: z[0], xs)
-    _, y0_shape = jax.eval_shape(f, init, x0)
+    _, y0_shape = jax.eval_shape(step_fn, init, x0)
     ys = jtu.tree_map(lambda z: jnp.empty((length, *z.shape), z.dtype), y0_shape)
     init_val = (0, init, ys)
 
