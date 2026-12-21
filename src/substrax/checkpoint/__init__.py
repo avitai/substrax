@@ -25,6 +25,13 @@ from substrax.checkpoint.metadata import (
     Producer,
 )
 from substrax.checkpoint.store import BestMode, Checkpoint, CheckpointStore, OrbaxCheckpointStore
+from substrax.checkpoint.templates import (
+    array_spec_json,
+    struct_from_spec,
+    struct_tree_from_specs,
+    StructSpecTree,
+    to_shape_dtype_struct,
+)
 
 
 __all__ = [
@@ -41,6 +48,11 @@ __all__ = [
     "DtypeMismatch",
     "OrbaxCheckpointStore",
     "Producer",
+    "StructSpecTree",
     "UnsupportedCheckpointError",
+    "array_spec_json",
     "resolve_checkpoint_dir",
+    "struct_from_spec",
+    "struct_tree_from_specs",
+    "to_shape_dtype_struct",
 ]

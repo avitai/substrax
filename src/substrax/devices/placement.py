@@ -32,9 +32,10 @@ Example:
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from typing import Literal
 
 import jax
 import numpy as np
@@ -403,3 +404,120 @@ def get_batch_size_recommendation(
     """
     placement = DevicePlacement()
     return placement.get_batch_size_recommendation(hardware_type)
+
+
+RematOffloadMode = Literal["state", "dots"]
+RematPolicy = Callable[..., bool]
+
+
+def supports_pinned_host(device: DeviceLike | None = None) -> bool:
+    """Return whether ``device`` (or the first visible device) supports ``pinned_host`` memory.
+
+    Args:
+        device: Optional JAX device to inspect; defaults to ``visible_devices()[0]``.
+
+    Returns:
+        ``True`` if ``"pinned_host"`` appears in the device's addressable memory kinds.
+    """
+    target = visible_devices()[0] if device is None else device
+    memories = getattr(target, "addressable_memories", lambda: ())()
+    return any(getattr(mem, "kind", None) == "pinned_host" for mem in memories)
+
+
+def _validate_memory_kind(mesh: Mesh, memory_kind: str) -> None:
+    """Validate that ``memory_kind`` is supported by devices in ``mesh``."""
+    if not memory_kind:
+        raise ValueError(f"memory_kind must be a non-empty string, got {memory_kind!r}")
+    sample_device = mesh.devices.flat[0]
+    memories = getattr(sample_device, "addressable_memories", lambda: ())()
+    available = {getattr(mem, "kind", None) for mem in memories}
+    if available and memory_kind not in available:
+        raise ValueError(
+            f"memory_kind {memory_kind!r} is not supported on {sample_device}; "
+            f"available: {sorted(k for k in available if k is not None)}"
+        )
+
+
+def build_remat_offload_policy(
+    *,
+    mode: RematOffloadMode = "state",
+    checkpoint_names: Sequence[str] = ("carry",),
+    save_names: Sequence[str] = (),
+    offload_src: str = "device",
+    offload_dst: str = "pinned_host",
+) -> RematPolicy:
+    """Build a ``jax.checkpoint`` policy streaming saved intermediates to ``offload_dst``.
+
+    Falls back gracefully to on-device saving (``save_only_these_names`` or
+    ``dots_with_no_batch_dims_saveable``) when ``offload_dst == "pinned_host"`` is not
+    supported on the current backend (e.g., CPU-only hosts).
+
+    Args:
+        mode: ``"state"`` to offload named checkpoints or ``"dots"`` to offload unbatched dots.
+        checkpoint_names: Checkpoint names eligible for offloading when ``mode="state"``.
+        save_names: Checkpoint names kept on device when ``mode="state"``.
+        offload_src: Source memory kind (typically ``"device"``).
+        offload_dst: Destination memory kind (typically ``"pinned_host"``).
+
+    Returns:
+        A ``jax.checkpoint`` policy callable.
+
+    Raises:
+        ValueError: If ``mode`` is invalid, both name sequences are empty, or they overlap.
+    """
+    if mode not in ("state", "dots"):
+        raise ValueError(f"mode must be 'state' or 'dots', got {mode!r}")
+    has_pinned = offload_dst != "pinned_host" or supports_pinned_host()
+    if mode == "dots":
+        if not has_pinned:
+            return jax.checkpoint_policies.dots_with_no_batch_dims_saveable
+        return jax.checkpoint_policies.offload_dot_with_no_batch_dims(offload_src, offload_dst)
+    offload_tuple = tuple(checkpoint_names)
+    save_tuple = tuple(save_names)
+    if not offload_tuple and not save_tuple:
+        raise ValueError("checkpoint_names and save_names cannot both be empty when mode='state'")
+    if not set(save_tuple).isdisjoint(offload_tuple):
+        raise ValueError("save_names and checkpoint_names must be disjoint")
+    if not has_pinned:
+        return jax.checkpoint_policies.save_only_these_names(*save_tuple, *offload_tuple)
+    return jax.checkpoint_policies.save_and_offload_only_these_names(
+        names_which_can_be_saved=save_tuple,
+        names_which_can_be_offloaded=offload_tuple,
+        offload_src=offload_src,
+        offload_dst=offload_dst,
+    )
+
+
+def offload_to_memory_kind[T](  # noqa: DOC502  # ValueError raised via _validate_memory_kind
+    tree: T,
+    mesh: Mesh,
+    *,
+    memory_kind: str = "pinned_host",
+) -> T:
+    """Place every ``jax.Array`` leaf in ``tree`` onto ``memory_kind`` preserving its sharding.
+
+    Args:
+        tree: Arbitrary PyTree whose ``jax.Array`` leaves are moved to ``memory_kind``.
+        mesh: Target JAX device mesh used for validating ``memory_kind`` and placing unsharded
+            leaves as replicated ``NamedSharding(mesh, PartitionSpec(), memory_kind=memory_kind)``.
+        memory_kind: Target JAX memory kind (default ``"pinned_host"``).
+
+    Returns:
+        PyTree with identical structure and ``jax.Array`` leaves placed in ``memory_kind``.
+
+    Raises:
+        ValueError: If ``memory_kind`` is empty or unsupported by ``mesh`` devices.
+    """
+    _validate_memory_kind(mesh, memory_kind)
+
+    def _move(leaf: object) -> object:
+        if not isinstance(leaf, jax.Array):
+            return leaf
+        sharding = leaf.sharding
+        if isinstance(sharding, NamedSharding):
+            target = sharding.with_memory_kind(memory_kind)
+        else:
+            target = NamedSharding(mesh, PartitionSpec(), memory_kind=memory_kind)
+        return jax.device_put(leaf, target)
+
+    return jax.tree.map(_move, tree)

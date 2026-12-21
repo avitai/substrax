@@ -7,6 +7,18 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.devices`: added `supports_pinned_host`, `build_remat_offload_policy`,
+  `offload_to_memory_kind`, `RematOffloadMode`, and `RematPolicy` for generic `pinned_host`
+  activation offloading and sharding-preserving memory-kind placement with automatic CPU fallback.
+- `substrax.spmd`: added `split_batch_evenly` for strict shard-divisible global batch sizing.
+- `substrax.checkpoint`: added zero-allocation `ShapeDtypeStruct` template helpers
+  (`array_spec_json`, `to_shape_dtype_struct`, `struct_from_spec`, `struct_tree_from_specs`,
+  `StructSpecTree`) for topology-independent Orbax V1 checkpoint restoration.
+- `substrax.control_flow`: added `segmented_remat_scan` for two-level `jax.remat` segmented
+  `lax.scan` with masked padding for arbitrary non-divisible step counts.
+
 ### Changed
 
 - `.github/workflows/python-gates.yml`, `.github/workflows/{ci,codspeed,examples}.yml`,
