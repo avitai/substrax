@@ -25,9 +25,6 @@ classifiers = [
 ]
 dependencies = [
   "chex>=0.1.90",
-  # The checkpoint store passes Orbax's per-array metadata reader the epath.Path it declares;
-  # Orbax itself requires etils[epath].
-  "etils[epath]>=1.14.0",
   # 0.12.10 is the first flax that imports on jax 0.11.2 and later: 0.12.9 subclasses
   # jax.experimental.hijax.HiPrimitive, which jax 0.11.2 removed.
   "flax>=0.12.10",

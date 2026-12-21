@@ -23,8 +23,8 @@ class SimpleModel(nnx.Module):
 
 
 def metadata_file(checkpoint_dir: Path, step: int) -> Path:
-    """The JSON file Orbax's ``JsonSave`` wrote for the ``metadata`` item of ``step``."""
-    path = checkpoint_dir / str(step) / "metadata" / "metadata"
+    """The JSON file Orbax V1's ``JsonHandler`` wrote for the ``metadata`` item of ``step``."""
+    path = checkpoint_dir / str(step) / "metadata" / "data.json"
     assert path.is_file(), path
     return path
 

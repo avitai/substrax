@@ -24,13 +24,14 @@ from substrax.checkpoint.metadata import (
     ITEM_NAMES,
     Producer,
 )
-from substrax.checkpoint.store import Checkpoint, CheckpointStore, OrbaxCheckpointStore
+from substrax.checkpoint.store import BestMode, Checkpoint, CheckpointStore, OrbaxCheckpointStore
 
 
 __all__ = [
     "CURRENT_FORMAT_VERSION",
     "FORMAT_NAME",
     "ITEM_NAMES",
+    "BestMode",
     "Checkpoint",
     "CheckpointDtypeMismatchError",
     "CheckpointMetadata",
