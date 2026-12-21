@@ -18,7 +18,7 @@ the parts of ``equinox`` it uses; each module names its source lines.
 
 from substrax.control_flow.ad import nondifferentiable
 from substrax.control_flow.common import buffer_at_set, MaybeBuffer
-from substrax.control_flow.loop import scan, while_loop
+from substrax.control_flow.loop import RematConfig, scan, while_loop
 from substrax.control_flow.nontraceable import (
     nonbatchable,
     nondifferentiable_backward,
@@ -29,6 +29,7 @@ from substrax.control_flow.unvmap import unvmap_all, unvmap_any, unvmap_max
 
 __all__ = [
     "MaybeBuffer",
+    "RematConfig",
     "buffer_at_set",
     "nonbatchable",
     "nondifferentiable",

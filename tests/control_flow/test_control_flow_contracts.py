@@ -45,6 +45,7 @@ import pytest
 from substrax.control_flow import (
     nonbatchable,
     nondifferentiable_backward,
+    RematConfig,
     scan,
     unvmap_all,
     unvmap_any,
@@ -52,6 +53,7 @@ from substrax.control_flow import (
     while_loop,
 )
 from substrax.control_flow.errors import branched_error_if, error_if
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 
 _UNIT_ROUNDOFF = {"float32": Fraction(1, 2**24), "float64": Fraction(1, 2**53)}
@@ -696,3 +698,101 @@ def test_branched_error_if_refuses_an_index_outside_its_messages(index: int, mes
     checked = jax.jit(lambda x, i: branched_error_if(x, x < 0, i, ["only"]))
     with pytest.raises(_RUN_TIME_ERRORS, match=message):
         checked(jnp.array(-1.0), jnp.array(index)).block_until_ready()
+
+
+def test_remat_config_validates_fields() -> None:
+    """``RematConfig`` refuses non-callable policies, empty tags, and non-bool ``prevent_cse``."""
+    cfg = RematConfig()
+    assert cfg.policy is None
+    assert cfg.checkpoint_name_tag is None
+    assert cfg.prevent_cse is False
+
+    with pytest.raises(TypeError, match="policy"):
+        RematConfig(policy="not_callable")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="checkpoint_name_tag"):
+        RematConfig(checkpoint_name_tag=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="checkpoint_name_tag"):
+        RematConfig(checkpoint_name_tag="")
+    with pytest.raises(TypeError, match="prevent_cse"):
+        RematConfig(prevent_cse=1)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("kind", ["lax", "checkpointed"])
+@pytest.mark.parametrize(
+    "remat",
+    [
+        RematConfig(),
+        RematConfig(policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable),
+        RematConfig(
+            policy=jax.checkpoint_policies.save_only_these_names("step_carry"),
+            checkpoint_name_tag="step_carry",
+        ),
+    ],
+)
+def test_scan_with_remat_matches_reference_in_primal_grad_and_vmap(
+    kind: Any, remat: RematConfig
+) -> None:
+    """``scan(..., remat=...)`` matches ``jax.lax.scan`` in value, grad, and vmap."""
+    with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"):
+        weights = jnp.array([[0.3, -0.2], [0.1, 0.4]], dtype=jnp.float64)
+        xs = jnp.linspace(-0.5, 0.5, 12, dtype=jnp.float64).reshape(6, 2)
+        init = jnp.array([0.5, -0.25], dtype=jnp.float64)
+
+        def step(carry: jax.Array, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+            nxt = jnp.sin(jnp.dot(carry + x, weights))
+            return nxt, nxt * nxt
+
+        def ref_loss(c0: jax.Array) -> jax.Array:
+            cf, ys = jax.lax.scan(step, c0, xs)
+            return jnp.sum(cf) + jnp.sum(ys)
+
+        def scan_loss(c0: jax.Array) -> jax.Array:
+            checkpoints = 3 if kind == "checkpointed" else None
+            cf, ys = scan(step, c0, xs, kind=kind, checkpoints=checkpoints, remat=remat)
+            return jnp.sum(cf) + jnp.sum(ys)
+
+        ref_val, ref_grad = jax.jit(jax.value_and_grad(ref_loss))(init)
+        got_val, got_grad = jax.jit(jax.value_and_grad(scan_loss))(init)
+
+        kappa_val = mixed_condition_number(ref_loss, init)
+        kappa_grad = mixed_condition_number(jax.grad(ref_loss), init)
+        assert_forward_error(got_val, ref_val, condition=kappa_val, what="scan remat primal")
+        assert_forward_error(got_grad, ref_grad, condition=kappa_grad, what="scan remat grad")
+
+        batch_init = jnp.stack([init, -0.5 * init])
+        got_batch = jax.jit(jax.vmap(jax.grad(scan_loss)))(batch_init)
+        ref_batch = jax.jit(jax.vmap(jax.grad(ref_loss)))(batch_init)
+        assert_forward_error(got_batch, ref_batch, condition=kappa_grad, what="scan remat vmap")
+
+
+def test_scan_remat_policy_changes_jaxpr_recomputation() -> None:
+    """Positive control: ``dots_with_no_batch_dims_saveable`` avoids recomputing step dots."""
+    weights = jnp.ones((4, 4), dtype=jnp.float32)
+    xs = jnp.ones((4, 4), dtype=jnp.float32)
+    init = jnp.ones((4,), dtype=jnp.float32)
+
+    def step(carry: jax.Array, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        h = jnp.dot(carry + x, weights)
+        nxt = jnp.sin(h)
+        return nxt, nxt
+
+    def run(c0: jax.Array, remat: RematConfig) -> jax.Array:
+        cf, ys = scan(step, c0, xs, kind="lax", remat=remat)
+        return jnp.sum(cf) + jnp.sum(ys)
+
+    save_dots = str(
+        jax.make_jaxpr(
+            jax.grad(
+                lambda c: run(
+                    c,
+                    RematConfig(policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable),
+                )
+            )
+        )(init)
+    )
+    recompute_all = str(
+        jax.make_jaxpr(
+            jax.grad(lambda c: run(c, RematConfig(policy=jax.checkpoint_policies.nothing_saveable)))
+        )(init)
+    )
+    assert save_dots.count("dot_general") < recompute_all.count("dot_general")

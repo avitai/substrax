@@ -9,6 +9,9 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.control_flow.RematConfig` and `scan(..., remat=...)`: optional per-step
+  `jax.checkpoint` rematerialization policy and `jax.ad_checkpoint.checkpoint_name` carry tagging
+  for both `"lax"` and `"checkpointed"` scan lowerings.
 - `substrax.math.safe_log`: exact-primal, `NaN`-preserving natural logarithm with zero first- and
   second-order derivatives at `+/-0.0` (customizable `fill_value`, strict dtype promotion, and
   `jax.debug_nans(True)` safe on non-negative inputs).
