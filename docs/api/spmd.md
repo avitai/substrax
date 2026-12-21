@@ -39,9 +39,13 @@ On several processes each passes the rows it loaded and jax assembles the global
 replicated leaf must be equal on every process. A leaf with fewer dimensions than its sharding
 splits, such as a scalar under the data-axis sharding, is refused with its path.
 
-`spmd_train_step` differentiates with `nnx.value_and_grad` and updates the
-`nnx.Optimizer`; XLA inserts the gradient all-reduce when the parameters are sharded
-under `jax.set_mesh`. The reductions (`reduce_mean`, `reduce_sum`, `reduce_max`,
+`spmd_train_step` splits the model along `optimizer.wrt` without prefix filters (supporting both
+Flax NNX graph mode and tree mode while preserving updates to non-differentiated state such as
+`nnx.BatchStat`), computes gradients with `jax.value_and_grad`, and updates the `nnx.Optimizer`;
+XLA inserts the gradient all-reduce when the parameters are replicated and the batch is sharded
+under `jax.set_mesh`. `replicate_module_on_mesh(module, mesh)` replicates both `nnx.Variable` state
+and plain `jax.Array` buffers on a module or optimizer onto `NamedSharding(mesh, PartitionSpec())`
+via `jax.device_put`. The reductions (`reduce_mean`, `reduce_sum`, `reduce_max`,
 `reduce_min`) and the collectives (`reduce_mean_collective`, `reduce_sum_collective`,
 `all_gather`) reduce every array leaf of the tree they are given, at any depth, so a gradient tree
 beside scalar metrics is reduced leaf by leaf, and return a tree of the same structure; any other

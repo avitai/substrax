@@ -115,25 +115,24 @@ def spmd_train_step[M: nnx.Module](
 ) -> jax.Array:
     """Execute a data-parallel training step using SPMD.
 
-    Uses nnx.value_and_grad for automatic differentiation. The XLA compiler
-    handles gradient AllReduce automatically when model parameters are
-    sharded across devices via jax.set_mesh or explicit NamedSharding.
-
-    This function should be called inside an @nnx.jit decorated function
-    with a mesh context active.
+    Splits ``model`` along ``optimizer.wrt`` without prefix filters so the step runs identically
+    in Flax NNX graph mode (``graph=True``) and tree mode (``graph=False``), respects custom
+    parameter filters, and preserves mutations to non-differentiated state (such as
+    ``nnx.BatchStat`` or RNG counters). The XLA compiler inserts gradient all-reduces
+    automatically when parameters are replicated and ``batch`` is sharded across devices under
+    ``jax.set_mesh``.
 
     Args:
         model: The NNX model to train.
         optimizer: The NNX optimizer wrapping the model.
-        loss_fn: Function (model, batch) -> loss scalar.
-        batch: The training batch (should be pre-sharded).
+        loss_fn: Function ``(model, batch) -> loss`` returning a scalar array.
+        batch: The training batch (pre-sharded onto the mesh).
 
     Returns:
-        The loss value.
+        The scalar loss value.
 
     Example:
         mesh = DeviceMeshManager.create_device_mesh({"data": 4})
-        rules = data_parallel_rules()
 
         @nnx.jit
         def train_step(model, optimizer, batch):
@@ -142,9 +141,49 @@ def spmd_train_step[M: nnx.Module](
         with jax.set_mesh(mesh):
             loss = train_step(model, optimizer, batch)
     """
-    loss, grads = nnx.value_and_grad(loss_fn)(model, batch)
+    graphdef, diff, rest = nnx.split(model, optimizer.wrt, ...)
+
+    def _loss(params: NnxState, nondiff: NnxState) -> tuple[jax.Array, NnxState]:
+        merged = nnx.merge(graphdef, params, nondiff, copy=True)
+        value = loss_fn(merged, batch)
+        _, _, updated_rest = nnx.split(merged, optimizer.wrt, ...)
+        return value, updated_rest
+
+    (loss, updated_rest), grads = jax.value_and_grad(_loss, argnums=0, has_aux=True)(diff, rest)
+    nnx.update(model, updated_rest)
     optimizer.update(model, grads)
     return loss
+
+
+def _replicate_leaf(leaf: object, sharding: NamedSharding) -> object:
+    """Place an array leaf onto a replicated ``NamedSharding`` without altering other leaves."""
+    if isinstance(leaf, jax.Array | np.ndarray | np.generic):
+        return jax.device_put(leaf, sharding)
+    return leaf
+
+
+def replicate_module_on_mesh[M: nnx.Module](
+    module: M | nnx.Optimizer[M],
+    mesh: Mesh,
+) -> None:
+    """Replicate all NNX variables and plain array buffers of ``module`` onto ``mesh``.
+
+    Places every ``jax.Array`` and NumPy leaf in ``nnx.state(module)`` (including nested pytree
+    ``nnx.Variable`` values and plain array buffers such as precomputed schedule tables) onto
+    ``NamedSharding(mesh, PartitionSpec())`` via ``jax.device_put`` without prefix filters,
+    leaving non-array leaves (such as ``None`` caches or Python scalars) untouched and staying
+    compatible with both graph mode and tree mode across ``AxisType.Auto`` and
+    ``AxisType.Explicit`` meshes.
+
+    Args:
+        module: Flax NNX module or optimizer whose state should be replicated in place.
+        mesh: Target JAX device mesh.
+    """
+    replicated = NamedSharding(mesh, PartitionSpec())
+    state = nnx.state(module)
+    if jax.tree.leaves(state):
+        sharded_state = jax.tree.map(lambda leaf: _replicate_leaf(leaf, replicated), state)
+        nnx.update(module, sharded_state)
 
 
 def place_nnx_state_on_shards(
