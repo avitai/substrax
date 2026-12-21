@@ -78,11 +78,11 @@ jobs:
           uv sync --locked --extra dev --extra test
 
       - name: Pin Orbax to the floor
-        run: uv pip install orbax-checkpoint==0.11.33
+        run: uv pip install orbax-checkpoint==0.12.13
 
       - name: The floor is installed
         run: |
-          uv run --no-sync python -c "import importlib.metadata as m; v = m.version('orbax-checkpoint'); assert v == '0.11.33', v; print(v)"
+          uv run --no-sync python -c "import importlib.metadata as m; v = m.version('orbax-checkpoint'); assert v == '0.12.13', v; print(v)"
 
       - name: Run the checkpoint tests
         run: uv run --no-sync pytest tests/checkpoint --no-cov -p no:randomly
