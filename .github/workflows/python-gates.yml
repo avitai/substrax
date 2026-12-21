@@ -67,7 +67,7 @@ on:
       uv-version:
         description: The uv every job installs, one version across the stack.
         type: string
-        default: "0.13.1"
+        default: "0.13.4"
       test-shards:
         description: >-
           JSON list 1..N: the suite runs in N pytest-split groups per Python, one job each, which
@@ -90,11 +90,10 @@ on:
         default: false
       locked-wheel-deps:
         description: >-
-          Install the built wheel alongside the exported non-dev lockfile dependencies instead of
-          resolving solely from PyPI, for repositories whose runtime dependencies use
-          [tool.uv.sources].
+          Constrain the built wheel install to exported non-dev lockfile versions (-c) so day-0
+          external PyPI uploads cannot break unrelated PRs while still verifying wheel metadata.
         type: boolean
-        default: false
+        default: true
     secrets:
       git-token:
         description: >-
@@ -504,8 +503,8 @@ jobs:
           fi
           uv venv --python "$PYTHON" "$RUNNER_TEMP/clean"
           if [ "$LOCKED_WHEEL_DEPS" = "true" ]; then
-            uv export --frozen --no-dev --no-emit-project --no-hashes --output-file "$RUNNER_TEMP/deps.txt"
-            VIRTUAL_ENV="$RUNNER_TEMP/clean" uv pip install -r "$RUNNER_TEMP/deps.txt" dist/*.whl
+            uv export --frozen --no-dev --no-emit-project --no-hashes --no-header --output-file "$RUNNER_TEMP/constraints.txt"
+            VIRTUAL_ENV="$RUNNER_TEMP/clean" uv pip install -c "$RUNNER_TEMP/constraints.txt" dist/*.whl
           else
             VIRTUAL_ENV="$RUNNER_TEMP/clean" uv pip install dist/*.whl
           fi

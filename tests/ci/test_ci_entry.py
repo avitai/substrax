@@ -11,10 +11,13 @@ import json
 import re
 import shutil
 import subprocess  # nosec B404
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import yaml
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,6 +34,7 @@ WORKFLOW_FILES = {
     "macos.yml",
     "publish.yml",
     "python-gates.yml",
+    "upstream-compat.yml",
 }
 
 
@@ -243,3 +247,47 @@ def test_the_gates_pin_the_audit_lock_action_main_holds() -> None:
         ).stdout.strip()
 
     assert tree(pin) == tree("origin/main")
+
+
+def test_upstream_compat_is_scheduled_only_and_bypasses_cooldown() -> None:
+    """The upstream canary never gates pull requests or pushes and bypasses exclude-newer."""
+    doc = _load("upstream-compat.yml")
+    assert set(doc["on"]) == {"schedule", "workflow_dispatch"}
+
+    jobs = doc["jobs"]
+    assert {"fresh-pypi-install", "latest-jax-stack"} <= set(jobs)
+    for job_id in ("fresh-pypi-install", "latest-jax-stack"):
+        runs = "\n".join(str(step.get("run", "")) for step in jobs[job_id]["steps"])
+        assert "--exclude-newer false" in runs, job_id
+    checkout = jobs["latest-jax-stack"]["steps"][0]
+    assert (checkout.get("with") or {}).get("fetch-depth") == "0"
+
+
+def test_every_pinned_uv_version_satisfies_required_version() -> None:
+    """Every literal uv pin across workflows satisfies ``[tool.uv] required-version``."""
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    required = SpecifierSet(pyproject["tool"]["uv"]["required-version"])
+
+    checked = 0
+    incompatible: list[str] = []
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        doc = _load(path.name)
+        wc = (doc.get("on") or {}).get("workflow_call")
+        inputs = (wc.get("inputs") or {}) if isinstance(wc, dict) else {}
+        if "uv-version" in inputs:
+            checked += 1
+            ver = str(inputs["uv-version"]["default"])
+            if Version(ver) not in required:
+                incompatible.append(f"{path.name}:inputs.uv-version={ver}")
+        for job_id, job in (doc.get("jobs") or {}).items():
+            for step in job.get("steps", []):
+                if not str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+                    continue
+                ver = (step.get("with") or {}).get("version")
+                if ver is not None and not str(ver).startswith("${{"):
+                    checked += 1
+                    if Version(str(ver)) not in required:
+                        incompatible.append(f"{path.name}:{job_id}={ver}")
+
+    assert checked >= 5, f"expected at least 5 literal uv pins, found {checked}"
+    assert incompatible == [], incompatible
