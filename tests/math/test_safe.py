@@ -25,6 +25,7 @@ from substrax.math import (
     safe_sqrt,
     scaled_norm,
 )
+from substrax.testing import by_package, counted_calls
 from substrax.testing.accuracy import assert_forward_error
 
 
@@ -584,3 +585,19 @@ def test_safe_sqrt_root_and_complex_norms_under_strict_and_debug_flags() -> None
         assert bwd_hlo is not None
         assert fwd_hlo.count("sqrt(") == 1
         assert bwd_hlo.count("sqrt(") == 1
+
+
+def test_safe_root_square_root_matches_jnp_sqrt_dispatch_budget() -> None:
+    """Order-2 ``safe_root`` dispatches through ``safe_sqrt`` without extra eager Python calls."""
+    scalar = jnp.asarray(4.0, dtype=jnp.float32)
+    jax_keys = by_package("jax")
+
+    jnp.sqrt(scalar)
+    safe_root(scalar)
+
+    with counted_calls(jax_keys) as sqrt_counted:
+        jnp.sqrt(scalar)
+    with counted_calls(jax_keys) as safe_counted:
+        safe_root(scalar)
+
+    assert sum(safe_counted.values()) <= sum(sqrt_counted.values()) + 2
