@@ -347,3 +347,61 @@ def test_wrt_selects_only_matching_state_and_refuses_empty_selection() -> None:
 
     with pytest.raises(ValueError, match="wrt"):
         check_parameter_gradients(_Affine(), _loss_in_parameters, wrt=nnx.PathContains("missing"))
+
+
+class _EmbedNet(nnx.Module):
+    """Module holding a default-dtype ``nnx.Embed`` whose compute dtype follows float64 checks."""
+
+    def __init__(self, *, rngs: nnx.Rngs, dtype: jax.typing.DTypeLike | None = None) -> None:
+        self.embed = nnx.Embed(6, 4, dtype=dtype, rngs=rngs)
+        self.head = nnx.Linear(4, 2, rngs=rngs)
+
+    def __call__(self, tokens: jax.Array) -> jax.Array:
+        return self.head(jnp.tanh(self.embed(tokens)))
+
+
+def test_nnx_embed_parameters_promote_to_float64_without_mutating_caller() -> None:
+    module = _EmbedNet(rngs=nnx.Rngs(0))
+    tokens = jnp.array([0, 2, 5, 1], dtype=jnp.int32)
+    initial_dtype = module.embed.dtype
+
+    grad = check_parameter_gradients(
+        module,
+        lambda m: jnp.sum(jnp.sin(m(tokens))),
+        modes=("rev",),
+    )
+
+    embed_grad = grad["embed"]
+    assert isinstance(embed_grad, nnx.State)
+    assert _value(embed_grad, "embedding").dtype == np.float64
+    assert module.embed.dtype == initial_dtype
+    assert module.embed.embedding[...].dtype == jnp.float32
+
+    # Explicit narrow-precision dtype override (dtype != param_dtype) stays untouched.
+    narrow = _EmbedNet(rngs=nnx.Rngs(1), dtype=jnp.bfloat16)
+    out_dtypes: list[jnp.dtype] = []
+
+    def observe_loss(m: _EmbedNet, x: jax.Array) -> jax.Array:
+        embedded = m.embed(tokens)
+        out_dtypes.append(embedded.dtype)
+        return jnp.sum(x * jnp.asarray(embedded[0, :2], dtype=x.dtype))
+
+    check_input_gradients(narrow, observe_loss, jnp.array([1.0, -2.0], dtype=jnp.float32))
+    assert out_dtypes[0] == jnp.bfloat16
+    assert narrow.embed.dtype == jnp.bfloat16
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="google/flax#5656; avitai/substrax#158",
+)
+def test_upstream_flax_embed_follows_cast_parameter_dtype() -> None:
+    """Canary: XPASSes once Flax ships #5657 so avitai/substrax#158 removes the helper."""
+    with jax.enable_x64(True):
+        embed = nnx.Embed(6, 4, rngs=nnx.Rngs(0))
+        graphdef, state = nnx.split(embed)
+        state_f64 = jax.tree.map(lambda leaf: leaf.astype(jnp.float64), state)
+        embed_f64 = nnx.merge(graphdef, state_f64)
+        out = embed_f64(jnp.array([0, 1], dtype=jnp.int32))
+        assert out.dtype == jnp.float64
