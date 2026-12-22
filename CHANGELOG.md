@@ -13,6 +13,9 @@ and uses semantic versioning while the public API stabilizes.
   and masked non-finite sanitization (`as_bool_mask`, `sanitize_masked_nonfinite`) built strictly
   on JAX for use under `jax.numpy_dtype_promotion("strict")`, `jax.numpy_rank_promotion("raise")`,
   and `jax.debug_nans(True)`.
+- `substrax.control_flow`: added `create_nnx_stack` and `scan_nnx_stack` for vectorized
+  homogeneous Flax NNX layer stack construction and single-compile cached `lax.scan` execution
+  with `RematConfig` and full Graph Mode / Tree Mode (`graph=False`) compatibility.
 
 ## [0.1.50] - 2026-12-21
 

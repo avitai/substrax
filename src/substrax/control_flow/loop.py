@@ -256,7 +256,7 @@ def scan[Carry, X, Y](  # noqa: DOC502  # raised by _scan_length
     return carry, ys
 
 
-def _validate_positive_int(name: str, value: object) -> int:
+def validate_positive_int(name: str, value: object) -> int:
     """Validate that ``value`` is a positive, non-bool ``int``."""
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise ValueError(f"{name} must be a positive int >= 1, got {value!r}")
@@ -265,11 +265,11 @@ def _validate_positive_int(name: str, value: object) -> int:
 
 def _resolve_segmented_scan_length(xs: PyTree | None, length: int | None, num_segments: int) -> int:
     """Validate ``num_segments`` and resolve the positive scan length for segmented scan."""
-    _validate_positive_int("num_segments", num_segments)
+    validate_positive_int("num_segments", num_segments)
     if xs is None:
-        return _validate_positive_int("length", length)
+        return validate_positive_int("length", length)
     if length is not None:
-        _validate_positive_int("length", length)
+        validate_positive_int("length", length)
     total_steps = _scan_length(xs, length)
     if total_steps < 1:
         raise ValueError(f"segmented_remat_scan requires length >= 1, got {total_steps}")
