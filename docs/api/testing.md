@@ -557,6 +557,7 @@ installed, so a release that changes a premise is found before code relying on i
 **Conformance.** `substrax.testing.nnx_conformance` checks the properties every module owes under
 NNX's transforms:
 
+- builds under `nnx.eval_shape` and `nnx.jit` matching eager state;
 - state fixed at construction;
 - Variables holding arrays;
 - tree-mode splitting;
@@ -654,6 +655,8 @@ drawn per row give different samples); a case built otherwise is refused.
 ::: substrax.testing.nnx_premises
 
 ::: substrax.testing.nnx_conformance
+
+::: substrax.testing.conformance_registry
 
 ::: substrax.examples
 

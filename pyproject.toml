@@ -324,6 +324,7 @@ markers = [
 ]
 minversion = "9.0"
 testpaths = ["tests"]
+xfail_strict = true
 
 [tool.pytest_env]
 # Eight emulated CPU devices (jax's `jax_num_cpu_devices`, as its sharding guides set it), so the

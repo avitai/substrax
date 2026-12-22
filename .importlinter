@@ -254,3 +254,25 @@ source_modules =
 forbidden_modules =
     modal
     sky
+
+[importlinter:contract:conformance_layers]
+name = nnx_conformance does not import conformance_registry or pytest
+type = forbidden
+source_modules =
+    substrax.testing.nnx_conformance
+forbidden_modules =
+    pytest
+    substrax.testing.conformance_registry
+
+[importlinter:contract:conformance_expectations_leaf]
+name = conformance expectations use the standard library only
+type = forbidden
+source_modules =
+    substrax.testing._conformance_expectations
+forbidden_modules =
+    flax
+    jax
+    numpy
+    pytest
+    substrax.testing.conformance_registry
+    substrax.testing.nnx_conformance
