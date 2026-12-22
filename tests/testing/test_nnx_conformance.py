@@ -12,10 +12,19 @@ from flax import nnx
 from jax import core as jax_core
 
 import substrax.rng
+from substrax.testing.conformance_registry import (
+    assert_conformance_registry_valid,
+    build_conformance_params,
+    check_conformance_ratchet,
+    conformance_inventory,
+    discover_ast_coverage_gaps,
+)
 from substrax.testing.nnx_conformance import (
     Case,
+    CaseExpectations,
     CHECKS,
     ConformanceError,
+    ExpectedFailure,
     module_classes,
 )
 
@@ -563,9 +572,63 @@ INTEGER_OUTPUT = _case(IntegerDropoutGood, has_dropout=True, is_differentiable=F
 VARYING_KEYS = _case(AlternatesOutputKey, has_dropout=True, is_differentiable=False)
 DRAW = _draw_case(DrawGood)
 
+
+class _ConcretizesInInit(nnx.Module):
+    """Constructor concretizes a JAX array with ``int(jnp.sum(...))``."""
+
+    def __init__(self, *, rngs: nnx.Rngs) -> None:
+        mask = jnp.array([1, 0, 1], dtype=jnp.int32)
+        self.count = int(jnp.sum(mask))
+        self.linear = nnx.Linear(3, 4, rngs=rngs)
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return self.linear(x)
+
+
+class _ClosureHolder(nnx.Module):
+    """Module holding a freshly created closure per build (distinct ``graphdef`` across builds)."""
+
+    def __init__(self, *, rngs: nnx.Rngs) -> None:
+        self.linear = nnx.Linear(3, 4, rngs=rngs)
+
+        def _act(y: jax.Array) -> jax.Array:
+            return nnx.silu(y)
+
+        self.act = _act
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return self.act(self.linear(x))
+
+
+class _PythonBoolVarInInit(nnx.Module):
+    """Module storing a Python ``bool`` in an ``nnx.Variable`` (traced into an array under jit)."""
+
+    def __init__(self, *, rngs: nnx.Rngs) -> None:
+        self.linear = nnx.Linear(3, 4, rngs=rngs)
+        self.flag = nnx.BatchStat(True)
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return self.linear(x)
+
+
+class _MismatchedTracedInit(nnx.Module):
+    """Constructor produces a different parameter value under ``nnx.jit`` than eagerly."""
+
+    def __init__(self, *, rngs: nnx.Rngs) -> None:
+        key = rngs.params()
+        val = jnp.ones((3, 4), dtype=jnp.float32)
+        self.weight = nnx.Param(val * 2.0 if isinstance(key, jax_core.Tracer) else val)
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return x @ self.weight[...]
+
+
 # Each broken module, the check it must fail, the claims its case makes, and the failure its defect
 # must produce: a module that fails the check for another reason does not test that clause.
 BROKEN = [
+    ("builds_under_transform", _case(_ConcretizesInInit), "nnx.eval_shape refused"),
+    ("builds_under_transform", _case(_PythonBoolVarInInit), "traced state structure differs"),
+    ("builds_under_transform", _case(_MismatchedTracedInit), r"max \|difference\|"),
     ("state_structure", _case(LazyParam), "changed the state's structure"),
     ("state_structure", _case(CachesPythonHash), "changed the state's structure"),
     ("state_holds_arrays", _case(PythonValueInVariable), "Variables holding Python values"),
@@ -619,6 +682,7 @@ BROKEN = [
 # Each check that runs a module under a transform, and a module the transform refuses: a
 # refusal is the module failing the check, so it raises ConformanceError like any other.
 REFUSED = [
+    ("builds_under_transform", _case(_ConcretizesInInit)),
     ("jit_matches_eager", _case(PythonBranch)),
     ("jit_matches_eager", _case(CachesPythonHash)),
     ("rows_independent", _case(CachesPythonHash)),
@@ -679,7 +743,7 @@ def test_a_call_returning_a_non_array_fails_every_check_it_reaches(
     """A case's call returns a pytree of arrays; any other leaf is reported, not crashed on."""
     run, applies = CHECKS[check]
     case = _case(module, has_dropout=True, has_batch_stats=True)
-    if not applies(case) or check == "state_holds_arrays":  # it inspects state, never calls
+    if not applies(case) or check in {"state_holds_arrays", "builds_under_transform"}:
         return
 
     # Under jax.grad the float module fails at float(tracer), before it returns: a refusal.
@@ -697,7 +761,7 @@ def test_a_call_returning_no_arrays_fails_every_check_it_reaches(check: str) -> 
     """With nothing to compare, a check would pass having checked nothing."""
     run, applies = CHECKS[check]
     case = _case(ReturnsNothing)
-    if not applies(case) or check == "state_holds_arrays":  # it inspects state, never calls
+    if not applies(case) or check in {"state_holds_arrays", "builds_under_transform"}:
         return
 
     with pytest.raises(ConformanceError, match="returned no arrays"):
@@ -772,3 +836,304 @@ def test_the_conformance_streams_are_the_standard_streams() -> None:
     assert not hasattr(pytest_plugin, "RNGS_FIXTURE_STREAMS"), (
         "the fixture reads the one definition"
     )
+
+
+class _FlaxEmbedModule(nnx.Module):
+    """Module wrapping ``nnx.Embed`` directly so float64 finite-difference checks cover it."""
+
+    def __init__(self, *, rngs: nnx.Rngs) -> None:
+        self.embed = nnx.Embed(5, 4, rngs=rngs)
+
+    def __call__(self, labels: jax.Array) -> jax.Array:
+        return jnp.tanh(self.embed(labels))
+
+
+def test_nnx_embed_passes_float64_finite_difference_conformance() -> None:
+    case = Case(
+        build=lambda rngs: _FlaxEmbedModule(rngs=rngs),
+        inputs=lambda key: (jax.random.randint(key, (4,), 0, 5),),
+    )
+    CHECKS["gradient_finite"][0](case)
+    CHECKS["gradient_matches_finite_differences"][0](case)
+
+
+def test_expected_failure_validation_and_co_located_case_params() -> None:
+    ef = ExpectedFailure(
+        issue="avitai/artifex#142",
+        reason="stored rngs advances in nnx.view",
+        match=r"RNG streams advanced apart",
+    )
+    case = Case(
+        build=lambda rngs: StoredRngs(rngs=rngs),
+        inputs=_inputs,
+        has_dropout=True,
+        expectations=CaseExpectations(
+            expected_failures={"view_matches_modes": ef},
+            not_applicable={"rows_independent": "illustrative skip"},
+        ),
+    )
+    params = build_conformance_params({"pkg.StoredRngs": case})
+    by_check = {p.values[2]: p for p in params}
+    assert "view_matches_modes" in by_check
+    assert "rows_independent" in by_check
+    xfail_marks = [m for m in by_check["view_matches_modes"].marks if m.name == "xfail"]
+    assert len(xfail_marks) == 1
+    assert xfail_marks[0].kwargs["strict"] is True
+    raises_spec = xfail_marks[0].kwargs["raises"]
+    assert isinstance(raises_spec, pytest.RaisesExc)
+    assert raises_spec.matches(ConformanceError("RNG streams advanced apart"))
+    assert not raises_spec.matches(ConformanceError("unrelated error"))
+    assert not raises_spec.matches(ValueError("RNG streams advanced apart"))
+    assert "[avitai/artifex#142]" in xfail_marks[0].kwargs["reason"]
+    skip_marks = [m for m in by_check["rows_independent"].marks if m.name == "skip"]
+    assert len(skip_marks) == 1
+
+    # Invalid issue references (non-GitHub formats), empty reasons, and bad regexes fail.
+    for bad_issue in ("", "BUG-123", "#0", "owner#12", "123"):
+        with pytest.raises(ValueError, match="GitHub issue"):
+            ExpectedFailure(issue=bad_issue, reason="broken")
+    with pytest.raises(ValueError, match="non-empty"):
+        ExpectedFailure(issue="#12", reason="   ")
+    with pytest.raises(ValueError, match="non-empty regex"):
+        ExpectedFailure(issue="#12", reason="broken", match="  ")
+    with pytest.raises(ValueError, match="valid regex"):
+        ExpectedFailure(issue="#12", reason="broken", match="[unclosed")
+
+    # Unknown check, inapplicable check, and overlap between expected_failures and not_applicable.
+    with pytest.raises(ValueError, match="unknown conformance check"):
+        Case(
+            build=lambda rngs: RowwiseGood(rngs=rngs),
+            inputs=_inputs,
+            expectations=CaseExpectations(
+                expected_failures={"no_such_check": ExpectedFailure(issue="#1", reason="bad")}
+            ),
+        )
+    with pytest.raises(ValueError, match="does not apply"):
+        Case(
+            build=lambda rngs: RowwiseGood(rngs=rngs),
+            inputs=_inputs,
+            expectations=CaseExpectations(
+                expected_failures={"batch_stats": ExpectedFailure(issue="#1", reason="bad")}
+            ),
+        )
+    with pytest.raises(ValueError, match="both expected_failures and not_applicable"):
+        Case(
+            build=lambda rngs: RowwiseGood(rngs=rngs),
+            inputs=_inputs,
+            expectations=CaseExpectations(
+                expected_failures={"jit_matches_eager": ExpectedFailure(issue="#1", reason="bad")},
+                not_applicable={"jit_matches_eager": "skip"},
+            ),
+        )
+    with pytest.raises(ValueError, match="non-empty reason"):
+        Case(
+            build=lambda rngs: RowwiseGood(rngs=rngs),
+            inputs=_inputs,
+            expectations=CaseExpectations(not_applicable={"jit_matches_eager": "  "}),
+        )
+
+
+def test_registry_validator_ast_gaps_live_claims_and_ratchet(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    pkg_root = Path(str(tmp_path)) / "toy_conformance_pkg"
+    (pkg_root / "sub").mkdir(parents=True)
+    (pkg_root / "no_init_dir").mkdir(parents=True)
+    (pkg_root / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_root / "sub" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_root / "no_init_dir" / "orphan.py").write_text("X = 1\n", encoding="utf-8")
+    (pkg_root / "sub" / "models.py").write_text(
+        "import flax\n"
+        "import jax\n"
+        "from flax import nnx\n\n"
+        "class TopMod(nnx.Module):\n"
+        "    def __init__(self, *, rngs: nnx.Rngs) -> None:\n"
+        "        self.bn = nnx.BatchNorm(3, rngs=rngs)\n"
+        "    def __call__(self, x: jax.Array) -> jax.Array:\n"
+        "        return self.bn(x)\n\n"
+        "class Outer:\n"
+        "    class ClassNestedMod(nnx.Module):\n"
+        "        pass\n\n"
+        "def make_local() -> type:\n"
+        "    class LocalMod(flax.nnx.Module):\n"
+        "        pass\n"
+        "    return LocalMod\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    pkg = importlib.import_module("toy_conformance_pkg")
+    models = importlib.import_module("toy_conformance_pkg.sub.models")
+
+    nested, missing_init = discover_ast_coverage_gaps(pkg)
+    assert nested == [
+        "toy_conformance_pkg.sub.models.Outer.ClassNestedMod",
+        "toy_conformance_pkg.sub.models.make_local.<locals>.LocalMod",
+    ]
+    assert missing_init == ["toy_conformance_pkg.no_init_dir"]
+
+    top_case = Case(
+        build=lambda rngs: models.TopMod(rngs=rngs),
+        inputs=_inputs,
+        has_batch_stats=True,
+        is_rowwise=False,
+    )
+    # Passes when nested local class and non-package dir are explicitly acknowledged.
+    assert_conformance_registry_valid(
+        pkg,
+        {"toy_conformance_pkg.sub.models.TopMod": top_case},
+        allowed_nested=nested,
+        allowed_missing_init=missing_init,
+        check_live_claims=True,
+    )
+
+    # Catches uncovered class, unacknowledged nested module, missing __init__, and BatchNorm claim.
+    with pytest.raises(ConformanceError, match="uncovered concrete"):
+        assert_conformance_registry_valid(pkg, {}, allowed_nested=nested)
+    with pytest.raises(ConformanceError, match="nested <locals>"):
+        assert_conformance_registry_valid(
+            pkg,
+            {"toy_conformance_pkg.sub.models.TopMod": top_case},
+            allowed_missing_init=missing_init,
+        )
+    with pytest.raises(ConformanceError, match=r"lacking __init__\.py"):
+        assert_conformance_registry_valid(
+            pkg,
+            {"toy_conformance_pkg.sub.models.TopMod": top_case},
+            allowed_nested=nested,
+        )
+    with pytest.raises(ConformanceError, match="stale allowed_missing_init"):
+        assert_conformance_registry_valid(
+            pkg,
+            {"toy_conformance_pkg.sub.models.TopMod": top_case},
+            allowed_nested=nested,
+            allowed_missing_init=[*missing_init, "toy_conformance_pkg.nonexistent_dir"],
+        )
+    wrong_bn_case = Case(
+        build=lambda rngs: models.TopMod(rngs=rngs),
+        inputs=_inputs,
+        has_batch_stats=False,
+        is_rowwise=False,
+    )
+    with pytest.raises(ConformanceError, match="has_batch_stats is False"):
+        assert_conformance_registry_valid(
+            pkg,
+            {"toy_conformance_pkg.sub.models.TopMod": wrong_bn_case},
+            allowed_nested=nested,
+            allowed_missing_init=missing_init,
+            check_live_claims=True,
+        )
+
+    # Monotonic ratchet allows shrink/unchanged and blocks additions.
+    ef = ExpectedFailure(issue="#7", reason="known bug")
+    base_inv = conformance_inventory(
+        {
+            "pkg.A": Case(
+                build=lambda rngs: RowwiseGood(rngs=rngs),
+                inputs=_inputs,
+                expectations=CaseExpectations(expected_failures={"jit_matches_eager": ef}),
+            )
+        },
+        exempt=("pkg.Ex",),
+    )
+    shrunk_inv = conformance_inventory({"pkg.A": _case(RowwiseGood)}, exempt=())
+    check_conformance_ratchet(base_inv, base_inv)
+    check_conformance_ratchet(base_inv, shrunk_inv)
+    with pytest.raises(ConformanceError, match="baseline may only shrink"):
+        check_conformance_ratchet(shrunk_inv, base_inv)
+
+
+def test_expected_failure_match_enforced_by_pytest_execution(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """Running pytest on ``build_conformance_params`` XFAILs on match and FAILS on mismatch."""
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    test_file = Path(str(tmp_path)) / "test_match_behavior.py"
+    test_file.write_text(
+        "import jax\n"
+        "from flax import nnx\n"
+        "import pytest\n"
+        "from substrax.testing.conformance_registry import build_conformance_params\n"
+        "from substrax.testing.nnx_conformance import (\n"
+        "    CHECKS, Case, CaseExpectations, ExpectedFailure,\n"
+        ")\n\n"
+        "class FrozenBN(nnx.Module):\n"
+        "    def __init__(self, *, rngs: nnx.Rngs) -> None:\n"
+        "        self.norm = nnx.BatchNorm(3, rngs=rngs)\n"
+        "    def __call__(self, x: jax.Array) -> jax.Array:\n"
+        "        return self.norm(x, use_running_average=True)\n\n"
+        "def _inp(key: jax.Array) -> tuple[jax.Array, ...]:\n"
+        "    return (jax.random.normal(key, (4, 3)),)\n\n"
+        "CASES = {\n"
+        "    'match_ok': Case(\n"
+        "        build=lambda r: FrozenBN(rngs=r), inputs=_inp,\n"
+        "        has_batch_stats=True, is_rowwise=False,\n"
+        "        expectations=CaseExpectations(\n"
+        "            expected_failures={'batch_stats': ExpectedFailure(\n"
+        "                issue='#1', reason='frozen', match=r'running statistics unchanged',\n"
+        "            )},\n"
+        "        ),\n"
+        "    ),\n"
+        "    'match_wrong': Case(\n"
+        "        build=lambda r: FrozenBN(rngs=r), inputs=_inp,\n"
+        "        has_batch_stats=True, is_rowwise=False,\n"
+        "        expectations=CaseExpectations(\n"
+        "            expected_failures={'batch_stats': ExpectedFailure(\n"
+        "                issue='#2', reason='wrong cause', match=r'UNRELATED_PATTERN_XYZ',\n"
+        "            )},\n"
+        "        ),\n"
+        "    ),\n"
+        "}\n\n"
+        "@pytest.mark.parametrize(('name', 'case', 'check'), build_conformance_params(CASES))\n"
+        "def test_conforms(name: str, case: Case, check: str) -> None:\n"
+        "    CHECKS[check][0](case)\n",
+        encoding="utf-8",
+    )
+    ok_run = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            str(test_file),
+            "-k",
+            "match_ok[batch_stats]",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_run.returncode == 0, ok_run.stdout + ok_run.stderr
+    assert "1 xfailed" in ok_run.stdout
+
+    bad_run = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            str(test_file),
+            "-k",
+            "match_wrong[batch_stats]",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_run.returncode == 1, bad_run.stdout + bad_run.stderr
+    assert "1 failed" in bad_run.stdout
+
+
+def test_builds_under_transform_accepts_linear_and_closures() -> None:
+    """``builds_under_transform`` passes ``nnx.Linear``, closures, and modules holding PRNG keys."""
+    linear_case = Case(build=lambda rngs: nnx.Linear(3, 4, rngs=rngs), inputs=_inputs)
+    CHECKS["builds_under_transform"][0](linear_case)
+    CHECKS["builds_under_transform"][0](_case(_ClosureHolder))
+    CHECKS["builds_under_transform"][0](GOOD)

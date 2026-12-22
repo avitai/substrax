@@ -17,6 +17,9 @@ Every check requires the case's call to return a pytree of arrays, the contract 
 :attr:`Case.call`: a string, a host ``float`` or another object among the outputs cannot pass
 through ``nnx.jit`` or ``nnx.vmap``, so each check reports it rather than failing on it.
 
+- ``builds_under_transform``: ``nnx.eval_shape`` and ``nnx.jit`` can build the module, and the
+  traced build matches the eager build's state paths, Variable types, shapes, dtypes, and values
+  (within ``DEPTH * eps * scale`` for inexact leaves and exact ``key_data`` for PRNG keys).
 - ``state_structure``: a forward pass leaves the state's paths, types, shapes and dtypes, and
   the graph definition, as ``__init__`` built them. A parameter created on the first call is
   missing from an ``nnx.Optimizer`` built before it. A Variable holding a Python value (which
@@ -79,7 +82,7 @@ import inspect
 import pkgutil
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import ModuleType
 
 import jax
@@ -91,6 +94,10 @@ from flax.typing import Key
 
 from substrax.nnx_typing import NnxState
 from substrax.rng import is_legacy_key, rngs_from_seed, STANDARD_STREAMS
+from substrax.testing._conformance_expectations import (
+    CaseExpectations,
+    ExpectedFailure,
+)
 from substrax.testing.gradients import as_float64, check_parameter_gradients
 from substrax.testing.traces import TraceCounter
 from substrax.typing import PyTree
@@ -149,10 +156,11 @@ class Case:
             owes ``output_follows_key`` in place of ``eval_deterministic``, and does not claim
             ``is_rowwise``: one key drawn for a batch and the same key drawn for each row give
             different samples.
+        expectations: Co-located expected-failure and skip metadata (:class:`CaseExpectations`).
 
     Raises:
         ValueError: If ``draws`` is set without ``rng_streams``, or together with
-            ``is_rowwise``.
+            ``is_rowwise``, or if ``expectations`` entries are invalid.
     """
 
     build: Callable[[nnx.Rngs], nnx.Module]
@@ -164,9 +172,10 @@ class Case:
     is_differentiable: bool = True
     rng_streams: tuple[str, ...] = ()
     draws: bool = False
+    expectations: CaseExpectations = field(default_factory=CaseExpectations)
 
     def __post_init__(self) -> None:
-        """Refuse a drawing case that could not be checked as one."""
+        """Refuse a drawing case that could not be checked as one or invalid failure metadata."""
         if self.draws and not self.rng_streams:
             raise ValueError(
                 "a case that draws names its rng_streams: a module that draws takes its key at"
@@ -177,6 +186,45 @@ class Case:
                 "a case that draws does not claim is_rowwise: one key drawn for a batch and the"
                 " same key drawn for each row give different samples"
             )
+        if not self.expectations.is_empty:
+            validate_case_annotations(self)
+
+
+def validate_case_annotations(case: Case) -> None:
+    """Validate ``expected_failures`` and ``not_applicable`` entries declared on a :class:`Case`.
+
+    Args:
+        case: Conformance case to validate.
+
+    Raises:
+        TypeError: If an ``expected_failures`` value is not an :class:`ExpectedFailure` instance.
+        ValueError: If an entry names an unknown or inapplicable check, overlaps between
+            ``expected_failures`` and ``not_applicable``, or has a blank skip reason.
+    """
+    exp = case.expectations
+    overlap = set(exp.expected_failures) & set(exp.not_applicable)
+    if overlap:
+        raise ValueError(f"checks cannot be both expected_failures and not_applicable: {overlap}")
+    for check_name, failure in exp.expected_failures.items():
+        if type(failure) is not ExpectedFailure:
+            raise TypeError(
+                f"expected_failures[{check_name!r}] must be an ExpectedFailure instance"
+            )
+        _validate_applicable_check(case, check_name)
+    for check_name, reason in exp.not_applicable.items():
+        if not reason.strip():
+            raise ValueError(f"not_applicable[{check_name!r}] must provide a non-empty reason")
+        _validate_applicable_check(case, check_name)
+
+
+def _validate_applicable_check(case: Case, check_name: str) -> None:
+    """Ensure ``check_name`` exists in :data:`CHECKS` and applies to ``case``."""
+    entry = CHECKS.get(check_name)
+    if entry is None:
+        raise ValueError(f"unknown conformance check {check_name!r}")
+    _, applies = entry
+    if not applies(case):
+        raise ValueError(f"conformance check {check_name!r} does not apply to this case")
 
 
 def module_classes(package: ModuleType) -> dict[str, type[nnx.Module]]:
@@ -214,9 +262,23 @@ def _require(condition: bool, message: str) -> None:
         raise ConformanceError(message)
 
 
-def _built(case: Case) -> tuple[nnx.Module, tuple[jax.Array, ...]]:
-    rngs = rngs_from_seed(_SEED, streams=STREAMS)
-    return case.build(rngs), case.inputs(rngs_from_seed(_SEED, streams=("inputs",)).inputs())
+def _init_rngs() -> nnx.Rngs:
+    """Fresh canonical ``nnx.Rngs`` seeded with :data:`_SEED` and :data:`STREAMS`."""
+    return rngs_from_seed(_SEED, streams=STREAMS)
+
+
+def build_case(case: Case) -> tuple[nnx.Module, tuple[jax.Array, ...]]:
+    """Build a case's module and deterministic inputs using the canonical conformance seed.
+
+    Args:
+        case: Conformance case specification.
+
+    Returns:
+        Tuple ``(module, inputs)`` constructed from the standard conformance seed.
+    """
+    return case.build(_init_rngs()), case.inputs(
+        rngs_from_seed(_SEED, streams=("inputs",)).inputs()
+    )
 
 
 def _inexact(tree: PyTree) -> list[jax.Array]:
@@ -351,9 +413,58 @@ def _equal(first: PyTree, second: PyTree) -> bool:
     return all(bool(jnp.array_equal(a, b)) for a, b in pairs)
 
 
+def _require_same_state_leaf(path_str: str, actual: PyTree, expected: PyTree) -> None:
+    """Require one traced-build state leaf to match its eager counterpart."""
+    if not isinstance(actual, jax.Array) or not isinstance(expected, jax.Array):
+        _require(
+            actual == expected,
+            f"builds under nnx.jit: state at {path_str} differs from eager",
+        )
+        return
+    if jnp.issubdtype(expected.dtype, jax.dtypes.prng_key):
+        _require(
+            bool(jnp.array_equal(jax.random.key_data(actual), jax.random.key_data(expected))),
+            f"builds under nnx.jit: key at {path_str} differs from eager",
+        )
+        return
+    if not jnp.issubdtype(expected.dtype, jnp.inexact):
+        _require(
+            bool(jnp.array_equal(actual, expected)),
+            f"builds under nnx.jit: non-floating state at {path_str} differs from eager",
+        )
+        return
+    if expected.size == 0:
+        return
+    scale = max(1.0, float(jnp.max(jnp.abs(expected))))
+    bound = DEPTH * float(jnp.finfo(expected.dtype).eps) * scale
+    error = float(jnp.max(jnp.abs(actual - expected)))
+    _require(
+        error <= bound,
+        f"builds under nnx.jit: state at {path_str} max |difference|"
+        f" {error:.3g} exceeds {bound:.3g}",
+    )
+
+
+def check_builds_under_transform(case: Case) -> None:
+    """``nnx.eval_shape`` and ``nnx.jit`` can build the module matching eager state."""
+    eager = case.build(_init_rngs())
+    with _refused("nnx.eval_shape"):
+        nnx.eval_shape(lambda: case.build(_init_rngs()))
+    with _refused("nnx.jit"):
+        traced = nnx.jit(lambda: case.build(_init_rngs()))()
+    _require(
+        _structure(traced) == _structure(eager),
+        "builds under nnx.jit: traced state structure differs from eager",
+    )
+    eager_leaves = nnx.to_flat_state(nnx.state(eager))
+    traced_leaves = nnx.to_flat_state(nnx.state(traced))
+    for (path, traced_leaf), (_, eager_leaf) in zip(traced_leaves, eager_leaves, strict=True):
+        _require_same_state_leaf(_path(path), _value(traced_leaf), _value(eager_leaf))
+
+
 def check_state_structure(case: Case) -> None:
     """A forward pass leaves the state and graph definition as ``__init__`` built them."""
-    module, inputs = _built(case)
+    module, inputs = build_case(case)
     module.train()
     before, graph = _structure(module), nnx.graphdef(module)
     _run(case, module, inputs, _call_keys()[0])
@@ -363,7 +474,7 @@ def check_state_structure(case: Case) -> None:
 
 def check_state_holds_arrays(case: Case) -> None:
     """Every Variable holds an array, not a Python value."""
-    module, _ = _built(case)
+    module, _ = build_case(case)
     python_values = [
         _path(path)
         for path, leaf in nnx.to_flat_state(nnx.state(module))
@@ -374,7 +485,7 @@ def check_state_holds_arrays(case: Case) -> None:
 
 def check_tree_mode_split(case: Case) -> None:
     """Tree mode can split the module, and the merged module computes what it does."""
-    module, inputs = _built(case)
+    module, inputs = build_case(case)
     module.eval()
     key = _call_keys()[0]
     expected = _run(case, nnx.clone(module), inputs, key)
@@ -390,7 +501,7 @@ def check_eval_deterministic(case: Case) -> None:
     With call-time streams the two calls get different keys, so the output must not depend on
     the key.
     """
-    module, inputs = _built(case)
+    module, inputs = build_case(case)
     module.eval()
     counts = _rng_counts(module)
     key_a, key_b = _call_keys()
@@ -412,7 +523,7 @@ def check_train_dropout_varies(case: Case) -> None:
     holds changed, so a draw from one of them, which the key does not control, changes its
     output; from cloned state alone it would repeat.
     """
-    module, inputs = _built(case)
+    module, inputs = build_case(case)
     module.train()
     if not case.rng_streams:
         key = _call_keys()[0]
@@ -445,14 +556,14 @@ def _require_output_follows_key(
 def check_output_follows_key(case: Case) -> None:
     """A call that draws follows the caller's key and nothing else, in both modes."""
     for mode in ("eval", "train"):
-        module, inputs = _built(case)
+        module, inputs = build_case(case)
         getattr(module, mode)()
         _require_output_follows_key(case, module, inputs, mode)
 
 
 def check_batch_stats(case: Case) -> None:
     """``.train()`` updates ``nnx.BatchStat``; ``.eval()`` reads it and leaves it alone."""
-    module, inputs = _built(case)
+    module, inputs = build_case(case)
     key = _call_keys()[0]
     initial = _batch_stats(module)
     module.train()
@@ -470,7 +581,7 @@ def check_batch_stats(case: Case) -> None:
 
 def check_view_matches_modes(case: Case) -> None:
     """``nnx.view`` computes what ``.eval()`` and ``.train()`` do, from the other mode."""
-    module, inputs = _built(case)
+    module, inputs = build_case(case)
     key = _call_keys()[0]
     for mode, start, is_eval in (("eval", "train", True), ("train", "eval", False)):
         getattr(module, start)()
@@ -493,7 +604,7 @@ def check_view_matches_modes(case: Case) -> None:
 
 def check_jit_matches_eager(case: Case) -> None:
     """``nnx.jit`` computes what an eager call does, and traces once for one input shape."""
-    module, inputs = _built(case)
+    module, inputs = build_case(case)
     module.eval()
     key = _call_keys()[0]
 
@@ -515,7 +626,7 @@ def check_jit_matches_eager(case: Case) -> None:
 
 def check_rows_independent(case: Case) -> None:
     """In ``.eval()``, ``nnx.vmap`` over single rows reproduces the batched call."""
-    module, inputs = _built(case)
+    module, inputs = build_case(case)
     module.eval()
     key = _call_keys()[0]
     expected = _run(case, module, inputs, key)
@@ -539,7 +650,7 @@ def check_rows_independent(case: Case) -> None:
 
 def check_gradient_finite(case: Case) -> None:
     """The float32 parameter gradient is finite and not zero everywhere."""
-    module, inputs = _built(case)
+    module, inputs = build_case(case)
     module.eval()
     key = _call_keys()[0]
     graphdef, params, rest = nnx.split(module, nnx.Param, ...)
@@ -556,7 +667,7 @@ def check_gradient_finite(case: Case) -> None:
 
 def check_gradient_matches_finite_differences(case: Case) -> None:
     """In float64 the parameter gradient agrees with finite differences."""
-    module, inputs = _built(case)
+    module, inputs = build_case(case)
     module.eval()
     key = _call_keys()[0]
 
@@ -577,6 +688,7 @@ def _always(case: Case) -> bool:  # noqa: ARG001  # every case owes the check
 
 
 CHECKS: Mapping[str, tuple[Callable[[Case], None], Callable[[Case], bool]]] = {
+    "builds_under_transform": (check_builds_under_transform, _always),
     "state_structure": (check_state_structure, _always),
     "state_holds_arrays": (check_state_holds_arrays, _always),
     "tree_mode_split": (check_tree_mode_split, _always),
@@ -594,3 +706,29 @@ CHECKS: Mapping[str, tuple[Callable[[Case], None], Callable[[Case], bool]]] = {
     ),
 }
 """Every check by name, with the predicate saying whether a case owes it."""
+
+__all__ = [
+    "CHECKS",
+    "DEPTH",
+    "STREAMS",
+    "Case",
+    "CaseExpectations",
+    "ConformanceError",
+    "ExpectedFailure",
+    "build_case",
+    "check_batch_stats",
+    "check_builds_under_transform",
+    "check_eval_deterministic",
+    "check_gradient_finite",
+    "check_gradient_matches_finite_differences",
+    "check_jit_matches_eager",
+    "check_output_follows_key",
+    "check_rows_independent",
+    "check_state_holds_arrays",
+    "check_state_structure",
+    "check_train_dropout_varies",
+    "check_tree_mode_split",
+    "check_view_matches_modes",
+    "module_classes",
+    "validate_case_annotations",
+]
