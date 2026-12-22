@@ -7,6 +7,13 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Changed
+
+- `substrax.checkpoint`: read finalized `metadata` and `dtypes` JSON sidecar files directly
+  from disk (falling back to `Checkpointer.load_checkpointables` when a sidecar uses another
+  filename), eliminating two redundant Orbax V1 load round-trips on every `restore()` and
+  avoiding Orbax load dispatch during `read_metadata()` and `best_step()`.
+
 ## [0.1.49] - 2026-12-21
 
 ### Fixed

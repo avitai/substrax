@@ -669,3 +669,56 @@ class TestPlainLeaves:
             jax.random.key_data(state["key"]), jax.random.key_data(jax.random.key(0))
         )
         assert restored.metadata.metrics == {}
+
+
+class TestJsonSidecarLoading:
+    """Sidecar JSON records read directly from disk and fall back to Orbax if renamed."""
+
+    def test_restore_invokes_orbax_load_once_and_metadata_reads_zero_times(
+        self, tmp_path: Path, model: SimpleModel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from orbax.checkpoint import v1 as ocp  # noqa: PLC0415
+
+        store = OrbaxCheckpointStore(tmp_path / "ckpt")
+        store.save(1, {"model": nnx.state(model)}, metrics={"loss": 0.4})
+        store.save(2, {"model": nnx.state(model)}, metrics={"loss": 0.2})
+
+        calls: list[dict[str, Any] | None] = []
+        original = ocp.training.Checkpointer.load_checkpointables
+
+        def counted(
+            self: Any,
+            step: Any = None,
+            abstract_checkpointables: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            calls.append(abstract_checkpointables)
+            return original(self, step, abstract_checkpointables=abstract_checkpointables)
+
+        monkeypatch.setattr(ocp.training.Checkpointer, "load_checkpointables", counted)
+
+        assert store.read_metadata(1).metrics == {"loss": 0.4}
+        assert store.best_step("loss") == 2
+        assert calls == []
+
+        store.restore(2)
+        assert len(calls) == 1
+        assert calls[0] == {"model": None}
+
+        calls.clear()
+        store.restore(2, templates={"model": nnx.state(model)})
+        assert len(calls) == 1
+        assert list(calls[0] or {}) == ["model"]
+
+    def test_json_sidecar_falls_back_to_orbax_when_data_json_uses_legacy_name(
+        self, tmp_path: Path, model: SimpleModel
+    ) -> None:
+        store = OrbaxCheckpointStore(tmp_path / "ckpt")
+        store.save(1, {"model": nnx.state(model)}, metrics={"loss": 0.3})
+        for sidecar in ("metadata", "dtypes"):
+            sidecar_dir = store.directory / "1" / sidecar
+            (sidecar_dir / "data.json").rename(sidecar_dir / "metadata")
+
+        assert store.read_metadata(1).metrics == {"loss": 0.3}
+        restored = store.restore(1, templates={"model": nnx.state(model)})
+        assert restored.metadata.metrics == {"loss": 0.3}
+        assert "model" in restored.items
