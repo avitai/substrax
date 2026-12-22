@@ -13,6 +13,12 @@ endpoint factorization and power-of-two rescaling for overflow-free float32/floa
 differentiation.
 """
 
+from substrax.math.dtypes import (
+    as_bool_mask,
+    promote_dtypes,
+    sanitize_masked_nonfinite,
+    working_float_dtype,
+)
 from substrax.math.safe import (
     floor_at,
     pow2_divisor,
@@ -31,8 +37,10 @@ from substrax.math.safe import (
 
 
 __all__ = [
+    "as_bool_mask",
     "floor_at",
     "pow2_divisor",
+    "promote_dtypes",
     "safe_arccos",
     "safe_arcsin",
     "safe_asinh",
@@ -43,5 +51,7 @@ __all__ = [
     "safe_norm",
     "safe_root",
     "safe_sqrt",
+    "sanitize_masked_nonfinite",
     "scaled_norm",
+    "working_float_dtype",
 ]

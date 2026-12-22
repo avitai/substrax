@@ -7,6 +7,13 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.math`: added strict-promotion dtype helpers (`promote_dtypes`, `working_float_dtype`)
+  and masked non-finite sanitization (`as_bool_mask`, `sanitize_masked_nonfinite`) built strictly
+  on JAX for use under `jax.numpy_dtype_promotion("strict")`, `jax.numpy_rank_promotion("raise")`,
+  and `jax.debug_nans(True)`.
+
 ## [0.1.50] - 2026-12-21
 
 ### Changed
