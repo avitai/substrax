@@ -7,15 +7,19 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.52] - 2026-12-22
+
 ### Added
 
-- `substrax.testing.nnx_conformance`: added co-located `ExpectedFailure` and `CaseExpectations`
-  metadata (validated GitHub issue references, non-empty reasons, and optional `ConformanceError`
-  message `match` regexes enforced via `pytest.RaisesExc`) on `Case`, `build_conformance_params`,
-  `assert_conformance_registry_valid` (bidirectional `module_classes` completeness, AST detection
-  of nested `nnx.Module` subclasses and non-package directories lacking `__init__.py`, and optional
-  live `nnx.BatchNorm` claim checks), `discover_ast_coverage_gaps`, `conformance_inventory`, and
-  `check_conformance_ratchet` for conflict-free monotonic CI ratchets.
+- `substrax.testing.nnx_conformance` and `substrax.testing.conformance_registry`: added
+  `builds_under_transform` (`check_builds_under_transform`) verifying construction under
+  `nnx.eval_shape` and `nnx.jit` matches eager state; added co-located `ExpectedFailure` and
+  `CaseExpectations` metadata (validated GitHub issue references, non-empty reasons, and optional
+  `ConformanceError` message `match` regexes enforced via `pytest.RaisesExc`) on `Case`, plus
+  `build_conformance_params`, `assert_conformance_registry_valid` (bidirectional `module_classes`
+  completeness, AST detection of nested `nnx.Module` subclasses and non-package directories lacking
+  `__init__.py`, and optional live `nnx.BatchNorm` claim checks), `discover_ast_coverage_gaps`,
+  `conformance_inventory`, and `check_conformance_ratchet` for conflict-free monotonic CI ratchets.
 
 ### Fixed
 
@@ -31,6 +35,7 @@ and uses semantic versioning while the public API stabilizes.
   modules or explicit lower-precision overrides.
 - `pyproject.toml` and `tests/spmd/test_nnx_state_sharding.py`: enabled `xfail_strict = true` in
   pytest configuration and passed explicit `axis_types=(AxisType.Auto,)` to `jax.make_mesh`.
+- `uv.lock`: upgraded transitive `sqlparse` to `0.6.1` to resolve `CVE-2026-112307`.
 
 ## [0.1.51] - 2026-12-22
 
@@ -1912,7 +1917,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.51...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.52...HEAD
+[0.1.52]: https://github.com/avitai/substrax/compare/v0.1.51...v0.1.52
 [0.1.51]: https://github.com/avitai/substrax/compare/v0.1.50...v0.1.51
 [0.1.50]: https://github.com/avitai/substrax/compare/v0.1.49...v0.1.50
 [0.1.49]: https://github.com/avitai/substrax/compare/v0.1.48...v0.1.49
