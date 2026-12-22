@@ -477,3 +477,110 @@ def test_safe_log_exact_primals_zero_derivatives_nan_preservation_and_transforms
         condition=float(1.0 / np.log(2.0)),
         what="safe_log nnx tree mode",
     )
+
+
+def test_safe_sqrt_root_and_complex_norms_under_strict_and_debug_flags() -> None:
+    with (
+        jax.enable_x64(True),
+        jax.numpy_dtype_promotion("strict"),
+        jax.debug_nans(True),
+        jax.debug_infs(True),
+    ):
+        # Integer promotion under strict dtype promotion.
+        int_arr = jnp.array([0, 4, 9], dtype=jnp.int32)
+        np.testing.assert_array_equal(
+            np.asarray(jax.jit(safe_sqrt)(int_arr)),
+            np.array([0.0, 2.0, 3.0], dtype=jnp.float32),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(jax.jit(lambda v: safe_root(v, order=2))(int_arr)),
+            np.array([0.0, 2.0, 3.0], dtype=jnp.float32),
+        )
+        cube_out = jax.jit(lambda v: safe_root(v, order=3.0))(
+            jnp.array([0, 8, 27], dtype=jnp.int32)
+        )
+        assert_forward_error(
+            cube_out,
+            np.array([0.0, 2.0, 3.0], dtype=np.float64),
+            condition=1.0,
+            what="safe_root int32 order=3 strict",
+        )
+
+        # Complex64 and complex128 Euclidean norms: real output, exact magnitudes, zero grad at 0,
+        # and overflow/underflow invariance across extreme complex magnitudes.
+        for c_dt, r_dt in ((jnp.complex64, jnp.float32), (jnp.complex128, jnp.float64)):
+            z = jnp.array([3.0 + 4.0j, 0.0 + 0.0j], dtype=c_dt)
+            z_zero = jnp.zeros(2, dtype=c_dt)
+            for norm_fn in (safe_norm, scaled_norm):
+                out = jax.jit(norm_fn)(z)
+                assert out.dtype == r_dt
+                assert_forward_error(out, np.float64(5.0), condition=1.0, what=f"{norm_fn} {c_dt}")
+                assert float(jax.jit(norm_fn)(z_zero)) == 0.0
+                g_zero = jax.jit(jax.grad(norm_fn))(z_zero)
+                assert g_zero.dtype == c_dt
+                np.testing.assert_array_equal(np.asarray(g_zero), np.zeros(2, dtype=c_dt))
+                g_z = jax.jit(jax.grad(norm_fn))(z)
+                assert g_z.dtype == c_dt
+                # JAX grad of real f(z) = ||z||_2 returns conj(z) / ||z||_2 (bilinear convention).
+                expected_g = np.array([0.6 - 0.8j, 0.0 + 0.0j], dtype=np.complex128)
+                ref_jax_g = jax.grad(jnp.linalg.norm)(z)
+                assert_forward_error(
+                    jnp.stack([jnp.real(g_z), jnp.imag(g_z)]),
+                    np.stack([expected_g.real, expected_g.imag]),
+                    condition=1.0,
+                    what=f"grad {norm_fn} {c_dt}",
+                )
+                assert_forward_error(
+                    jnp.stack([jnp.real(g_z), jnp.imag(g_z)]),
+                    np.stack([np.asarray(jnp.real(ref_jax_g)), np.asarray(jnp.imag(ref_jax_g))]),
+                    condition=1.0,
+                    what=f"grad parity vs jnp.linalg.norm {norm_fn} {c_dt}",
+                )
+
+            # Axis/keepdims and extreme complex magnitudes in scaled_norm.
+            mat = jnp.array([[3.0 + 4.0j, 0.0j], [0.0j, 0.0j]], dtype=c_dt)
+            row_n = jax.jit(lambda m: scaled_norm(m, axis=-1))(mat)
+            assert row_n.dtype == r_dt
+            assert row_n.shape == (2,)
+            assert_forward_error(
+                row_n, np.array([5.0, 0.0], dtype=np.float64), condition=1.0, what=f"row {c_dt}"
+            )
+            assert scaled_norm(mat, axis=-1, keepdims=True).shape == (2, 1)
+
+            huge_c = jnp.array([1e30 + 1e30j, 0.0j], dtype=c_dt)
+            tiny_c = jnp.array([1e-30 + 1e-30j, 0.0j], dtype=c_dt)
+            assert_forward_error(
+                jax.jit(scaled_norm)(huge_c),
+                np.float64(np.sqrt(2.0) * 1e30),
+                condition=1.0,
+                what=f"huge scaled_norm {c_dt}",
+            )
+            assert_forward_error(
+                jax.jit(scaled_norm)(tiny_c),
+                np.float64(np.sqrt(2.0) * 1e-30),
+                condition=1.0,
+                what=f"tiny scaled_norm {c_dt}",
+            )
+
+    # Complex NaN propagates NaN (outside debug_nans).
+    z_nan = jnp.array([jnp.nan + 0.0j, 1.0 + 0.0j], dtype=jnp.complex64)
+    assert bool(jnp.isnan(scaled_norm(z_nan)))
+    assert bool(jnp.isnan(safe_norm(z_nan)))
+
+    # Single-sqrt compiled HLO invariant holds on complex64 forward and backward passes.
+    sample_c = jnp.ones((64, 3), dtype=jnp.complex64)
+    for norm_fn in (
+        lambda a: safe_norm(a, axis=-1),
+        lambda a: scaled_norm(a, axis=-1),
+    ):
+        fwd_hlo = jax.jit(norm_fn).lower(sample_c).compile().as_text()
+        bwd_hlo = (
+            jax.jit(jax.grad(lambda a, f=norm_fn: jnp.sum(f(a))))
+            .lower(sample_c)
+            .compile()
+            .as_text()
+        )
+        assert fwd_hlo is not None
+        assert bwd_hlo is not None
+        assert fwd_hlo.count("sqrt(") == 1
+        assert bwd_hlo.count("sqrt(") == 1

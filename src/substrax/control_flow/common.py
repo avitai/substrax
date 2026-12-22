@@ -326,8 +326,10 @@ def _maybe_set(
     """
     if jnp.shape(pred) != () or jnp.result_type(pred) != jnp.bool_:
         raise ValueError("predicate must be a boolean scalar.")
-    dtype = jnp.result_type(x, xs)
-    if dtype != jnp.result_type(xs):
+    with jax.numpy_dtype_promotion("standard"):
+        dtype = jnp.result_type(x, xs)
+        xs_dtype = jnp.result_type(xs)
+    if dtype != xs_dtype:
         raise ValueError(
             "When doing `buffer.at[i].set(value)`, then `value` must have a dtype that "
             "can be promoted to the same dtype as `buffer`."

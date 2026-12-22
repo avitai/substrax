@@ -257,7 +257,8 @@ def combine_statuses(  # noqa: DOC502  # TypeError raised by _require_integer_st
     """
     first_arr = _require_integer_status(first, name="first")
     second_arr = _require_integer_status(second, name="second")
-    out_dtype = jnp.result_type(first_arr, second_arr)
+    with jax.numpy_dtype_promotion("standard"):
+        out_dtype = jnp.result_type(first_arr, second_arr)
     return jnp.where(
         is_successful(first_arr),
         second_arr.astype(out_dtype),

@@ -736,3 +736,12 @@ class TestSelectConvergedOrFallback:
         )(jnp.array([-1.0, 2.0], dtype=jnp.float32))
         np.testing.assert_array_equal(np.asarray(grad_ok), np.array([2.0, 2.0], dtype=jnp.float32))
         np.testing.assert_array_equal(np.asarray(grad_fb), np.array([0.0, 0.0], dtype=jnp.float32))
+
+
+def test_combine_statuses_mixed_int_widths_under_strict_promotion() -> None:
+    with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"):
+        s32 = jnp.asarray(Status.SUCCESS, dtype=jnp.int32)
+        s64 = jnp.asarray(Status.MAX_ITERS, dtype=jnp.int64)
+        combined = jax.jit(combine_statuses)(s32, s64)
+        assert combined.dtype == jnp.int64
+        assert int(combined) == int(Status.MAX_ITERS)

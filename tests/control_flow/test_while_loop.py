@@ -776,3 +776,28 @@ def test_unperturbed_output():
 
     jax.linearize(run, init_carry)
     filter_grad(run)(init_carry)
+
+
+def test_buffer_write_mixed_int_into_float_under_strict_promotion() -> None:
+    with jax.numpy_dtype_promotion("strict"):
+
+        def cond(carry: tuple[jax.Array, jax.Array]) -> jax.Array:
+            step, _ = carry
+            return step < 3
+
+        def body(carry: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+            step, buf = carry
+            buf = buf.at[step].set(step)
+            return step + jnp.int32(1), buf
+
+        _, out = jax.jit(
+            lambda: while_loop(
+                cond,
+                body,
+                (jnp.int32(0), jnp.zeros((3,), dtype=jnp.float32)),
+                max_steps=3,
+                buffers=lambda c: c[1],
+                kind="bounded",
+            )
+        )()
+        assert bool(jnp.array_equal(out, jnp.array([0.0, 1.0, 2.0], dtype=jnp.float32)))
