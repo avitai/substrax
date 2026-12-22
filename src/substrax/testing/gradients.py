@@ -87,7 +87,8 @@ def check_parameter_gradients[M: nnx.Module](  # noqa: DOC502, DOC503  # propaga
             and ``allow_zero`` is ``False``.
     """
     step = _resolve_step(eps)
-    graphdef, params, rest = nnx.split(module, wrt, ..., graph=False)
+    prepared = _clone_with_float64_embed_dtypes(module)
+    graphdef, params, rest = nnx.split(prepared, wrt, ..., graph=False)
     if not jax.tree.leaves(params):
         raise ValueError("wrt must select nonempty state for a gradient check")
     with jax.enable_x64(True):
@@ -141,7 +142,8 @@ def check_input_gradients[M: nnx.Module](  # noqa: DOC502  # raised by validator
             and ``allow_zero`` is ``False``.
     """
     step = _resolve_step(eps)
-    graphdef, state = nnx.split(module, graph=False)
+    prepared = _clone_with_float64_embed_dtypes(module)
+    graphdef, state = nnx.split(prepared, graph=False)
     with jax.enable_x64(True):
         copy = nnx.merge(graphdef, as_float64(state))
         at = jnp.asarray(value, dtype=jnp.float64)
@@ -211,6 +213,33 @@ def _unit_direction[T](tree: T) -> T:
     ]
     norm = jnp.sqrt(sum(jnp.sum(jnp.abs(each) ** 2) for each in drawn))
     return jax.tree.unflatten(structure, [each / norm for each in drawn])
+
+
+def _clone_with_float64_embed_dtypes[M: nnx.Module](module: M) -> M:
+    """Return a clone whose ``nnx.Embed`` compute dtypes follow float64 promotion.
+
+    Temporary workaround for ``google/flax#5656`` (tracked for removal in
+    ``avitai/substrax#158``): Flax ``nnx.Embed.__init__`` stores
+    ``self.dtype = dtype or self.embedding.dtype`` eagerly as static graph metadata, so
+    casting state leaves to ``float64`` alone leaves default-dtype embeddings downcasting
+    lookup outputs back to ``float32``. Refreshing ``node.dtype`` to ``float64`` on a clone
+    when it matches ``node.param_dtype`` preserves explicit lower-precision overrides while
+    keeping the caller's module untouched.
+    """
+    has_embed = any(isinstance(node, nnx.Embed) for _, node in nnx.iter_graph(module))
+    if not has_embed:
+        return module
+    with jax.enable_x64(True):
+        cloned = nnx.clone(module)
+        for _, node in nnx.iter_graph(cloned):
+            if (
+                isinstance(node, nnx.Embed)
+                and node.dtype is not None
+                and jnp.issubdtype(jnp.dtype(node.dtype), jnp.floating)
+                and jnp.dtype(node.dtype) == jnp.dtype(node.param_dtype)
+            ):
+                node.dtype = jnp.float64
+        return cloned
 
 
 def _resolve_step(eps: float | None) -> float:
