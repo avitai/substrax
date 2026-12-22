@@ -7,6 +7,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.53] - 2026-12-22
+
+### Fixed
+
+- `substrax.math.safe_root`: check the order-2 fast path before eager `_as_floating(x)` dispatch so
+  square roots enter the `@jax.jit(inline=True)` `safe_sqrt` kernel directly without extra eager
+  Python JAX calls.
+
 ## [0.1.52] - 2026-12-22
 
 ### Added
@@ -1917,7 +1925,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.52...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.53...HEAD
+[0.1.53]: https://github.com/avitai/substrax/compare/v0.1.52...v0.1.53
 [0.1.52]: https://github.com/avitai/substrax/compare/v0.1.51...v0.1.52
 [0.1.51]: https://github.com/avitai/substrax/compare/v0.1.50...v0.1.51
 [0.1.50]: https://github.com/avitai/substrax/compare/v0.1.49...v0.1.50
