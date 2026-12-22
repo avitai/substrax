@@ -36,6 +36,8 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
+from substrax.math.dtypes import promote_dtypes
+
 
 _SQUARE_ROOT_ORDER = 2.0
 
@@ -52,7 +54,15 @@ def _as_floating(x: ArrayLike) -> jax.Array:
     arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
     if jnp.issubdtype(arr.dtype, jnp.floating):
         return arr
-    return arr.astype(jnp.result_type(arr, 0.0))
+    return arr.astype(promote_dtypes(arr, 0.0))
+
+
+def _as_inexact(x: ArrayLike) -> jax.Array:
+    """Convert ``x`` to a real or complex floating-point JAX array under strict promotion."""
+    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    if jnp.issubdtype(arr.dtype, jnp.inexact):
+        return arr
+    return arr.astype(promote_dtypes(arr, 0.0))
 
 
 @jax.jit(inline=True)
@@ -65,9 +75,12 @@ def _safe_sqrt_impl(x: jax.Array) -> jax.Array:
     Returns:
         ``jnp.sqrt(x)`` with ``+0.0`` and zero derivative at ``+/-0.0``.
     """
-    at_zero = x == 0.0
-    safe = jnp.where(at_zero, 1.0, x)
-    return jnp.where(at_zero, 0.0, jnp.sqrt(safe))
+    val = _as_floating(x)
+    zero = jnp.zeros((), dtype=val.dtype)
+    one = jnp.ones((), dtype=val.dtype)
+    at_zero = val == zero
+    safe = jnp.where(at_zero, one, val)
+    return jnp.where(at_zero, zero, jnp.sqrt(safe))
 
 
 def safe_sqrt(x: ArrayLike) -> jax.Array:
@@ -102,12 +115,19 @@ def safe_root(x: ArrayLike, *, order: float | ArrayLike = 2.0) -> jax.Array:
         ``x ** (1 / order)`` element-wise; ``+0.0`` with zero derivative at ``+/-0.0``, and
         ``NaN`` where ``x`` is ``NaN`` or negative.
     """
-    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    arr = _as_floating(x)
     if isinstance(order, (int, float)) and order == _SQUARE_ROOT_ORDER:
         return _safe_sqrt_impl(arr)
-    at_zero = arr == 0.0
-    safe = jnp.where(at_zero, 1.0, arr)
-    return jnp.where(at_zero, 0.0, safe ** (1.0 / order))
+    zero = jnp.zeros((), dtype=arr.dtype)
+    one = jnp.ones((), dtype=arr.dtype)
+    order_arr = (
+        jnp.asarray(order, dtype=arr.dtype)
+        if isinstance(order, (int, float))
+        else jnp.asarray(order).astype(arr.dtype)
+    )
+    at_zero = arr == zero
+    safe = jnp.where(at_zero, one, arr)
+    return jnp.where(at_zero, zero, safe ** (one / order_arr))
 
 
 def safe_norm(
@@ -130,8 +150,12 @@ def safe_norm(
     Returns:
         Euclidean norm reduced over ``axis``.
     """
-    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
-    return safe_root(jnp.sum(jnp.square(arr), axis=axis, keepdims=keepdims))
+    arr = _as_inexact(x)
+    if jnp.issubdtype(arr.dtype, jnp.complexfloating):
+        sq = jnp.square(jnp.real(arr)) + jnp.square(jnp.imag(arr))
+    else:
+        sq = jnp.square(arr)
+    return safe_root(jnp.sum(sq, axis=axis, keepdims=keepdims))
 
 
 def pow2_divisor(x: ArrayLike) -> jax.Array:
@@ -207,19 +231,33 @@ def scaled_norm(
     Returns:
         Rescaled Euclidean norm reduced over ``axis``.
     """
-    values = _as_floating(x)
-    scale = jax.lax.stop_gradient(jnp.max(jnp.abs(values), axis=axis, keepdims=True))
-    divisor = pow2_divisor(scale)
-    squares = jnp.sum(jnp.square(values / divisor), axis=axis, keepdims=keepdims)
+    values = _as_inexact(x)
+    if jnp.issubdtype(values.dtype, jnp.complexfloating):
+        re = jnp.real(values)
+        im = jnp.imag(values)
+        scale = jax.lax.stop_gradient(
+            jnp.max(jnp.maximum(jnp.abs(re), jnp.abs(im)), axis=axis, keepdims=True)
+        )
+        divisor = pow2_divisor(scale)
+        squares = jnp.sum(
+            jnp.square(re / divisor) + jnp.square(im / divisor),
+            axis=axis,
+            keepdims=keepdims,
+        )
+    else:
+        scale = jax.lax.stop_gradient(jnp.max(jnp.abs(values), axis=axis, keepdims=True))
+        divisor = pow2_divisor(scale)
+        squares = jnp.sum(jnp.square(values / divisor), axis=axis, keepdims=keepdims)
+    zero = jnp.zeros((), dtype=scale.dtype)
     if keepdims:
         divisor_out = divisor
-        is_zero = scale == 0.0
+        is_zero = scale == zero
     elif axis is not None:
         divisor_out = jnp.squeeze(divisor, axis=axis)
-        is_zero = jnp.squeeze(scale, axis=axis) == 0.0
+        is_zero = jnp.squeeze(scale, axis=axis) == zero
     else:
         divisor_out = divisor.reshape(())
-        is_zero = scale.reshape(()) == 0.0
+        is_zero = scale.reshape(()) == zero
     squares_safe = jnp.where(is_zero, jnp.ones_like(squares), squares)
     return jnp.where(is_zero, jnp.zeros_like(squares), divisor_out * jnp.sqrt(squares_safe))
 

@@ -7,6 +7,31 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.testing.nnx_conformance`: added co-located `ExpectedFailure` and `CaseExpectations`
+  metadata (validated GitHub issue references, non-empty reasons, and optional `ConformanceError`
+  message `match` regexes enforced via `pytest.RaisesExc`) on `Case`, `build_conformance_params`,
+  `assert_conformance_registry_valid` (bidirectional `module_classes` completeness, AST detection
+  of nested `nnx.Module` subclasses and non-package directories lacking `__init__.py`, and optional
+  live `nnx.BatchNorm` claim checks), `discover_ast_coverage_gaps`, `conformance_inventory`, and
+  `check_conformance_ratchet` for conflict-free monotonic CI ratchets.
+
+### Fixed
+
+- `substrax.math`: fixed `scaled_norm` and `safe_norm` on `complex64`/`complex128` inputs to
+  compute exact real `|z|` norms (with zero gradient at `0` and radix-2 overflow/underflow
+  rescaling under `jax.numpy_dtype_promotion("strict")`, `jax.debug_nans(True)`, and
+  `jax.debug_infs(True)`), and fixed integer promotion in `_as_floating`, `safe_sqrt`, and
+  `safe_root` under `strict` promotion.
+- `substrax.control_flow` and `substrax.solver`: guarded `jnp.result_type` calls in `_maybe_set`
+  and `combine_statuses` for `jax.numpy_dtype_promotion("strict")` compatibility.
+- `substrax.testing.gradients`: refreshed default-dtype `nnx.Embed.dtype` to `float64` on cloned
+  modules during `check_parameter_gradients` and `check_input_gradients` without mutating caller
+  modules or explicit lower-precision overrides.
+- `pyproject.toml` and `tests/spmd/test_nnx_state_sharding.py`: enabled `xfail_strict = true` in
+  pytest configuration and passed explicit `axis_types=(AxisType.Auto,)` to `jax.make_mesh`.
+
 ## [0.1.51] - 2026-12-22
 
 ### Added
