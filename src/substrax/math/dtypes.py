@@ -7,6 +7,8 @@ All primitives in this module depend strictly on JAX and compose cleanly under
 
 from __future__ import annotations
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike, DTypeLike
@@ -28,6 +30,79 @@ def promote_dtypes(*values: ArrayLike | DTypeLike) -> jnp.dtype:
         raise ValueError("promote_dtypes requires at least one value or dtype")
     with jax.numpy_dtype_promotion("standard"):
         return jnp.result_type(*values)
+
+
+def _resolve_target_dtype(
+    present: list[jax.Array],
+    *,
+    dtype: DTypeLike | None,
+    inexact: bool,
+) -> jnp.dtype:
+    """Resolve and validate the target dtype for :func:`promote_dtype`."""
+    if dtype is not None:
+        target = jnp.dtype(dtype)
+        if inexact and not jnp.issubdtype(target, jnp.inexact):
+            raise ValueError(f"Dtype must be inexact: {target}")
+        return target
+    target = promote_dtypes(*present)
+    if inexact and not jnp.issubdtype(target, jnp.inexact):
+        target = promote_dtypes(jnp.float32, target)
+    return target
+
+
+def _to_optional_array(arg: ArrayLike | None) -> jax.Array | None:
+    """Convert a non-``None`` argument to a JAX array without copying existing arrays."""
+    if arg is None:
+        return None
+    return arg if isinstance(arg, jax.Array) else jnp.asarray(arg)
+
+
+def _cast_optional(arr: jax.Array | None, target: jnp.dtype) -> jax.Array | None:
+    """Cast a non-``None`` JAX array to strong ``target`` without copying matching strong arrays."""
+    if arr is None or (arr.dtype == target and not arr.weak_type):
+        return arr
+    return arr.astype(target)
+
+
+def promote_dtype[T: tuple[Any, ...]](  # noqa: DOC502  # ValueError raised via _resolve_target_dtype
+    args: T,
+    /,
+    *,
+    dtype: DTypeLike | None = None,
+    inexact: bool = True,
+) -> T:
+    """Promote a tuple of array-like inputs to a common dtype safely under ``strict`` promotion.
+
+    Drop-in replacement for ``flax.nnx.nn.dtypes.promote_dtype`` satisfying the
+    ``PromoteDtypeFn`` callable contract ``(args, /, *, dtype=None, inexact=True) -> args``.
+    Passing ``promote_dtype=substrax.math.promote_dtype`` to Flax NNX layers such as
+    ``nnx.Linear``, ``nnx.LinearGeneral``, ``nnx.Conv``, or ``nnx.Einsum`` (or
+    ``qkv_promote_dtype`` / ``out_promote_dtype`` on ``nnx.MultiHeadAttention``) allows
+    mixed-dtype calls (for example ``bfloat16`` or ``float64`` activations with ``float32``
+    parameters when ``dtype=None``) to trace cleanly under
+    ``jax.numpy_dtype_promotion("strict")``. ``None`` placeholders are preserved in place.
+
+    Args:
+        args: Tuple of JAX-array-compatible values or ``None`` placeholders.
+        dtype: Optional explicit target dtype override. When ``None``, the common dtype is
+            inferred from non-``None`` entries via :func:`promote_dtypes` (and promoted with
+            ``float32`` when ``inexact=True`` and the inferred dtype is integral or boolean).
+        inexact: When ``True``, require the target dtype to be real or complex floating-point.
+
+    Returns:
+        Tuple of the same length with non-``None`` entries converted to JAX arrays of the
+        resolved dtype and ``None`` entries left unchanged.
+
+    Raises:
+        ValueError: If ``dtype`` is explicitly specified as a non-inexact dtype while
+            ``inexact=True``.
+    """
+    converted = [_to_optional_array(arg) for arg in args]
+    present = [arr for arr in converted if arr is not None]
+    if dtype is None and not present:
+        return args
+    target = _resolve_target_dtype(present, dtype=dtype, inexact=inexact)
+    return tuple(_cast_optional(arr, target) for arr in converted)  # type: ignore[return-value]
 
 
 def _resolve_min_float_dtype(min_dtype: object) -> jnp.dtype:
@@ -131,6 +206,7 @@ def sanitize_masked_nonfinite(x: ArrayLike, mask: ArrayLike) -> jax.Array:  # no
 
 __all__ = [
     "as_bool_mask",
+    "promote_dtype",
     "promote_dtypes",
     "sanitize_masked_nonfinite",
     "working_float_dtype",

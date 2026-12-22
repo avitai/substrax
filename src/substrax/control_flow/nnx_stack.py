@@ -69,9 +69,11 @@ def create_nnx_stack[LayerT: nnx.Module](  # noqa: DOC502  # ValueError raised v
 ) -> LayerT:
     """Create a vectorized stack of ``count`` homogeneous Flax NNX modules along axis ``0``.
 
-    Splits ``rngs`` across ``count`` independent streams with :func:`flax.nnx.split_rngs`
-    and vectorizes ``factory`` with :func:`flax.nnx.vmap` so each layer receives distinct
-    initialization randomness while sharing a single compiled structure.
+    Wraps Flax's ``nnx.split_rngs(splits=count)`` + ``nnx.vmap(axis_size=count)`` pattern with
+    positive-integer validation on ``count`` and a uniform stack layout consumed directly by
+    :func:`scan_nnx_stack` under both Graph Mode and Tree Mode (``graph=False``). Each layer
+    receives an independent split of every stream in ``rngs`` while sharing one compiled
+    structure.
 
     Args:
         factory: Callable constructing one layer from a single split :class:`flax.nnx.Rngs`.
@@ -125,8 +127,12 @@ def scan_nnx_stack[LayerT: nnx.Module, CarryT, StepXT, ConstT, OutT](  # noqa: D
     Tree Mode (``graph=False``).
 
     Each reconstructed layer is treated as read-only: any per-step state updates must flow
-    explicitly through ``carry`` (use :func:`flax.nnx.scan` directly if in-place
-    ``nnx.Variable`` mutations inside the scan body must propagate back to ``layers``).
+    explicitly through ``carry``. Prefer :func:`scan_nnx_stack` over :func:`flax.nnx.scan`
+    for read-only layer stacks that benefit from zero-recompilation caching across weight
+    updates and distinct stack instances, :class:`~substrax.control_flow.RematConfig`
+    carry-checkpoint tagging, and identical Graph Mode / Tree Mode execution; use
+    :func:`flax.nnx.scan` directly when in-place ``nnx.Variable`` mutations inside the scan
+    body must propagate back to ``layers``.
 
     Args:
         layers: Vectorized homogeneous NNX module whose state leaves carry a leading layer

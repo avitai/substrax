@@ -15,6 +15,7 @@ differentiation.
 
 from substrax.math.dtypes import (
     as_bool_mask,
+    promote_dtype,
     promote_dtypes,
     sanitize_masked_nonfinite,
     working_float_dtype,
@@ -40,6 +41,7 @@ __all__ = [
     "as_bool_mask",
     "floor_at",
     "pow2_divisor",
+    "promote_dtype",
     "promote_dtypes",
     "safe_arccos",
     "safe_arcsin",

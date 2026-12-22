@@ -1,7 +1,7 @@
 # Math
 
 `substrax.math` provides singularity-safe, `NaN`-preserving, second-order-differentiable
-elementary math primitives, strict-promotion dtype helpers (`promote_dtypes`,
+elementary math primitives, strict-promotion dtype helpers (`promote_dtype`, `promote_dtypes`,
 `working_float_dtype`), and masked non-finite sanitization (`as_bool_mask`,
 `sanitize_masked_nonfinite`) built strictly on `jax` and `jax.numpy` (zero external dependencies
 beyond JAX).
