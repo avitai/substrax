@@ -6,9 +6,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import nnx
+from flax.nnx.nn import dtypes as flax_dtypes
+from flax.typing import PromoteDtypeFn
 
 from substrax.math import (
     as_bool_mask,
+    promote_dtype,
     promote_dtypes,
     sanitize_masked_nonfinite,
     working_float_dtype,
@@ -396,3 +400,133 @@ class TestSanitizeMaskedNonfinite:
             out = sanitize_masked_nonfinite(arr, jnp.array([True, False, True]))
             assert out is arr
             assert out.dtype == jnp.int32
+
+
+class TestPromoteDtype:
+    """Tests for :func:`substrax.math.promote_dtype`."""
+
+    @pytest.mark.parametrize("x64", [False, True])
+    @pytest.mark.parametrize("inexact", [True, False])
+    def test_matches_flax_promote_dtype_and_runs_under_strict(
+        self, x64: bool, inexact: bool
+    ) -> None:
+        """Matches ``flax.nnx.nn.dtypes.promote_dtype`` across dtypes under strict promotion."""
+        dtypes_list = [
+            jnp.bfloat16,
+            jnp.float16,
+            jnp.float32,
+            jnp.float64 if x64 else jnp.float32,
+            jnp.int16,
+            jnp.int32,
+            jnp.bool_,
+            jnp.complex64,
+        ]
+        with jax.enable_x64(x64):
+            arrays = [jnp.ones((2,), dtype=dt) for dt in dtypes_list]
+            for a in arrays:
+                for b in arrays:
+                    with jax.numpy_dtype_promotion("standard"):
+                        ref_a, ref_none, ref_b = flax_dtypes.promote_dtype(
+                            (a, None, b), inexact=inexact
+                        )
+                    with (
+                        jax.numpy_dtype_promotion("strict"),
+                        jax.numpy_rank_promotion("raise"),
+                        jax.debug_nans(True),
+                        jax.debug_infs(True),
+                    ):
+                        got_a, got_none, got_b = promote_dtype((a, None, b), inexact=inexact)
+                    assert got_none is None
+                    assert ref_none is None
+                    assert got_a.dtype == ref_a.dtype
+                    assert got_b.dtype == ref_b.dtype
+
+    def test_explicit_dtype_none_placeholders_and_validation(self) -> None:
+        """Handles explicit dtype overrides, None-only tuples, non-JAX inputs, and errors."""
+        with (
+            jax.enable_x64(True),
+            jax.numpy_dtype_promotion("strict"),
+            jax.numpy_rank_promotion("raise"),
+        ):
+            x_bf16 = jnp.array([1.0, 2.0], dtype=jnp.bfloat16)
+            x_f32 = jnp.array([3.0, 4.0], dtype=jnp.float32)
+
+            # Explicit override casts all non-None entries without touching already-matching ones.
+            a_ov, b_ov, c_ov = promote_dtype((x_bf16, x_f32, None), dtype=jnp.bfloat16)
+            assert a_ov is x_bf16
+            assert b_ov.dtype == jnp.bfloat16
+            assert c_ov is None
+
+            # Default inferred promotion preserves identity on already-target arrays.
+            a_inf, b_inf = promote_dtype((x_bf16, x_f32))
+            assert a_inf.dtype == jnp.float32
+            assert b_inf is x_f32
+
+            # Empty and all-None tuples pass through cleanly when dtype is None or valid.
+            assert promote_dtype(()) == ()
+            assert promote_dtype((None, None)) == (None, None)
+            assert promote_dtype((None, None), dtype=jnp.float32) == (None, None)
+
+            # Non-inexact explicit dtype raises when inexact=True and succeeds when inexact=False.
+            with pytest.raises(ValueError, match="Dtype must be inexact"):
+                promote_dtype((x_f32,), dtype=jnp.int32, inexact=True)
+            with pytest.raises(ValueError, match="Dtype must be inexact"):
+                promote_dtype((None,), dtype=jnp.int32, inexact=True)
+            (i_out,) = promote_dtype(
+                (np.array([1, 2], dtype=np.int32),), dtype=jnp.int32, inexact=False
+            )
+            assert isinstance(i_out, jax.Array)
+            assert i_out.dtype == jnp.int32
+
+            # Python scalars and NumPy arrays promote cleanly to strong JAX arrays.
+            s_out, n_out = promote_dtype((1, np.array([2.0], dtype=np.float32)))
+            assert isinstance(s_out, jax.Array)
+            assert isinstance(n_out, jax.Array)
+            assert s_out.dtype == jnp.float32
+            assert not s_out.weak_type
+            assert n_out.dtype == jnp.float32
+            (lone_scalar,) = promote_dtype((1.0,))
+            assert isinstance(lone_scalar, jax.Array)
+            assert lone_scalar.dtype == jnp.float64
+            assert not lone_scalar.weak_type
+
+    def test_flax_nnx_linear_and_conv_under_strict_promotion(self) -> None:
+        """Satisfies ``PromoteDtypeFn`` for strict mixed-dtype ``nnx.Linear`` and ``nnx.Conv``."""
+        promote_fn: PromoteDtypeFn = promote_dtype
+        with (
+            jax.enable_x64(True),
+            jax.numpy_dtype_promotion("strict"),
+            jax.numpy_rank_promotion("raise"),
+            jax.debug_nans(True),
+            jax.debug_infs(True),
+        ):
+            # Positive control: Flax's default promote_dtype fails on mixed dtypes under strict.
+            default_linear = nnx.Linear(4, 3, rngs=nnx.Rngs(0))
+            x_bf16 = jnp.ones((2, 5, 4), dtype=jnp.bfloat16)
+            x_f64 = jnp.ones((2, 5, 4), dtype=jnp.float64)
+            with pytest.raises(jax.dtypes.TypePromotionError):
+                default_linear(x_bf16)
+            with pytest.raises(jax.dtypes.TypePromotionError):
+                default_linear(x_f64)
+
+            strict_linear = nnx.Linear(4, 3, promote_dtype=promote_fn, rngs=nnx.Rngs(0))
+            strict_conv = nnx.Conv(
+                3, 2, kernel_size=(3,), promote_dtype=promote_fn, rngs=nnx.Rngs(1)
+            )
+
+            @nnx.jit
+            def forward_loss(lin: nnx.Linear, conv: nnx.Conv, x_in: jax.Array) -> jax.Array:
+                return jnp.sum(conv(lin(x_in)) ** 2)
+
+            for x_in, expected_dtype in (
+                (x_bf16, jnp.float32),
+                (jnp.ones((2, 5, 4), dtype=jnp.float32), jnp.float32),
+                (x_f64, jnp.float64),
+            ):
+                val, grad_x = nnx.value_and_grad(forward_loss, argnums=2)(
+                    strict_linear, strict_conv, x_in
+                )
+                assert val.dtype == expected_dtype
+                assert grad_x.dtype == x_in.dtype
+                assert bool(jnp.isfinite(val))
+                assert bool(jnp.all(jnp.isfinite(grad_x)))
