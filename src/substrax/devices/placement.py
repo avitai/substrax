@@ -417,18 +417,29 @@ def supports_pinned_host(device: DeviceLike | None = None) -> bool:
         device: Optional JAX device to inspect; defaults to ``visible_devices()[0]``.
 
     Returns:
-        ``True`` if ``"pinned_host"`` appears in the device's addressable memory kinds.
+        ``True`` if ``"pinned_host"`` appears in the device's addressable memory kinds,
+        or ``False`` if no backend/device is available.
     """
-    target = visible_devices()[0] if device is None else device
+    if device is None:
+        try:
+            devices = visible_devices()
+        except RuntimeError:
+            return False
+        if not devices:
+            return False
+        target: DeviceLike = devices[0]
+    else:
+        target = device
     memories = getattr(target, "addressable_memories", lambda: ())()
     return any(getattr(mem, "kind", None) == "pinned_host" for mem in memories)
 
 
 def _validate_memory_kind(mesh: Mesh, memory_kind: str) -> None:
-    """Validate that ``memory_kind`` is supported by devices in ``mesh``."""
+    """Validate that ``memory_kind`` is supported by local devices in ``mesh``."""
     if not memory_kind:
         raise ValueError(f"memory_kind must be a non-empty string, got {memory_kind!r}")
-    sample_device = mesh.devices.flat[0]
+    local_devices = getattr(mesh, "local_devices", None)
+    sample_device = local_devices[0] if local_devices else mesh.devices.flat[0]
     memories = getattr(sample_device, "addressable_memories", lambda: ())()
     available = {getattr(mem, "kind", None) for mem in memories}
     if available and memory_kind not in available:

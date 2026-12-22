@@ -14,6 +14,12 @@ and uses semantic versioning while the public API stabilizes.
   filename), eliminating two redundant Orbax V1 load round-trips on every `restore()` and
   avoiding Orbax load dispatch during `read_metadata()` and `best_step()`.
 
+### Fixed
+
+- `substrax.devices.placement`: handle `RuntimeError` / empty device lists gracefully in
+  `supports_pinned_host()`, and inspect `mesh.local_devices[0]` (instead of `mesh.devices.flat[0]`)
+  in `_validate_memory_kind()` for multi-host SPMD safety.
+
 ## [0.1.49] - 2026-12-21
 
 ### Fixed
