@@ -115,9 +115,9 @@ def safe_root(x: ArrayLike, *, order: float | ArrayLike = 2.0) -> jax.Array:
         ``x ** (1 / order)`` element-wise; ``+0.0`` with zero derivative at ``+/-0.0``, and
         ``NaN`` where ``x`` is ``NaN`` or negative.
     """
-    arr = _as_floating(x)
     if isinstance(order, (int, float)) and order == _SQUARE_ROOT_ORDER:
-        return _safe_sqrt_impl(arr)
+        return safe_sqrt(x)
+    arr = _as_floating(x)
     zero = jnp.zeros((), dtype=arr.dtype)
     one = jnp.ones((), dtype=arr.dtype)
     order_arr = (
