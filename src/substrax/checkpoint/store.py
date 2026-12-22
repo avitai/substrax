@@ -21,6 +21,7 @@ while its x64 mode is off.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import math
 import threading
@@ -59,6 +60,7 @@ METADATA_ITEM = "metadata"
 # Every array's dtype by item and leaf path, a JSON checkpointable beside the metadata record
 # so the record that best_step reads for every step stays small.
 DTYPES_ITEM = "dtypes"
+_JSON_HANDLER_FILENAME = "data.json"
 # The two JSON checkpointables as Orbax V1's JsonHandler returns them, checked before use.
 _JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _RECORDED_DTYPES: TypeAdapter[dict[str, dict[str, str]]] = TypeAdapter(dict[str, dict[str, str]])
@@ -244,6 +246,26 @@ def _unwrap_template_error(exc: KeyError) -> ValueError | None:
     if isinstance(cause, ValueError):
         return ValueError(str(cause))
     return None
+
+
+def _read_json_checkpointable(
+    directory: Path,
+    checkpointer: ocp.training.Checkpointer,
+    step: int,
+    item: str,
+) -> object:
+    """Read a ``JsonHandler`` sidecar directly when ``data.json`` is present.
+
+    Reading the finalized JSON file avoids spinning up Orbax V1's async load
+    pipeline for small sidecar records (``metadata`` and ``dtypes``). Falls back
+    to ``checkpointer.load_checkpointables`` if the sidecar uses another
+    ``JsonHandler`` filename.
+    """
+    path = directory / str(step) / item / _JSON_HANDLER_FILENAME
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    restored = checkpointer.load_checkpointables(step, abstract_checkpointables={item: None})
+    return restored[item]
 
 
 class _UnscoredCheckpoint:
@@ -453,10 +475,8 @@ class OrbaxCheckpointStore:
     def _raw_metadata(
         self, checkpointer: ocp.training.Checkpointer, step: int
     ) -> dict[str, JsonValue]:
-        restored = checkpointer.load_checkpointables(
-            step, abstract_checkpointables={METADATA_ITEM: None}
-        )
-        return _JSON_OBJECT.validate_python(restored[METADATA_ITEM], strict=True)
+        payload = _read_json_checkpointable(self.directory, checkpointer, step, METADATA_ITEM)
+        return _JSON_OBJECT.validate_python(payload, strict=True)
 
     def _recorded_dtypes(
         self, checkpointer: ocp.training.Checkpointer, step: int
@@ -464,10 +484,8 @@ class OrbaxCheckpointStore:
         """The ``dtypes`` item of ``step``; empty for a checkpoint written without one."""
         if not (self.directory / str(step) / DTYPES_ITEM).is_dir():
             return {}
-        restored = checkpointer.load_checkpointables(
-            step, abstract_checkpointables={DTYPES_ITEM: None}
-        )
-        return _RECORDED_DTYPES.validate_python(restored[DTYPES_ITEM], strict=True)
+        payload = _read_json_checkpointable(self.directory, checkpointer, step, DTYPES_ITEM)
+        return _RECORDED_DTYPES.validate_python(payload, strict=True)
 
     def save(  # noqa: DOC502  # admission errors are raised by save_async and wait_until_finished
         self,
