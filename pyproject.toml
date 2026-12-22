@@ -52,7 +52,7 @@ license = {file = "LICENSE"}
 name = "substrax"
 readme = "README.md"
 requires-python = ">=3.12"
-version = "0.1.49"
+version = "0.1.50"
 
 [project.entry-points."substrax.compute.backends"]
 local = "substrax.compute.local:LocalBackend"
@@ -435,6 +435,9 @@ convention = "google"
 
 [tool.ruff.lint.pylint]
 max-args = 8
+
+[tool.substrax.audit-lock.ignore]
+"CVE-2026-137940" = "pillow<=13.0.0 (ImageMath integer division/modulo hardware exception, GHSA-rr9w-vmjp-9cg9) has no fixed PyPI release yet (latest is 13.0.0). substrax never calls PIL.ImageMath. Remove once a fixed pillow release ships (audit-lock fails on stale ignores)."
 
 [tool.uv]
 # Ignore external packages uploaded within the last 7 days when resolving or upgrading locks.

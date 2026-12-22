@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.50] - 2026-12-21
+
 ### Changed
 
 - `substrax.checkpoint`: read finalized `metadata` and `dtypes` JSON sidecar files directly
@@ -1872,7 +1874,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.49...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.50...HEAD
+[0.1.50]: https://github.com/avitai/substrax/compare/v0.1.49...v0.1.50
 [0.1.49]: https://github.com/avitai/substrax/compare/v0.1.48...v0.1.49
 [0.1.48]: https://github.com/avitai/substrax/compare/v0.1.47...v0.1.48
 [0.1.47]: https://github.com/avitai/substrax/compare/v0.1.46...v0.1.47
