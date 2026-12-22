@@ -46,6 +46,12 @@ every step. Passing `remat=RematConfig(policy=..., checkpoint_name_tag=..., prev
 wraps each scan step with `jax.checkpoint` (and optional `jax.ad_checkpoint.checkpoint_name` carry
 tagging) for both `"lax"` and `"checkpointed"` lowerings.
 
+For stacks of homogeneous Flax NNX layers, `create_nnx_stack(factory, count, *, rngs)` builds a
+vectorized stack along axis `0` via `nnx.split_rngs` + `nnx.vmap`, and
+`scan_nnx_stack(layers, init_carry, step_fn, *, xs, const_args, static_args, length, remat)` runs
+a single `jax.jit`-cached scan reconstructing each layer with `nnx.merge(..., copy=True)` across
+both Graph Mode and Tree Mode (`graph=False`).
+
 ## Buffers
 
 `buffers` selects arrays in the carry that the body writes once per location, such as a
