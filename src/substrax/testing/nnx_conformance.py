@@ -19,7 +19,9 @@ through ``nnx.jit`` or ``nnx.vmap``, so each check reports it rather than failin
 
 - ``builds_under_transform``: ``nnx.eval_shape`` and ``nnx.jit`` can build the module, and the
   traced build matches the eager build's state paths, Variable types, shapes, dtypes, and values
-  (within ``DEPTH * eps * scale`` for inexact leaves and exact ``key_data`` for PRNG keys).
+  (exact ``jnp.array_equal`` where identical, and otherwise normwise ``<= 30 * u * max|expected|``
+  with ``u = unit_roundoff(dtype)`` and no ``1.0`` floor for inexact leaves, plus exact
+  ``key_data`` for PRNG keys).
 - ``state_structure``: a forward pass leaves the state's paths, types, shapes and dtypes, and
   the graph definition, as ``__init__`` built them. A parameter created on the first call is
   missing from an ``nnx.Optimizer`` built before it. A Variable holding a Python value (which
@@ -98,6 +100,7 @@ from substrax.testing._conformance_expectations import (
     CaseExpectations,
     ExpectedFailure,
 )
+from substrax.testing.accuracy import unit_roundoff
 from substrax.testing.gradients import as_float64, check_parameter_gradients
 from substrax.testing.traces import TraceCounter
 from substrax.typing import PyTree
@@ -105,6 +108,9 @@ from substrax.typing import PyTree
 
 DEPTH = 1e4
 """A bound on the roundings any output of a small test module passes through."""
+
+_BUILD_STATE_ULP_BOUND = 30.0
+"""Normwise unit-roundoff multiplier for eager-vs-XLA initializer fusion rounding."""
 
 STREAMS = STANDARD_STREAMS
 """The streams a case's module is built with: :data:`substrax.rng.STANDARD_STREAMS`."""
@@ -433,10 +439,13 @@ def _require_same_state_leaf(path_str: str, actual: PyTree, expected: PyTree) ->
             f"builds under nnx.jit: non-floating state at {path_str} differs from eager",
         )
         return
-    if expected.size == 0:
+    if expected.size == 0 or bool(jnp.array_equal(actual, expected)):
         return
-    scale = max(1.0, float(jnp.max(jnp.abs(expected))))
-    bound = DEPTH * float(jnp.finfo(expected.dtype).eps) * scale
+    # Exact bitwise equality holds for most CPU initializers; GPU XLA FMA fusion in
+    # truncated_normal/erfinv and transcendental tables introduces up to ~13.6 u * max|e|.
+    # Bound normwise without a 1.0 floor so small-scale wrong-key bugs fail at every scale.
+    scale = float(jnp.max(jnp.abs(expected)))
+    bound = _BUILD_STATE_ULP_BOUND * unit_roundoff(expected.dtype) * scale
     error = float(jnp.max(jnp.abs(actual - expected)))
     _require(
         error <= bound,

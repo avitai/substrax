@@ -623,12 +623,48 @@ class _MismatchedTracedInit(nnx.Module):
         return x @ self.weight[...]
 
 
+class _WrongKeySmallInit(nnx.Module):
+    """Constructor draws a small-scale ``std=1e-4`` leaf from a different key under tracing."""
+
+    def __init__(self, *, rngs: nnx.Rngs) -> None:
+        key = rngs.params()
+        use_key = jax.random.fold_in(key, 99) if isinstance(key, jax_core.Tracer) else key
+        self.weight = nnx.Param(1e-4 * jax.random.normal(use_key, (3, 4), dtype=jnp.float32))
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return x @ self.weight[...]
+
+
+class _ExactZeroMismatchInit(nnx.Module):
+    """Constructor leaves an exact-zero eager leaf nonzero under ``nnx.jit``."""
+
+    def __init__(self, *, rngs: nnx.Rngs) -> None:
+        key = rngs.params()
+        val = jnp.zeros((3, 4), dtype=jnp.float32)
+        self.weight = nnx.Param(val + 1e-6 if isinstance(key, jax_core.Tracer) else val)
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return x @ self.weight[...]
+
+
+class _CorrectSmallInit(nnx.Module):
+    """Constructor draws a small-scale ``std=1e-4`` leaf from the same key eagerly and traced."""
+
+    def __init__(self, *, rngs: nnx.Rngs) -> None:
+        self.weight = nnx.Param(1e-4 * jax.random.normal(rngs.params(), (3, 4), dtype=jnp.float32))
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return x @ self.weight[...]
+
+
 # Each broken module, the check it must fail, the claims its case makes, and the failure its defect
 # must produce: a module that fails the check for another reason does not test that clause.
 BROKEN = [
     ("builds_under_transform", _case(_ConcretizesInInit), "nnx.eval_shape refused"),
     ("builds_under_transform", _case(_PythonBoolVarInInit), "traced state structure differs"),
     ("builds_under_transform", _case(_MismatchedTracedInit), r"max \|difference\|"),
+    ("builds_under_transform", _case(_WrongKeySmallInit), r"max \|difference\|"),
+    ("builds_under_transform", _case(_ExactZeroMismatchInit), r"max \|difference\|"),
     ("state_structure", _case(LazyParam), "changed the state's structure"),
     ("state_structure", _case(CachesPythonHash), "changed the state's structure"),
     ("state_holds_arrays", _case(PythonValueInVariable), "Variables holding Python values"),
@@ -1136,4 +1172,5 @@ def test_builds_under_transform_accepts_linear_and_closures() -> None:
     linear_case = Case(build=lambda rngs: nnx.Linear(3, 4, rngs=rngs), inputs=_inputs)
     CHECKS["builds_under_transform"][0](linear_case)
     CHECKS["builds_under_transform"][0](_case(_ClosureHolder))
+    CHECKS["builds_under_transform"][0](_case(_CorrectSmallInit))
     CHECKS["builds_under_transform"][0](GOOD)
