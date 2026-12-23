@@ -27,6 +27,9 @@ and uses semantic versioning while the public API stabilizes.
   materialization with per-row XLA `frexp`-scaled pullback reductions via `jax.vjp` and
   `substrax.jacobians.chunks.map_in_chunks`, adding an optional keyword-only `batch_size`
   parameter to cap device-side block memory on large outputs (#165).
+- `substrax.devices.placement`: removed redundant private `_validate_memory_kind` helper and
+  validated `memory_kind` directly via an upfront replicated `NamedSharding` constructor in
+  `offload_to_memory_kind` (#166).
 
 ### Breaking
 

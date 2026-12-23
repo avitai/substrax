@@ -106,16 +106,24 @@ def test_offload_to_memory_kind_preserves_named_and_unsharded_leaves() -> None:
         assert pinned["sharded"].sharding.spec == PartitionSpec("data")
         assert pinned["sharded"].sharding.memory_kind == "pinned_host"
 
-    with pytest.raises(ValueError, match="memory_kind"):
-        offload_to_memory_kind(tree, mesh, memory_kind="")
-    with pytest.raises(ValueError, match="not supported"):
-        offload_to_memory_kind(tree, mesh, memory_kind="nonexistent_kind")
+
+@pytest.mark.parametrize("kind", ["", "nonexistent_kind"])
+@pytest.mark.parametrize("tree_kind", ["arrays", "no_arrays"])
+def test_offload_to_memory_kind_refuses_through_named_sharding(kind: str, tree_kind: str) -> None:
+    """Invalid memory kinds are rejected directly by JAX's NamedSharding constructor."""
+    devices = jax.devices()
+    mesh = jax.make_mesh((len(devices),), ("data",), axis_types=(AxisType.Auto,))
+    tree: dict[str, Any] = (
+        {"x": jnp.ones((2,), dtype=jnp.float32)} if tree_kind == "arrays" else {"meta": "ok"}
+    )
+    with pytest.raises(ValueError, match="Could not find memory addressable by device"):
+        offload_to_memory_kind(tree, mesh, memory_kind=kind)
 
 
-def test_supports_pinned_host_and_validate_memory_kind_handle_backend_and_multihost(
+def test_supports_pinned_host_handles_unavailable_or_empty_backend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """supports_pinned_host catches RuntimeError and offload_to_memory_kind checks local devices."""
+    """supports_pinned_host returns False when backend enumeration fails or is empty."""
     monkeypatch.setattr(
         "substrax.devices.placement.visible_devices",
         lambda: (_ for _ in ()).throw(RuntimeError("backend unavailable")),
@@ -124,26 +132,3 @@ def test_supports_pinned_host_and_validate_memory_kind_handle_backend_and_multih
 
     monkeypatch.setattr("substrax.devices.placement.visible_devices", list)
     assert supports_pinned_host() is False
-
-    class _RemoteDevice:
-        def addressable_memories(self) -> tuple[Any, ...]:
-            msg = "remote device should not be queried when local_devices is populated"
-            raise AssertionError(msg)
-
-    class _FakeMesh:
-        devices = np.array([_RemoteDevice()], dtype=object)
-        local_devices = (_DeviceWithoutPinnedHost(),)
-
-    # Validation inspects local_devices[0] before touching remote devices or placing arrays.
-    with pytest.raises(ValueError, match="pinned_host"):
-        offload_to_memory_kind(
-            {"x": jnp.ones((2,), dtype=jnp.float32)},
-            _FakeMesh(),  # type: ignore[arg-type]
-            memory_kind="pinned_host",
-        )
-    # Non-array pytree passes validation via local_devices[0] without touching remote devices.
-    assert offload_to_memory_kind(
-        {"meta": "ok"},
-        _FakeMesh(),  # type: ignore[arg-type]
-        memory_kind="device",
-    ) == {"meta": "ok"}

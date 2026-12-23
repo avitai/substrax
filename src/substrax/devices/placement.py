@@ -434,21 +434,6 @@ def supports_pinned_host(device: DeviceLike | None = None) -> bool:
     return any(getattr(mem, "kind", None) == "pinned_host" for mem in memories)
 
 
-def _validate_memory_kind(mesh: Mesh, memory_kind: str) -> None:
-    """Validate that ``memory_kind`` is supported by local devices in ``mesh``."""
-    if not memory_kind:
-        raise ValueError(f"memory_kind must be a non-empty string, got {memory_kind!r}")
-    local_devices = getattr(mesh, "local_devices", None)
-    sample_device = local_devices[0] if local_devices else mesh.devices.flat[0]
-    memories = getattr(sample_device, "addressable_memories", lambda: ())()
-    available = {getattr(mem, "kind", None) for mem in memories}
-    if available and memory_kind not in available:
-        raise ValueError(
-            f"memory_kind {memory_kind!r} is not supported on {sample_device}; "
-            f"available: {sorted(k for k in available if k is not None)}"
-        )
-
-
 def build_remat_offload_policy(
     *,
     mode: RematOffloadMode = "state",
@@ -499,7 +484,7 @@ def build_remat_offload_policy(
     )
 
 
-def offload_to_memory_kind[T](  # noqa: DOC502  # ValueError raised via _validate_memory_kind
+def offload_to_memory_kind[T](  # noqa: DOC502  # ValueError raised via NamedSharding
     tree: T,
     mesh: Mesh,
     *,
@@ -519,16 +504,17 @@ def offload_to_memory_kind[T](  # noqa: DOC502  # ValueError raised via _validat
     Raises:
         ValueError: If ``memory_kind`` is empty or unsupported by ``mesh`` devices.
     """
-    _validate_memory_kind(mesh, memory_kind)
+    replicated = NamedSharding(mesh, PartitionSpec(), memory_kind=memory_kind)
 
     def _move(leaf: object) -> object:
         if not isinstance(leaf, jax.Array):
             return leaf
         sharding = leaf.sharding
-        if isinstance(sharding, NamedSharding):
-            target = sharding.with_memory_kind(memory_kind)
-        else:
-            target = NamedSharding(mesh, PartitionSpec(), memory_kind=memory_kind)
+        target = (
+            sharding.with_memory_kind(memory_kind)
+            if isinstance(sharding, NamedSharding)
+            else replicated
+        )
         return jax.device_put(leaf, target)
 
     return jax.tree.map(_move, tree)
