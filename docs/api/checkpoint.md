@@ -53,8 +53,9 @@ written without the `dtypes` item is compared against Orbax V1's per-item `metad
 
 ## Write Rules and Format Checks
 
-Writes are strict: an existing step is refused unless `overwrite=True`, a step below the
-latest is refused, and a step Orbax declines raises. Every refusal is a
+Writes are strict: completed steps are immutable (writing an existing step is always refused
+before mutating storage; callers write a strictly newer step or explicitly call `delete(step)`
+first), a step below the latest is refused, and a step Orbax declines raises. Every refusal is a
 `CheckpointNotWrittenError` naming the step, the latest step, and the reason. Nothing is
 created before the first save, and `resolve_checkpoint_dir` picks a run's directory without
 creating it.

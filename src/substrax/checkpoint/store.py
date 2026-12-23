@@ -95,7 +95,6 @@ class CheckpointStore(Protocol):
         metrics: Mapping[str, float] | None = None,
         producer: Producer | None = None,
         extra: Mapping[str, JsonValue] | None = None,
-        overwrite: bool = False,
     ) -> Path:
         """Write ``items`` at ``step``, wait for completion, and return its directory."""
         ...
@@ -109,7 +108,6 @@ class CheckpointStore(Protocol):
         metrics: Mapping[str, float] | None = None,
         producer: Producer | None = None,
         extra: Mapping[str, JsonValue] | None = None,
-        overwrite: bool = False,
     ) -> Path:
         """Capture ``items`` at ``step`` and persist asynchronously in the background."""
         ...
@@ -431,32 +429,26 @@ class OrbaxCheckpointStore:
             raise CheckpointNotFoundError(step, self.directory)
         return self._open()
 
-    def _admit_write(self, step: int, *, overwrite: bool) -> int | None:
+    def _admit_write(self, step: int) -> int | None:
         """Check the write rules for ``step`` and return the latest step before the write.
 
-        An existing step is refused unless ``overwrite`` is set; a new step below the latest
-        is refused, since a store's steps only grow.
+        Completed steps are immutable: an existing step is always refused before mutating
+        storage, and a new step below the latest is refused because a store's steps only grow.
 
         Args:
             step: The step about to be written.
-            overwrite: Whether an existing step is replaced.
 
         Returns:
             The latest step the store held before the write, or ``None`` for an empty store.
 
         Raises:
-            CheckpointNotWrittenError: If ``step`` is written and ``overwrite`` is false, or
-                below the latest step.
+            CheckpointNotWrittenError: If ``step`` is already written or below the latest step.
         """
         steps = self._steps()
         latest = steps[-1] if steps else None
         if step in steps:
-            if not overwrite:
-                raise CheckpointNotWrittenError(step=step, latest_step=latest, reason="exists")
-            # Delete before save_checkpointables_async so Orbax V1's internal overwrite path
-            # does not re-enter its non-reentrant Context and drop the custom handler registry.
-            self._open().delete(step)
-        elif latest is not None and step < latest:
+            raise CheckpointNotWrittenError(step=step, latest_step=latest, reason="exists")
+        if latest is not None and step < latest:
             raise CheckpointNotWrittenError(step=step, latest_step=latest, reason="below_latest")
         return latest
 
@@ -496,7 +488,6 @@ class OrbaxCheckpointStore:
         metrics: Mapping[str, float] | None = None,
         producer: Producer | None = None,
         extra: Mapping[str, JsonValue] | None = None,
-        overwrite: bool = False,
     ) -> Path:
         """Write ``items`` at ``step`` and wait for completed native persistence.
 
@@ -508,7 +499,6 @@ class OrbaxCheckpointStore:
             metrics: Scalar metrics recorded for ``best_step`` and best preservation.
             producer: The library writing the checkpoint.
             extra: The caller's own JSON values, under keys that are not fields of the record.
-            overwrite: Replace an existing checkpoint at ``step`` instead of refusing.
 
         Returns:
             The checkpoint's directory, ``directory / str(step)``.
@@ -517,8 +507,8 @@ class OrbaxCheckpointStore:
             ValueError: If ``step`` is negative or a boolean, ``items`` is empty or names an
                 unknown item, ``extra`` is not valid JSON or shadows a reserved key, or the
                 ranking metric is non-finite.
-            CheckpointNotWrittenError: If ``step`` is already written and ``overwrite`` is
-                false, if it is below the latest step, or if Orbax declines the write.
+            CheckpointNotWrittenError: If ``step`` is already written, if it is below the latest
+                step, or if Orbax declines the write.
         """
         path = self.save_async(
             step,
@@ -527,7 +517,6 @@ class OrbaxCheckpointStore:
             metrics=metrics,
             producer=producer,
             extra=extra,
-            overwrite=overwrite,
         )
         self.wait_until_finished()
         logger.info("Saved checkpoint step %s with items %s", step, tuple(items))
@@ -542,7 +531,6 @@ class OrbaxCheckpointStore:
         metrics: Mapping[str, float] | None = None,
         producer: Producer | None = None,
         extra: Mapping[str, JsonValue] | None = None,
-        overwrite: bool = False,
     ) -> Path:
         """Capture ``items`` natively, then persist in Orbax V1's background worker.
 
@@ -558,7 +546,6 @@ class OrbaxCheckpointStore:
             metrics: Scalar metrics recorded for ``best_step`` and best preservation.
             producer: The library writing the checkpoint.
             extra: Caller-owned JSON metadata.
-            overwrite: Replace an existing step instead of refusing it.
 
         Returns:
             The submitted checkpoint's directory. Completion must be observed before use.
@@ -590,7 +577,7 @@ class OrbaxCheckpointStore:
             METADATA_ITEM: metadata.to_dict(),
             DTYPES_ITEM: dtypes,
         }
-        latest = self._admit_write(step, overwrite=overwrite)
+        latest = self._admit_write(step)
         checkpointer = self._open()
         response = checkpointer.save_checkpointables_async(
             step,

@@ -15,7 +15,7 @@ class CheckpointNotWrittenError(RuntimeError):
 
     The error carries ``step``, the step the caller asked to write; ``latest_step``, the
     newest step the store held at the time (``None`` for an empty store); and ``reason``:
-    ``"exists"`` when the step is already written and ``overwrite`` was not given,
+    ``"exists"`` when the step is already written (completed steps are immutable),
     ``"below_latest"`` when the step is older than the newest one (a store's steps only
     grow), ``"rejected"`` when Orbax declined the write.
     """
@@ -26,7 +26,9 @@ class CheckpointNotWrittenError(RuntimeError):
         self.latest_step = latest_step
         self.reason = reason
         detail = {
-            "exists": "it is already written; pass overwrite=True to replace it",
+            "exists": (
+                "completed steps are immutable; write a newer step or call delete(step) first"
+            ),
             "below_latest": f"it is below the latest step {latest_step}",
             "rejected": "the Orbax checkpointer declined the write",
         }[reason]
