@@ -243,9 +243,11 @@ never masks a small-scale leaf, and an all-zero reference leaf beside non-zero l
 differentiable closed-form reference expression over multiple floating-point inputs,
 `mixed_condition_number` computes Gohberg and Koltracht's (1993) mixed condition number
 `max(1, ‖|J_l(x)| |x|‖_∞ / ‖f_l(x)‖_∞)` per output leaf, returning a `float` for a single-array
-return or a matching pytree of `float` values for a container pytree, evaluated through a dense
-`(y.size, x.size)` `float64` Jacobian via `jax.jacrev` in scoped `float64` across every input leaf
-so disparate input and output-leaf scales do not inflate or dilute the bound.
+return or a matching pytree of `float` values for a container pytree, reducing each row of the
+`float64` pullback in XLA via `jax.vjp` and `map_in_chunks(..., batch_size=batch_size)` in scoped
+`float64` across every input leaf without materializing the dense Jacobian on the host (pass
+`batch_size` to cap device-side row-block memory on larger problems) so disparate input and
+output-leaf scales do not inflate or dilute the bound.
 Pass the reference formula rather than the implementation under test so a wrong derivative cannot
 widen its own threshold, and note that this `κ` conditions the mathematical map rather than internal
 evaluation cancellation. Both ratios are compared with `THRESHOLD`,
