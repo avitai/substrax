@@ -700,6 +700,32 @@ def test_frexp_matches_numpy_exhaustive_16bit_and_subnormal_binades() -> None:
         g_norm = jax.grad(lambda z: jnp.sum(frexp(z)[0]))(x_norm)
         np.testing.assert_array_equal(np.asarray(g_norm), np.ldexp(np.ones(4), -np.asarray(e_s)))
 
+        # Signalling NaN bit patterns are returned unchanged with exponent 0 (unlike np.frexp,
+        # which quiets them).
+        snan64_bits = np.array([0x7FF0_0000_0000_0123], dtype=np.uint64)
+        snan64 = jnp.asarray(snan64_bits.view(np.float64), dtype=jnp.float64)
+        m_s64, e_s64 = frexp(snan64)
+        np.testing.assert_array_equal(np.asarray(m_s64).view(np.uint64), snan64_bits)
+        assert int(e_s64[0]) == 0
+
+    snan32_bits = np.array([0x7F80_0123], dtype=np.uint32)
+    snan32 = jnp.asarray(snan32_bits.view(np.float32), dtype=jnp.float32)
+    m_s32, e_s32 = frexp(snan32)
+    np.testing.assert_array_equal(np.asarray(m_s32).view(np.uint32), snan32_bits)
+    assert int(e_s32[0]) == 0
+
+    # Eager dispatch budget matches a single compiled call (jax.jit(inline=True)).
+    jax_keys = by_package("jax")
+    vec = jnp.array([3.0, 4.0, 0.0, -5.0], dtype=jnp.float32)
+    scalar = jnp.asarray(4.0, dtype=jnp.float32)
+    jnp.sqrt(scalar)
+    frexp(vec)
+    with counted_calls(jax_keys) as ref_counted:
+        jnp.sqrt(scalar)
+    with counted_calls(jax_keys) as frexp_counted:
+        frexp(vec)
+    assert sum(frexp_counted.values()) <= sum(ref_counted.values()) + 4
+
     # Type guards reject bool and complex inputs.
     with pytest.raises(TypeError, match="frexp requires real"):
         frexp(True)

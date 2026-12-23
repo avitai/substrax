@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from fractions import Fraction
 
 import chex
 import jax
@@ -856,43 +857,61 @@ report({"rise_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base})
 
 def test_mixed_condition_number_preserves_subnormal_sensitivity() -> None:
     """Subnormal inputs and subnormal Jacobian entries retain full sensitivity."""
+    u = unit_roundoff(np.float64)
+    # Higham (2002, Lemma 3.1) gamma_n = n*u / (1 - n*u) for scaled dot reduction + ratio.
+    rel_2 = 2.0 * (3.0 * u / (1.0 - 3.0 * u)) + 4.0 * u
+    rel_4 = 2.0 * (5.0 * u / (1.0 - 5.0 * u)) + 4.0 * u
+
+    def _sub_x_fn(x: jax.Array) -> jax.Array:
+        return 1.0e300 * x[0] - 1.0e-10 * x[1]
+
+    def _sub_j_fn(x: jax.Array) -> jax.Array:
+        return 1.0e-310 * x[0] - 0.5e-10 * x[1]
+
+    sub_x_in = np.array([1.0e-310, 0.5], dtype=np.float64)
+    sub_j_in = np.array([1.0e300, 1.0], dtype=np.float64)
+    sub_vec = np.array([3.0e-310, 5.0e-320, 2.0e-308, 1.0], dtype=np.float64)
+
+    num_sub_x = Fraction(1.0e300) * Fraction(1.0e-310) + Fraction(1.0e-10) * Fraction(0.5)
+    num_sub_j = Fraction(1.0e-310) * Fraction(1.0e300) + Fraction(0.5e-10) * Fraction(1.0)
+    sub_sum_exact = Fraction(1.0e305) * (
+        Fraction(3.0e-310) + Fraction(5.0e-320) + Fraction(2.0e-308)
+    )
+    half_scaled = 0.5 * float(sub_sum_exact)
+
+    def _multi_sub_fn(x: jax.Array) -> jax.Array:
+        return jax.numpy.sum(x[:3]) * 1.0e305 - half_scaled * x[3]
+
+    def _add_sub_fn(x: jax.Array) -> jax.Array:
+        return jax.numpy.sum(x[:3]) * 1.0e305 + x[3]
+
+    with jax.enable_x64(True):
+        f_sub_x = abs(float(_sub_x_fn(jax.numpy.asarray(sub_x_in, dtype=jax.numpy.float64))))
+        f_sub_j = abs(float(_sub_j_fn(jax.numpy.asarray(sub_j_in, dtype=jax.numpy.float64))))
+        f_multi = abs(float(_multi_sub_fn(jax.numpy.asarray(sub_vec, dtype=jax.numpy.float64))))
+        f_add = abs(float(_add_sub_fn(jax.numpy.asarray(sub_vec, dtype=jax.numpy.float64))))
+
+    ref_sub_x = float(num_sub_x / Fraction(f_sub_x))
+    ref_sub_j = float(num_sub_j / Fraction(f_sub_j))
+    ref_multi = float((sub_sum_exact + Fraction(half_scaled)) / Fraction(f_multi))
+    ref_add = float((sub_sum_exact + Fraction(1.0)) / Fraction(f_add))
+
     for batch_size in (None, 1):
-        # Subnormal x[0] = 1e-310 with normal J[0] = 1e300 -> exact |J||x| / |f| = 3.0.
-        k_subnormal_x = mixed_condition_number(
-            lambda x: 1.0e300 * x[0] - 1.0e-10 * x[1],
-            np.array([1.0e-310, 0.5], dtype=np.float64),
-            batch_size=batch_size,
-        )
-        assert math.isclose(k_subnormal_x, 3.0, rel_tol=1e-12)
+        # Subnormal x[0] = 1e-310 with normal J[0] = 1e300.
+        k_subnormal_x = mixed_condition_number(_sub_x_fn, sub_x_in, batch_size=batch_size)
+        assert abs(k_subnormal_x - ref_sub_x) <= rel_2 * ref_sub_x
 
-        # Subnormal J[0] = 1e-310 with normal x[0] = 1e300 -> exact |J||x| / |f| = 3.0.
-        k_subnormal_j = mixed_condition_number(
-            lambda x: 1.0e-310 * x[0] - 0.5e-10 * x[1],
-            np.array([1.0e300, 1.0], dtype=np.float64),
-            batch_size=batch_size,
-        )
-        assert math.isclose(k_subnormal_j, 3.0, rel_tol=1e-12)
+        # Subnormal J[0] = 1e-310 with normal x[0] = 1e300.
+        k_subnormal_j = mixed_condition_number(_sub_j_fn, sub_j_in, batch_size=batch_size)
+        assert abs(k_subnormal_j - ref_sub_j) <= rel_2 * ref_sub_j
 
-        # Multiple subnormal inputs across decades (1e-320 .. 2e-308) with |f(x)| = c
-        # under both FTZ (CPU) and gradual underflow (GPU) -> exact |J||x| / |f| = 3.0.
-        sub_vec = np.array([3.0e-310, 5.0e-320, 2.0e-308, 1.0], dtype=np.float64)
-        half_scaled = 0.5 * (1.0e305 * (3.0e-310 + 5.0e-320 + 2.0e-308))
-        k_multi_sub = mixed_condition_number(
-            lambda x, c=half_scaled: jax.numpy.sum(x[:3]) * 1.0e305 - c * x[3],
-            sub_vec,
-            batch_size=batch_size,
-        )
-        assert math.isclose(k_multi_sub, 3.0, rel_tol=1e-12)
+        # Multiple subnormal inputs across decades (1e-320 .. 2e-308).
+        k_multi_sub = mixed_condition_number(_multi_sub_fn, sub_vec, batch_size=batch_size)
+        assert abs(k_multi_sub - ref_multi) <= rel_4 * ref_multi
 
-        # Additive form matches exact |J||x| / |f(x)| for the active backend's FTZ mode
-        # (1.002030000000005 on CPU FTZ; 1.0 on gradual-underflow backends).
-        def _add_sub(x: jax.Array) -> jax.Array:
-            return jax.numpy.sum(x[:3]) * 1.0e305 + x[3]
-
-        k_add = mixed_condition_number(_add_sub, sub_vec, batch_size=batch_size)
-        with jax.enable_x64(True):
-            f_val = abs(float(_add_sub(jax.numpy.asarray(sub_vec, dtype=jax.numpy.float64))))
-        expected_add = (1.0e305 * (3.0e-310 + 5.0e-320 + 2.0e-308) + 1.0) / f_val
-        assert math.isclose(k_add, expected_add, rel_tol=1e-12)
+        # Additive form (1.002030000000005 on CPU FTZ; 1.0 on gradual-underflow backends).
+        k_add = mixed_condition_number(_add_sub_fn, sub_vec, batch_size=batch_size)
+        assert abs(k_add - ref_add) <= rel_4 * ref_add
         if jax.default_backend() == "cpu":
-            assert math.isclose(k_add, 1.002030000000005, rel_tol=1e-12)
+            ref_cpu = float(sub_sum_exact + Fraction(1.0))
+            assert abs(k_add - ref_cpu) <= rel_4 * ref_cpu

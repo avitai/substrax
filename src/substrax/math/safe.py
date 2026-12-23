@@ -280,16 +280,24 @@ def _frexp_jvp(
 _frexp_core.defjvp(_frexp_jvp)
 
 
+@jax.jit(inline=True)
+def _frexp_impl(raw: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Compiled wrapper around :func:`_frexp_core` for single-dispatch eager execution."""
+    return _frexp_core(_as_floating(raw))
+
+
 def frexp(x: ArrayLike) -> tuple[jax.Array, jax.Array]:
     """Decompose ``x`` into ``(mantissa, exponent)`` with exact subnormal handling on every backend.
 
     Unlike :func:`jax.numpy.frexp`, which flushes subnormal inputs to signed zero before
     extracting the exponent, this implementation normalizes subnormal bit patterns in unsigned
     integer space via ``bitcast_convert_type`` and ``jax.lax.clz`` (IEEE-754 ``logB`` / Julia
-    Base ``frexp`` / Triton ``frexp``), matching :func:`numpy.frexp` bit-for-bit across
-    ``float16``, ``bfloat16``, ``float32``, and ``float64`` (including subnormals, signed zeros,
-    infinities, and ``NaN`` payloads) under eager execution, ``jax.jit``, ``jax.vmap``, and
-    forward/reverse differentiation.
+    Base ``frexp`` / Triton ``frexp``), matching :func:`numpy.frexp` bit-for-bit on all finite
+    values (including subnormals and signed zeros) and infinities across ``float16``,
+    ``bfloat16``, ``float32``, and ``float64`` under eager execution, ``jax.jit``, ``jax.vmap``,
+    and forward/reverse differentiation. Any ``NaN`` input (including a signalling ``NaN`` such as
+    ``0x7ff0000000000123``) is returned unchanged in bit space with exponent ``0`` (whereas
+    :func:`numpy.frexp` quiets signalling ``NaN`` bit patterns).
 
     Args:
         x: Real floating-point or integer array or scalar (integers promote to canonical float).
@@ -305,9 +313,9 @@ def frexp(x: ArrayLike) -> tuple[jax.Array, jax.Array]:
     if isinstance(x, bool):
         raise TypeError("frexp requires real floating or integer inputs, got bool")
     raw = x if isinstance(x, jax.Array) else jnp.asarray(x)
-    if raw.dtype == jnp.bool_ or jnp.issubdtype(raw.dtype, jnp.complexfloating):
+    if raw.dtype.kind in {"b", "c"}:
         raise TypeError(f"frexp requires real floating or integer inputs, got {raw.dtype}")
-    return _frexp_core(_as_floating(raw))
+    return _frexp_impl(raw)
 
 
 def scaled_norm(
