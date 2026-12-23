@@ -12,6 +12,7 @@ from flax import nnx
 
 from substrax.math import (
     floor_at,
+    frexp,
     pow2_divisor,
     safe_arccos,
     safe_arcsin,
@@ -601,3 +602,106 @@ def test_safe_root_square_root_matches_jnp_sqrt_dispatch_budget() -> None:
         safe_root(scalar)
 
     assert sum(safe_counted.values()) <= sum(sqrt_counted.values()) + 2
+
+
+def _assert_frexp_matches_numpy(values_np: np.ndarray, jax_dtype: jax.typing.DTypeLike) -> None:
+    """Assert ``substrax.math.frexp`` matches ``np.frexp`` bit-for-bit across eager/jit/vmap."""
+    dt = jnp.dtype(jax_dtype)
+    uint_dt = {
+        "float16": np.uint16,
+        "bfloat16": np.uint16,
+        "float32": np.uint32,
+        "float64": np.uint64,
+    }[dt.name]
+    x_jax = jnp.asarray(values_np, dtype=dt)
+    if dt == jnp.bfloat16:
+        # NumPy has no native bfloat16 frexp; widen to float32 where every bf16 value is exact.
+        with np.errstate(invalid="ignore"):
+            ref_m32, ref_e = np.frexp(np.asarray(x_jax.astype(jnp.float32), dtype=np.float32))
+        ref_m_bits = np.asarray(jnp.asarray(ref_m32, dtype=jnp.bfloat16)).view(np.uint16)
+    else:
+        with np.errstate(invalid="ignore"):
+            ref_m, ref_e = np.frexp(values_np)
+        ref_m_bits = np.asarray(ref_m, dtype=values_np.dtype).view(uint_dt)
+    for mode_fn in (frexp, jax.jit(frexp), jax.jit(jax.vmap(frexp))):
+        got_m, got_e = mode_fn(x_jax)
+        assert got_m.dtype == dt
+        assert got_e.dtype == jnp.int32
+        got_m_bits = np.asarray(got_m).view(uint_dt)
+        got_e_np = np.asarray(got_e, dtype=np.int32)
+        is_nan = np.isnan(np.asarray(x_jax.astype(jnp.float32)))
+        np.testing.assert_array_equal(got_m_bits[~is_nan], ref_m_bits[~is_nan])
+        np.testing.assert_array_equal(np.isnan(np.asarray(got_m.astype(jnp.float32))), is_nan)
+        np.testing.assert_array_equal(got_e_np, ref_e.astype(np.int32))
+
+
+def test_frexp_matches_numpy_exhaustive_16bit_and_subnormal_binades() -> None:
+    """``substrax.math.frexp`` matches ``np.frexp`` bit-for-bit including all subnormals."""
+    # Exhaustive check over every float16 and bfloat16 16-bit pattern (65,536 values each).
+    all_u16 = np.arange(65536, dtype=np.uint16)
+    _assert_frexp_matches_numpy(all_u16.view(np.float16), jnp.float16)
+    bf16_vals = jax.lax.bitcast_convert_type(jnp.asarray(all_u16), jnp.bfloat16)
+    _assert_frexp_matches_numpy(np.asarray(bf16_vals), jnp.bfloat16)
+
+    # Subnormal binades, normal boundaries, zeros, infinities, and NaN in float32 & float64.
+    rng = np.random.default_rng(42)
+    f32_sub_bits = np.concatenate(
+        [
+            np.arange(1, 256, dtype=np.uint32),
+            np.array([1 << k for k in range(23)], dtype=np.uint32),
+            np.array([((1 << k) - 1) for k in range(1, 24)], dtype=np.uint32),
+            rng.integers(1, 1 << 23, size=4096, dtype=np.uint32),
+        ]
+    )
+    f32_patterns = np.concatenate(
+        [
+            f32_sub_bits,
+            f32_sub_bits | np.uint32(0x8000_0000),
+            rng.integers(0, 1 << 32, size=1_000_000, dtype=np.uint32),
+            np.array([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan], dtype=np.float32).view(
+                np.uint32
+            ),
+        ]
+    ).view(np.float32)
+    _assert_frexp_matches_numpy(f32_patterns, jnp.float32)
+
+    with jax.enable_x64(True):
+        f64_sub_bits = np.concatenate(
+            [
+                np.arange(1, 256, dtype=np.uint64),
+                np.array([1 << k for k in range(52)], dtype=np.uint64),
+                np.array([((1 << k) - 1) for k in range(1, 53)], dtype=np.uint64),
+                rng.integers(1, 1 << 52, size=4096, dtype=np.uint64),
+            ]
+        )
+        f64_patterns = np.concatenate(
+            [
+                f64_sub_bits,
+                f64_sub_bits | np.uint64(1 << 63),
+                rng.integers(0, np.iinfo(np.uint64).max, size=1_000_000, dtype=np.uint64),
+                np.array(
+                    [0.0, -0.0, 1.0, -1.0, 1e-310, 3e-310, 5e-320, 2e-308, np.inf, -np.inf, np.nan],
+                    dtype=np.float64,
+                ).view(np.uint64),
+            ]
+        ).view(np.float64)
+        _assert_frexp_matches_numpy(f64_patterns, jnp.float64)
+
+        # JVP and reverse-mode gradient match jnp.frexp on normal inputs and stay exact.
+        x_norm = jnp.array([0.5, 1.5, -3.25, 1024.0], dtype=jnp.float64)
+        v_norm = jnp.array([1.0, -0.5, 2.0, 0.25], dtype=jnp.float64)
+        (m_s, e_s), (dm_s, _) = jax.jvp(frexp, (x_norm,), (v_norm,))
+        (m_j, e_j), (dm_j, _) = jax.jvp(jnp.frexp, (x_norm,), (v_norm,))
+        np.testing.assert_array_equal(np.asarray(m_s), np.asarray(m_j))
+        np.testing.assert_array_equal(np.asarray(e_s), np.asarray(e_j))
+        np.testing.assert_array_equal(np.asarray(dm_s), np.asarray(dm_j))
+
+        # Reverse-mode grad on normal inputs matches 2**(-e).
+        g_norm = jax.grad(lambda z: jnp.sum(frexp(z)[0]))(x_norm)
+        np.testing.assert_array_equal(np.asarray(g_norm), np.ldexp(np.ones(4), -np.asarray(e_s)))
+
+    # Type guards reject bool and complex inputs.
+    with pytest.raises(TypeError, match="frexp requires real"):
+        frexp(True)
+    with pytest.raises(TypeError, match="frexp requires real"):
+        frexp(jnp.asarray(1.0 + 2.0j, dtype=jnp.complex64))
