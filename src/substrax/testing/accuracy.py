@@ -42,6 +42,7 @@ import numpy as np
 from jax.flatten_util import ravel_pytree
 from numpy.typing import DTypeLike
 
+from substrax.jacobians.chunks import check_batch_size, map_in_chunks
 from substrax.typing import PyTree
 
 
@@ -373,25 +374,23 @@ def _validate_float64_outputs(out_eager: PyTree) -> tuple[list[np.ndarray], obje
     return host_leaves, out_treedef
 
 
-def _leaf_mixed_kappas(
+def _leaf_mixed_kappas_from_rows(
     out_leaves: list[np.ndarray],
-    jac_np: np.ndarray,
-    x_abs: np.ndarray,
+    row_has_nonzero: np.ndarray,
+    row_mant: np.ndarray,
+    row_exp: np.ndarray,
 ) -> list[float]:
-    """Slice ``jac_np`` by output leaf and compute ``max(1, ‖|J_l| |x|‖_∞ / ‖f_l‖_∞)`` per leaf."""
-    x_mant, x_exp = np.frexp(x_abs)
-    x_exp64 = x_exp.astype(np.int64)
+    """Combine per-row ``(mantissa, exponent)`` sums into per-leaf mixed condition numbers."""
     kappas: list[float] = []
     offset = 0
     for leaf in out_leaves:
         end = offset + leaf.size
-        abs_jac = np.abs(jac_np[offset:end, :])
+        nz = row_has_nonzero[offset:end]
+        mant_slice = row_mant[offset:end]
+        exp_slice = row_exp[offset:end]
         offset = end
         y_norm = float(np.max(np.abs(leaf)))
-        j_mant, j_exp = np.frexp(abs_jac)
-        term_mant = j_mant * x_mant[None, :]
-        nonzero = term_mant > 0.0
-        if not bool(np.any(nonzero)):
+        if not bool(np.any(nz)):
             kappas.append(1.0)
             continue
         if y_norm == 0.0:
@@ -399,11 +398,10 @@ def _leaf_mixed_kappas(
                 "the mixed condition number is infinite at a zero output leaf with non-zero "
                 "input sensitivity; bound the absolute error on that leaf instead"
             )
-        term_exp = j_exp.astype(np.int64) + x_exp64[None, :]
-        max_exp = int(np.max(term_exp[nonzero]))
-        shifts = np.clip(term_exp - max_exp, -1075, 0).astype(np.int32)
-        scaled_terms = np.where(nonzero, np.ldexp(term_mant, shifts), 0.0)
-        prod_mant = float(np.max(np.sum(scaled_terms, axis=1)))
+        norm_m, norm_e = np.frexp(mant_slice[nz])
+        total_exp = exp_slice[nz].astype(np.int64) + norm_e.astype(np.int64)
+        max_exp = int(np.max(total_exp))
+        prod_mant = float(np.max(norm_m[total_exp == max_exp]))
         mant_y, exp_y = math.frexp(y_norm)
         try:
             ratio = math.ldexp(prod_mant / mant_y, max_exp - exp_y)
@@ -417,6 +415,7 @@ def _leaf_mixed_kappas(
 def mixed_condition_number(
     fn: Callable[..., jax.Array | np.ndarray],
     *inputs: PyTree,
+    batch_size: int | None = None,
 ) -> float: ...  # pragma: no cover
 
 
@@ -424,12 +423,14 @@ def mixed_condition_number(
 def mixed_condition_number(
     fn: Callable[..., PyTree],
     *inputs: PyTree,
+    batch_size: int | None = None,
 ) -> PyTree: ...  # pragma: no cover
 
 
 def mixed_condition_number(  # noqa: DOC503  # TypeError raised by _validate_float64_outputs
     fn: Callable[..., PyTree],
     *inputs: PyTree,
+    batch_size: int | None = None,
 ) -> float | PyTree:
     """Return ``max(1, ‖|J_l(x)| |x|‖_∞ / ‖f_l(x)‖_∞)`` per output leaf in ``float64``.
 
@@ -448,15 +449,18 @@ def mixed_condition_number(  # noqa: DOC503  # TypeError raised by _validate_flo
     formula as well as a wrong one.
 
     Differentiates across every leaf of ``inputs`` inside a scoped ``jax.enable_x64(True)``
-    context using :func:`jax.jacrev` (refusing reverse-mode dead-branch ``NaN`` Jacobians
-    consistently regardless of output dimension, and refusing functions that downcast outputs below
-    ``float64``), materializing a dense ``(y.size, x.size)`` ``float64`` Jacobian on the host for
-    test-sized problems.
+    context using :func:`jax.vjp` and :func:`~substrax.jacobians.chunks.map_in_chunks` (refusing
+    reverse-mode dead-branch ``NaN`` Jacobians consistently regardless of output dimension, and
+    refusing functions that downcast outputs below ``float64``), reducing each row's
+    overflow-safe ``frexp``-scaled ``∑_j |J_ij| |x_j|`` inside XLA without materializing the dense
+    Jacobian on the host.
 
     Args:
         fn: Differentiable ``float64``-preserving reference map taking ``*inputs`` and returning a
             pytree of floating-point arrays.
         *inputs: One or more input pytrees at which to evaluate ``fn`` and its Jacobian.
+        batch_size: Optional chunk size of output rows evaluated per ``jax.lax.map`` step to cap
+            device memory on large outputs; ``None`` maps all rows in a single ``jax.vmap``.
 
     Returns:
         A ``float`` (for a single-array return) or a matching pytree of ``float`` mixed condition
@@ -465,12 +469,15 @@ def mixed_condition_number(  # noqa: DOC503  # TypeError raised by _validate_flo
         ``‖|J_l(x)| |x|‖_∞`` is zero).
 
     Raises:
-        ValueError: If no inputs are given, any input or output pytree or leaf is empty, any input,
-            value, or Jacobian entry is not finite, every output leaf of ``fn(*inputs)`` is zero, or
-            an output leaf is zero with ``‖|J_l(x)| |x|‖_∞ > 0`` (infinite relative condition).
-        TypeError: If any input or output leaf is not floating-point, or if ``fn`` downcasts an
-            output leaf below ``float64`` under ``jax.enable_x64(True)``.
+        ValueError: If no inputs are given, ``batch_size`` is less than 1, any input or output
+            pytree or leaf is empty, any input, value, or Jacobian entry is not finite, every
+            output leaf of ``fn(*inputs)`` is zero, or an output leaf is zero with
+            ``‖|J_l(x)| |x|‖_∞ > 0`` (infinite relative condition).
+        TypeError: If ``batch_size`` is a ``bool`` or not an integer, if any input or output leaf
+            is not floating-point, or if ``fn`` downcasts an output leaf below ``float64`` under
+            ``jax.enable_x64(True)``.
     """
+    batch_size = check_batch_size(batch_size)
     with jax.enable_x64(True):
         x_flat, unpack = _ravel_float64_inputs(inputs)
         x_np = np.asarray(x_flat, dtype=np.float64)
@@ -484,13 +491,41 @@ def mixed_condition_number(  # noqa: DOC503  # TypeError raised by _validate_flo
             return flat_out
 
         y_size = sum(leaf.size for leaf in out_leaves)
-        jac_np = np.asarray(jax.jacrev(flat_fn)(x_flat), dtype=np.float64).reshape(
-            y_size, x_flat.size
-        )
-        if not np.all(np.isfinite(jac_np)):
-            raise ValueError("the mixed condition number requires a finite Jacobian")
 
-    kappas = _leaf_mixed_kappas(out_leaves, jac_np, np.abs(x_np))
+        def _reduce_rows(
+            x_vec: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            _, pullback = jax.vjp(flat_fn, x_vec)
+            x_mant, x_exp = jnp.frexp(jnp.abs(x_vec))
+            zero_f = jnp.asarray(0.0, dtype=jnp.float64)
+            min_exp = jnp.asarray(-10000, dtype=x_exp.dtype)
+            lo_shift = jnp.asarray(-1075, dtype=x_exp.dtype)
+            hi_shift = jnp.asarray(0, dtype=x_exp.dtype)
+
+            def row_terms(index: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+                (row,) = pullback(jax.nn.one_hot(index, y_size, dtype=jnp.float64))
+                row_finite = jnp.all(jnp.isfinite(row))
+                abs_row = jnp.where(row_finite, jnp.abs(row), zero_f)
+                j_mant, j_exp = jnp.frexp(abs_row)
+                term_mant = j_mant * x_mant
+                nonzero = term_mant > zero_f
+                term_exp = j_exp + x_exp
+                max_exp = jnp.max(jnp.where(nonzero, term_exp, min_exp))
+                shifts = jnp.clip(term_exp - max_exp, lo_shift, hi_shift)
+                scaled = jnp.where(nonzero, jnp.ldexp(term_mant, shifts), zero_f)
+                return row_finite, jnp.any(nonzero), jnp.sum(scaled), max_exp
+
+            return map_in_chunks(row_terms, jnp.arange(y_size), batch_size)
+
+        row_finite_d, row_nonzero_d, row_mant_d, row_exp_d = jax.jit(_reduce_rows)(x_flat)
+        row_finite_np = np.asarray(row_finite_d, dtype=np.bool_)
+        if not bool(np.all(row_finite_np)):
+            raise ValueError("the mixed condition number requires a finite Jacobian")
+        row_nonzero_np = np.asarray(row_nonzero_d, dtype=np.bool_)
+        row_mant_np = np.asarray(row_mant_d, dtype=np.float64)
+        row_exp_np = np.asarray(row_exp_d, dtype=np.int64)
+
+    kappas = _leaf_mixed_kappas_from_rows(out_leaves, row_nonzero_np, row_mant_np, row_exp_np)
     return jax.tree.unflatten(out_treedef, kappas)
 
 

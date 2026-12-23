@@ -15,6 +15,7 @@ import jax
 import numpy as np
 import pytest
 
+from substrax.testing import run_python
 from substrax.testing.accuracy import (
     assert_backward_error,
     assert_forward_error,
@@ -25,6 +26,7 @@ from substrax.testing.accuracy import (
     THRESHOLD,
     unit_roundoff,
 )
+from substrax.testing.compiles import expect_compiles
 
 
 def _well_posed_system(size: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
@@ -782,3 +784,71 @@ def test_partial_zero_leaves_follow_dget04_and_all_zero_trees_are_refused() -> N
             np.array([1.0e200], dtype=np.float64),
             np.array([1.0e200], dtype=np.float64),
         )
+
+
+def test_mixed_condition_number_row_blocks_match_dense() -> None:
+    """Chunked row reduction matches dense kappa within the derived sum rounding bound."""
+    rng = np.random.default_rng(0)
+    xs = [rng.standard_normal((8, 72)) for _ in range(3)]
+
+    def soup(a: jax.Array, b: jax.Array, c: jax.Array) -> jax.Array:
+        return 0.2 * a + 0.5 * b + 0.3 * c
+
+    u = unit_roundoff(np.float64)
+    n = 3 * 8 * 72
+    bound = 2.0 * ((1.0 + u) ** (n + 1) - 1.0)
+    dense = mixed_condition_number(soup, *xs)
+    for batch_size in (1, 7, 64, None):
+        kappa = mixed_condition_number(soup, *xs, batch_size=batch_size)
+        assert abs(kappa - dense) <= bound * dense
+
+    # Also verify multi-leaf pytree output, disparate scales, and single-compile guarantee.
+    def multi_leaf(w: jax.Array, b: jax.Array) -> dict[str, jax.Array]:
+        return {"scaled": 3.0 * w + b, "zero": jax.numpy.zeros_like(b)}
+
+    w_in = rng.standard_normal(11)
+    b_in = rng.standard_normal(11)
+    ref_tree = mixed_condition_number(multi_leaf, w_in, b_in)
+    chunk_tree = mixed_condition_number(multi_leaf, w_in, b_in, batch_size=7)
+    assert isinstance(ref_tree, dict)
+    assert isinstance(chunk_tree, dict)
+    u_tree_bound = 2.0 * ((1.0 + u) ** (22 + 1) - 1.0)
+    assert abs(chunk_tree["scaled"] - ref_tree["scaled"]) <= u_tree_bound * ref_tree["scaled"]
+    assert chunk_tree["zero"] == 1.0
+
+    # Refusal cases still fire under chunked batch_size=7.
+    with pytest.raises(ValueError, match="finite Jacobian"):
+        mixed_condition_number(
+            lambda x: 1.0 + jax.numpy.sqrt(x),
+            np.array([0.0, 1.0]),
+            batch_size=7,
+        )
+    with pytest.raises(ValueError, match="batch_size"):
+        mixed_condition_number(soup, *xs, batch_size=0)
+    with pytest.raises(TypeError, match="batch_size"):
+        mixed_condition_number(soup, *xs, batch_size=True)  # type: ignore[arg-type]
+
+    # Single jitted program per call (warm the jit-internal helpers on another call first?
+    # mixed_condition_number defines row_terms per call, so each call compiles exactly once).
+    with expect_compiles(1):
+        mixed_condition_number(soup, *xs, batch_size=64)
+
+
+def test_mixed_condition_number_never_holds_the_dense_jacobian() -> None:
+    """Chunked row reduction uses strictly less peak RSS than one dense float64 Jacobian."""
+    program = """
+import resource
+import jax.numpy as jnp
+import numpy as np
+from substrax.testing import report
+from substrax.testing.accuracy import mixed_condition_number
+
+rng = np.random.default_rng(0)
+xs = [jnp.asarray(rng.standard_normal((16, 144)), jnp.float32) for _ in range(3)]
+base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+mixed_condition_number(lambda a, b, d: 0.2 * a + 0.5 * b + 0.3 * d, *xs, batch_size=64)
+report({"rise_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base})
+"""
+    rise_kib = run_python(program, timeout=300.0).check().report_as(dict[str, float])["rise_kib"]
+    dense_jacobian_kib = 2304 * 6912 * 8 / 1024
+    assert rise_kib < dense_jacobian_kib

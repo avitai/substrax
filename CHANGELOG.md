@@ -21,6 +21,13 @@ and uses semantic versioning while the public API stabilizes.
   `validate_positive_int(value, name)` and `validate_non_negative_int(value, name)` with
   explicit `bool` refusal, returning plain Python `int` (#180).
 
+### Changed
+
+- `substrax.testing.accuracy.mixed_condition_number`: replaced dense `jax.jacrev` host Jacobian
+  materialization with per-row XLA `frexp`-scaled pullback reductions via `jax.vjp` and
+  `substrax.jacobians.chunks.map_in_chunks`, adding an optional keyword-only `batch_size`
+  parameter to cap device-side block memory on large outputs (#165).
+
 ### Breaking
 
 - `substrax.validation`: consolidated internal integer validators across the package onto
