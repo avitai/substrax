@@ -28,6 +28,7 @@ from substrax.math import (
 )
 from substrax.testing import by_package, counted_calls
 from substrax.testing.accuracy import assert_forward_error
+from substrax.testing.compiles import expect_compiles
 
 
 def _magnitude_grid() -> jax.Array:
@@ -716,20 +717,138 @@ def test_frexp_matches_numpy_exhaustive_16bit_and_subnormal_binades() -> None:
     np.testing.assert_array_equal(np.asarray(m_s32).view(np.uint32), snan32_bits)
     assert int(e_s32[0]) == 0
 
-    # Eager dispatch budget matches a single compiled call (jax.jit(inline=True)).
-    jax_keys = by_package("jax")
-    vec = jnp.array([3.0, 4.0, 0.0, -5.0], dtype=jnp.float32)
-    scalar = jnp.asarray(4.0, dtype=jnp.float32)
-    jnp.sqrt(scalar)
-    frexp(vec)
-    with counted_calls(jax_keys) as ref_counted:
-        jnp.sqrt(scalar)
-    with counted_calls(jax_keys) as frexp_counted:
-        frexp(vec)
-    assert sum(frexp_counted.values()) <= sum(ref_counted.values()) + 4
-
     # Type guards reject bool and complex inputs.
     with pytest.raises(TypeError, match="frexp requires real"):
         frexp(True)
     with pytest.raises(TypeError, match="frexp requires real"):
         frexp(jnp.asarray(1.0 + 2.0j, dtype=jnp.complex64))
+
+
+def _expected_pow2_divisor_from_numpy(values_np: np.ndarray) -> np.ndarray:
+    """Reference ``pow2_divisor`` values derived from exact ``numpy.frexp``."""
+    finfo = np.finfo(values_np.dtype)
+    tiny = finfo.tiny
+    max_div = np.ldexp(np.asarray(1.0, dtype=values_np.dtype), int(finfo.maxexp) - 2)
+    with np.errstate(invalid="ignore"):
+        _, exp = np.frexp(np.abs(values_np))
+    raw_pow2 = np.ldexp(np.ones_like(values_np), exp - 1)
+    clipped = np.clip(raw_pow2, tiny, max_div)
+    is_finite_nonzero = np.isfinite(values_np) & (values_np != 0.0)
+    return np.where(is_finite_nonzero, clipped, np.ones_like(values_np))
+
+
+def test_jit_inline_helpers_dispatch_budgets_and_sequence_axis() -> None:
+    """Wrapped safe-math helpers meet single-dispatch budgets and accept sequence axes."""
+    jax_keys = by_package("jax")
+    vec = jnp.array([3.0, 4.0, 0.0, -5.0], dtype=jnp.float32)
+    scalar = jnp.asarray(4.0, dtype=jnp.float32)
+
+    # Warm up reference and helpers once for this shape/dtype.
+    jnp.sqrt(scalar)
+    safe_root(vec, order=3.0)
+    safe_norm(vec, axis=-1)
+    scaled_norm(vec, axis=-1)
+    pow2_divisor(vec)
+    frexp(vec)
+
+    def _ref_call() -> jax.Array:
+        return jnp.sqrt(scalar)
+
+    with counted_calls(jax_keys) as ref_counted:
+        _ref_call()
+    ref_calls = sum(ref_counted.values())
+
+    for label, fn in (
+        ("safe_root_general", lambda: safe_root(vec, order=3.0)),
+        ("safe_norm", lambda: safe_norm(vec, axis=-1)),
+        ("scaled_norm", lambda: scaled_norm(vec, axis=-1)),
+        ("pow2_divisor", lambda: pow2_divisor(vec)),
+        ("frexp", lambda: frexp(vec)),
+    ):
+        with counted_calls(jax_keys) as helper_counted:
+            fn()
+        assert sum(helper_counted.values()) <= ref_calls + 2, (
+            f"{label} dispatched {sum(helper_counted.values())} jax calls (budget {ref_calls + 2})"
+        )
+
+    # Traced order in safe_root must not recompile for distinct root orders.
+    safe_root(vec, order=3.0)
+    with expect_compiles(0):
+        safe_root(vec, order=4.0)
+
+    # Sequence axis (e.g. list) matches tuple axis bitwise in safe_norm and scaled_norm.
+    grid = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4)
+    for norm_fn in (safe_norm, scaled_norm):
+        np.testing.assert_array_equal(
+            np.asarray(norm_fn(grid, axis=[0, 1])).view(np.uint32),
+            np.asarray(norm_fn(grid, axis=(0, 1))).view(np.uint32),
+        )
+
+
+def test_jit_inline_helpers_special_values_and_bit_parity() -> None:
+    """Wrapped helpers pin special values from definitions and match eager vs jit bitwise."""
+    with jax.enable_x64(True):
+        for dt, np_dt, uint_dt in (
+            (jnp.float32, np.float32, np.uint32),
+            (jnp.float64, np.float64, np.uint64),
+        ):
+            finfo = np.finfo(np_dt)
+            tiny = float(finfo.tiny)
+            max_val = float(finfo.max)
+            vals_np = np.array(
+                [0.0, -0.0, tiny * 0.25, tiny, 1.0, 4.0, 1e15, max_val, np.inf, -np.inf, np.nan],
+                dtype=np_dt,
+            )
+            vals = jnp.asarray(vals_np, dtype=dt)
+
+            # Pin pow2_divisor bit patterns against numpy.frexp definition.
+            expected_div = _expected_pow2_divisor_from_numpy(vals_np)
+            np.testing.assert_array_equal(
+                np.asarray(pow2_divisor(vals)).view(uint_dt),
+                expected_div.view(uint_dt),
+            )
+
+            # Pin safe_root and safe_norm special values (+0, -0, -1, +inf, NaN).
+            special = jnp.array([0.0, -0.0, -1.0, jnp.inf, jnp.nan], dtype=dt)
+            root_out = np.asarray(safe_root(special, order=3.0))
+            pos_zero_bits = int(np.asarray(0.0, dtype=np_dt).view(uint_dt))
+            pos_inf_bits = int(np.asarray(np.inf, dtype=np_dt).view(uint_dt))
+            assert root_out[:2].view(uint_dt).tolist() == [pos_zero_bits, pos_zero_bits]
+            assert bool(np.isnan(root_out[2]))
+            assert int(root_out[3].view(uint_dt)) == pos_inf_bits
+            assert bool(np.isnan(root_out[4]))
+            assert bool(np.isnan(np.asarray(safe_root(jnp.asarray(-jnp.inf, dtype=dt), order=2.0))))
+
+            for norm_fn in (safe_norm, scaled_norm):
+                z_bits = int(np.asarray(norm_fn(jnp.array([0.0, -0.0], dtype=dt))).view(uint_dt))
+                pinf_bits = int(
+                    np.asarray(norm_fn(jnp.array([jnp.inf, 1.0], dtype=dt))).view(uint_dt)
+                )
+                ninf_bits = int(
+                    np.asarray(norm_fn(jnp.array([-jnp.inf, 1.0], dtype=dt))).view(uint_dt)
+                )
+                assert z_bits == pos_zero_bits
+                assert pinf_bits == pos_inf_bits
+                assert ninf_bits == pos_inf_bits
+                assert bool(np.isnan(np.asarray(norm_fn(jnp.array([jnp.nan, 1.0], dtype=dt)))))
+
+            # Eager vs jit bitwise parity on subnormals, signed zeros, inf, and NaN.
+            for fn in (
+                lambda a: safe_root(a, order=3.0),
+                lambda a: safe_norm(a, axis=-1),
+                lambda a: scaled_norm(a, axis=-1),
+                pow2_divisor,
+                lambda a: frexp(a)[0],
+            ):
+                eager_out = np.asarray(fn(vals))
+                jit_out = np.asarray(jax.jit(fn)(vals))
+                nan_e = np.isnan(eager_out)
+                nan_j = np.isnan(jit_out)
+                np.testing.assert_array_equal(nan_e, nan_j)
+                np.testing.assert_array_equal(
+                    eager_out.view(uint_dt)[~nan_e],
+                    jit_out.view(uint_dt)[~nan_j],
+                )
+            _, eager_e = frexp(vals)
+            _, jit_e = jax.jit(frexp)(vals)
+            np.testing.assert_array_equal(np.asarray(eager_e), np.asarray(jit_e))

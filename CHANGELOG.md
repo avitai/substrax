@@ -27,6 +27,12 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Changed
 
+- `substrax.math`: wrapped `safe_root` (general order, keeping `order` traced and static
+  `order == 2` dispatch outside), `safe_norm`, `scaled_norm`, `pow2_divisor`, and `frexp`
+  computation bodies in `jax.jit(inline=True)` (with `axis`/`keepdims` static, normalizing
+  sequence `axis` to `tuple`, and sharing one `_real_or_integer` guard across `pow2_divisor`
+  and `frexp`) so eager calls dispatch a single fused kernel while traced calls inline
+  identically (#160).
 - `substrax.math.pow2_divisor`: clarified in the docstring that on flush-to-zero / denormals-are-zero backends (such as XLA CPU) floating-point division of a subnormal input flushes `x / pow2_divisor(x)` to `0.0`, while exact round-trip holds on normal inputs `|x| >= finfo(dtype).tiny`.
 - `substrax.testing.accuracy.mixed_condition_number`: replaced dense `jax.jacrev` host Jacobian
   materialization with per-row XLA `substrax.math.frexp`-scaled pullback reductions via `jax.vjp`
