@@ -7,6 +7,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.math`: added shared differentiable symmetric positive-definite matrix functions
+  `matrix_sqrtm`, `matrix_inv_sqrtm`, and `matrix_log_spd` (`substrax.math.spd`), evaluating
+  the cheap one-matmul primal `U diag(f(max(lambda, eps))) U^T` from a single eigendecomposition
+  with exact arbitrary-order derivatives across active, repeated, and floored spectra via the
+  Riesz spectral projector and `jax.lax.custom_linear_solve` (#161).
+
 ### Breaking
 
 - `substrax.checkpoint`: completed checkpoint steps are now strictly immutable. Removed the
