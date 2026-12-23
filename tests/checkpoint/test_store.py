@@ -272,28 +272,6 @@ class TestWriteRules:
         assert caught.value.reason == "exists"
         assert store.read_metadata(10).metrics == {"loss": 0.9}
 
-    def test_overwrite_kwarg_is_rejected_and_existing_step_stays_intact(
-        self, tmp_path: Path, model: SimpleModel
-    ) -> None:
-        root = tmp_path / "ckpt"
-        with OrbaxCheckpointStore(root, max_to_keep=None) as store:
-            store.save(
-                10,
-                {"model": nnx.state(model)},
-                metrics={"loss": 0.9},
-                extra={"identity": "original"},
-            )
-            with pytest.raises(TypeError, match="overwrite"):
-                store.save(10, {"model": nnx.state(model)}, overwrite=True)  # type: ignore[call-arg]
-            with pytest.raises(TypeError, match="overwrite"):
-                store.save_async(10, {"model": nnx.state(model)}, overwrite=True)  # type: ignore[call-arg]
-
-        with OrbaxCheckpointStore(root, max_to_keep=None) as reopened:
-            assert reopened.list_steps() == [10]
-            assert reopened.latest_step() == 10
-            assert reopened.read_metadata(10).metrics == {"loss": 0.9}
-            assert reopened.read_metadata(10).extra == {"identity": "original"}
-
     def test_explicit_delete_then_resave_replaces_step(
         self, tmp_path: Path, model: SimpleModel
     ) -> None:

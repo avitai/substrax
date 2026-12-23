@@ -6,7 +6,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
-from typing import Any
+from typing import Any, Literal
 
 import jax.numpy as jnp
 import numpy as np
@@ -349,22 +349,44 @@ def test_failed_new_step_write_preserves_completed_step(tmp_path: Path, asynchro
 
 
 @pytest.mark.parametrize("observe", ["wait", "close"])
+@pytest.mark.parametrize("max_to_keep", [None, 1])
+@pytest.mark.parametrize("best", [None, ("loss", "min")])
 def test_failed_metadata_on_new_step_preserves_committed_step(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observe: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    observe: str,
+    max_to_keep: int | None,
+    best: tuple[str, Literal["min", "max"]] | None,
 ) -> None:
-    """Late metadata persistence failure on a new step preserves prior steps and metadata."""
+    """Late metadata failure preserves committed steps under retention and allows retry."""
     reached, release = Event(), Event()
     release.set()
     handler = _defer_metadata(monkeypatch, reached, release)
     original = {"data_iterator": {"position": 3}}
-    with OrbaxCheckpointStore(tmp_path, max_to_keep=None) as store:
-        store.save(1, original, extra={"identity": "original"})
+    replacement = {"data_iterator": {"position": 9}}
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=max_to_keep, best=best) as store:
+        store.save(1, original, metrics={"loss": 1.0}, extra={"identity": "original"})
         handler.fail = True
-        store.save_async(2, {"data_iterator": {"position": 9}})
+        store.save_async(2, replacement, metrics={"loss": 0.5}, extra={"identity": "second"})
         complete = store.wait_until_finished if observe == "wait" else store.close
         with pytest.raises(OSError, match="injected metadata persistence failure"):
             complete()
-    with OrbaxCheckpointStore(tmp_path, max_to_keep=None) as reopened:
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=max_to_keep, best=best) as reopened:
         assert reopened.list_steps() == [1]
         assert reopened.restore(1).items == original
+        assert reopened.read_metadata(1).metrics == {"loss": 1.0}
         assert reopened.read_metadata(1).extra == {"identity": "original"}
+
+        # Retry step 2 after the fault clears; it must commit rather than collide with leftovers.
+        handler.fail = False
+        reopened.save(2, replacement, metrics={"loss": 0.5}, extra={"identity": "second"})
+
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=max_to_keep, best=best) as final:
+        assert 2 in final.list_steps()
+        assert final.restore(2).items == replacement
+        assert final.read_metadata(2).metrics == {"loss": 0.5}
+        assert final.read_metadata(2).extra == {"identity": "second"}
+        if max_to_keep == 1:
+            assert final.list_steps() == [2]
+        else:
+            assert final.list_steps() == [1, 2]
