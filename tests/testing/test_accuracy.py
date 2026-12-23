@@ -852,3 +852,47 @@ report({"rise_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base})
     rise_kib = run_python(program, timeout=300.0).check().report_as(dict[str, float])["rise_kib"]
     dense_jacobian_kib = 2304 * 6912 * 8 / 1024
     assert rise_kib < dense_jacobian_kib
+
+
+def test_mixed_condition_number_preserves_subnormal_sensitivity() -> None:
+    """Subnormal inputs and subnormal Jacobian entries retain full sensitivity."""
+    for batch_size in (None, 1):
+        # Subnormal x[0] = 1e-310 with normal J[0] = 1e300 -> exact |J||x| / |f| = 3.0.
+        k_subnormal_x = mixed_condition_number(
+            lambda x: 1.0e300 * x[0] - 1.0e-10 * x[1],
+            np.array([1.0e-310, 0.5], dtype=np.float64),
+            batch_size=batch_size,
+        )
+        assert math.isclose(k_subnormal_x, 3.0, rel_tol=1e-12)
+
+        # Subnormal J[0] = 1e-310 with normal x[0] = 1e300 -> exact |J||x| / |f| = 3.0.
+        k_subnormal_j = mixed_condition_number(
+            lambda x: 1.0e-310 * x[0] - 0.5e-10 * x[1],
+            np.array([1.0e300, 1.0], dtype=np.float64),
+            batch_size=batch_size,
+        )
+        assert math.isclose(k_subnormal_j, 3.0, rel_tol=1e-12)
+
+        # Multiple subnormal inputs across decades (1e-320 .. 2e-308) with |f(x)| = c
+        # under both FTZ (CPU) and gradual underflow (GPU) -> exact |J||x| / |f| = 3.0.
+        sub_vec = np.array([3.0e-310, 5.0e-320, 2.0e-308, 1.0], dtype=np.float64)
+        half_scaled = 0.5 * (1.0e305 * (3.0e-310 + 5.0e-320 + 2.0e-308))
+        k_multi_sub = mixed_condition_number(
+            lambda x, c=half_scaled: jax.numpy.sum(x[:3]) * 1.0e305 - c * x[3],
+            sub_vec,
+            batch_size=batch_size,
+        )
+        assert math.isclose(k_multi_sub, 3.0, rel_tol=1e-12)
+
+        # Additive form matches exact |J||x| / |f(x)| for the active backend's FTZ mode
+        # (1.002030000000005 on CPU FTZ; 1.0 on gradual-underflow backends).
+        def _add_sub(x: jax.Array) -> jax.Array:
+            return jax.numpy.sum(x[:3]) * 1.0e305 + x[3]
+
+        k_add = mixed_condition_number(_add_sub, sub_vec, batch_size=batch_size)
+        with jax.enable_x64(True):
+            f_val = abs(float(_add_sub(jax.numpy.asarray(sub_vec, dtype=jax.numpy.float64))))
+        expected_add = (1.0e305 * (3.0e-310 + 5.0e-320 + 2.0e-308) + 1.0) / f_val
+        assert math.isclose(k_add, expected_add, rel_tol=1e-12)
+        if jax.default_backend() == "cpu":
+            assert math.isclose(k_add, 1.002030000000005, rel_tol=1e-12)

@@ -20,14 +20,19 @@ and uses semantic versioning while the public API stabilizes.
 - `substrax.validation`: added shared stdlib-only PEP 357 (`operator.index`) integer validators
   `validate_positive_int(value, name)` and `validate_non_negative_int(value, name)` with
   explicit `bool` refusal, returning plain Python `int` (#180).
+- `substrax.math.frexp`: added a subnormal-exact IEEE-754 mantissa/exponent decomposition in
+  unsigned integer bit space (using `bitcast_convert_type` and `jax.lax.clz`, with a custom JVP
+  matching `jax.numpy.frexp`) that matches `numpy.frexp` bit-for-bit across `float16`,
+  `bfloat16`, `float32`, and `float64` (including subnormals) on all backends.
 
 ### Changed
 
 - `substrax.math.pow2_divisor`: clarified in the docstring that on flush-to-zero / denormals-are-zero backends (such as XLA CPU) floating-point division of a subnormal input flushes `x / pow2_divisor(x)` to `0.0`, while exact round-trip holds on normal inputs `|x| >= finfo(dtype).tiny`.
 - `substrax.testing.accuracy.mixed_condition_number`: replaced dense `jax.jacrev` host Jacobian
-  materialization with per-row XLA `frexp`-scaled pullback reductions via `jax.vjp` and
-  `substrax.jacobians.chunks.map_in_chunks`, adding an optional keyword-only `batch_size`
-  parameter to cap device-side block memory on large outputs (#165).
+  materialization with per-row XLA `substrax.math.frexp`-scaled pullback reductions via `jax.vjp`
+  and `substrax.jacobians.chunks.map_in_chunks` (preserving subnormal input and Jacobian
+  sensitivity on every backend), adding an optional keyword-only `batch_size` parameter to cap
+  device-side block memory on large outputs (#165).
 - `substrax.devices.placement`: removed redundant private `_validate_memory_kind` helper and
   validated `memory_kind` directly via an upfront replicated `NamedSharding` constructor in
   `offload_to_memory_kind` (#166).

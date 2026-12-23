@@ -213,6 +213,103 @@ def pow2_divisor(x: ArrayLike) -> jax.Array:
     return jax.lax.bitcast_convert_type(out_bits, val.dtype)
 
 
+@jax.custom_jvp
+def _frexp_core(val: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Subnormal-exact IEEE-754 ``frexp`` in unsigned integer bit space."""
+    width = 8 * val.dtype.itemsize
+    nmant = jnp.finfo(val.dtype).nmant
+    exp_bits = width - 1 - nmant
+    bias = (1 << (exp_bits - 1)) - 1
+    uint_dtype = jnp.dtype(f"uint{width}")
+
+    u = jax.lax.bitcast_convert_type(val, uint_dtype)
+    sign_mask = jnp.asarray(1 << (width - 1), dtype=uint_dtype)
+    exp_max = jnp.asarray((1 << exp_bits) - 1, dtype=uint_dtype)
+    mant_mask = jnp.asarray((1 << nmant) - 1, dtype=uint_dtype)
+    nmant_u = jnp.asarray(nmant, dtype=uint_dtype)
+    half_exp_bits = jnp.asarray((bias - 1) << nmant, dtype=uint_dtype)
+
+    sign = u & sign_mask
+    raw_exp = (u >> nmant_u) & exp_max
+    raw_mant = u & mant_mask
+
+    zero_u = jnp.asarray(0, dtype=uint_dtype)
+    is_exp_zero = raw_exp == zero_u
+    is_mant_zero = raw_mant == zero_u
+    is_zero = is_exp_zero & is_mant_zero
+    is_subnormal = is_exp_zero & (~is_mant_zero)
+    is_special = raw_exp == exp_max
+
+    norm_mant_bits = sign | half_exp_bits | raw_mant
+    norm_exp = raw_exp.astype(jnp.int32) - jnp.int32(bias - 1)
+
+    # Normalize subnormals in integer bit space via clz so FTZ/DAZ backends keep exact bits
+    # (Julia Base frexp; PyTorch Inductor Triton frexp; IEEE-754 logB).
+    lz = jax.lax.clz(raw_mant)
+    sub_shift = jnp.where(is_subnormal, lz - jnp.asarray(exp_bits, dtype=uint_dtype), zero_u)
+    sub_mant_field = (raw_mant << sub_shift) & mant_mask
+    sub_mant_bits = sign | half_exp_bits | sub_mant_field
+    sub_exp = jnp.int32(2 - bias) - sub_shift.astype(jnp.int32)
+
+    mant_bits = jnp.where(
+        is_special,
+        u,
+        jnp.where(is_zero, sign, jnp.where(is_subnormal, sub_mant_bits, norm_mant_bits)),
+    )
+    zero_e = jnp.zeros(val.shape, dtype=jnp.int32)
+    exp_out = jnp.where(is_special | is_zero, zero_e, jnp.where(is_subnormal, sub_exp, norm_exp))
+    return jax.lax.bitcast_convert_type(mant_bits, val.dtype), exp_out
+
+
+def _frexp_jvp(
+    primals: tuple[jax.Array],
+    tangents: tuple[jax.Array],
+) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
+    """Differentiate ``frexp`` matching ``jax.numpy.frexp`` (zero integer-exponent tangent)."""
+    (val,) = primals
+    (val_dot,) = tangents
+    mant, exp = _frexp_core(val)
+    # Split shift in two halves so subnormal -exp > maxexp never overflows intermediate 2**(-exp).
+    neg_exp = -exp
+    half_shift = neg_exp // jnp.int32(2)
+    mant_dot = jnp.ldexp(jnp.ldexp(val_dot, half_shift), neg_exp - half_shift)
+    exp_dot = jnp.zeros(exp.shape, dtype=jax.dtypes.float0)
+    return (mant, exp), (mant_dot, exp_dot)
+
+
+_frexp_core.defjvp(_frexp_jvp)
+
+
+def frexp(x: ArrayLike) -> tuple[jax.Array, jax.Array]:
+    """Decompose ``x`` into ``(mantissa, exponent)`` with exact subnormal handling on every backend.
+
+    Unlike :func:`jax.numpy.frexp`, which flushes subnormal inputs to signed zero before
+    extracting the exponent, this implementation normalizes subnormal bit patterns in unsigned
+    integer space via ``bitcast_convert_type`` and ``jax.lax.clz`` (IEEE-754 ``logB`` / Julia
+    Base ``frexp`` / Triton ``frexp``), matching :func:`numpy.frexp` bit-for-bit across
+    ``float16``, ``bfloat16``, ``float32``, and ``float64`` (including subnormals, signed zeros,
+    infinities, and ``NaN`` payloads) under eager execution, ``jax.jit``, ``jax.vmap``, and
+    forward/reverse differentiation.
+
+    Args:
+        x: Real floating-point or integer array or scalar (integers promote to canonical float).
+
+    Returns:
+        Tuple ``(mantissa, exponent)`` where ``mantissa`` matches ``x``'s floating dtype with
+        ``|mantissa|`` in ``[0.5, 1.0)`` for finite non-zero values, and ``exponent`` is ``int32``
+        with ``x == mantissa * 2**exponent``.
+
+    Raises:
+        TypeError: If ``x`` has a complex or boolean dtype.
+    """
+    if isinstance(x, bool):
+        raise TypeError("frexp requires real floating or integer inputs, got bool")
+    raw = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    if raw.dtype == jnp.bool_ or jnp.issubdtype(raw.dtype, jnp.complexfloating):
+        raise TypeError(f"frexp requires real floating or integer inputs, got {raw.dtype}")
+    return _frexp_core(_as_floating(raw))
+
+
 def scaled_norm(
     x: ArrayLike,
     *,

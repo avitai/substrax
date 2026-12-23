@@ -43,6 +43,7 @@ from jax.flatten_util import ravel_pytree
 from numpy.typing import DTypeLike
 
 from substrax.jacobians.chunks import check_batch_size, map_in_chunks
+from substrax.math.safe import frexp
 from substrax.typing import PyTree
 
 
@@ -496,7 +497,7 @@ def mixed_condition_number(  # noqa: DOC503  # TypeError raised by _validate_flo
             x_vec: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             _, pullback = jax.vjp(flat_fn, x_vec)
-            x_mant, x_exp = jnp.frexp(jnp.abs(x_vec))
+            x_mant, x_exp = frexp(jnp.abs(x_vec))
             zero_f = jnp.asarray(0.0, dtype=jnp.float64)
             min_exp = jnp.asarray(-10000, dtype=x_exp.dtype)
             lo_shift = jnp.asarray(-1075, dtype=x_exp.dtype)
@@ -506,7 +507,7 @@ def mixed_condition_number(  # noqa: DOC503  # TypeError raised by _validate_flo
                 (row,) = pullback(jax.nn.one_hot(index, y_size, dtype=jnp.float64))
                 row_finite = jnp.all(jnp.isfinite(row))
                 abs_row = jnp.where(row_finite, jnp.abs(row), zero_f)
-                j_mant, j_exp = jnp.frexp(abs_row)
+                j_mant, j_exp = frexp(abs_row)
                 term_mant = j_mant * x_mant
                 nonzero = term_mant > zero_f
                 term_exp = j_exp + x_exp

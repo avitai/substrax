@@ -22,6 +22,7 @@ from substrax.math.dtypes import (
 )
 from substrax.math.safe import (
     floor_at,
+    frexp,
     pow2_divisor,
     safe_arccos,
     safe_arcsin,
@@ -41,6 +42,7 @@ from substrax.math.spd import matrix_inv_sqrtm, matrix_log_spd, matrix_sqrtm
 __all__ = [
     "as_bool_mask",
     "floor_at",
+    "frexp",
     "matrix_inv_sqrtm",
     "matrix_log_spd",
     "matrix_sqrtm",
