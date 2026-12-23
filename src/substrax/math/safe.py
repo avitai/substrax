@@ -172,7 +172,7 @@ def pow2_divisor(x: ArrayLike) -> jax.Array:
       diverging between eager and ``jax.jit`` execution on subnormal inputs.
     * Maps zero and non-finite magnitudes to ``1.0``, floors subnormals at ``finfo(dtype).tiny``
       (preserving finite division without overflow; note that on backends with flush-to-zero /
-      denormals-are-zero enabled — such as XLA CPU — floating-point division of a subnormal input
+      denormals-are-zero enabled, such as XLA CPU, floating-point division of a subnormal input
       flushes ``x / pow2_divisor(x)`` to ``0.0``, whereas exact round-trip without underflow holds
       on normal inputs ``|x| >= finfo(dtype).tiny``), and caps the top binade
       ``[2**max_exp, finfo.max]`` at ``1 / finfo(dtype).tiny`` (``2**(max_exp - 1)``) so both
