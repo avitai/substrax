@@ -272,14 +272,37 @@ class TestWriteRules:
         assert caught.value.reason == "exists"
         assert store.read_metadata(10).metrics == {"loss": 0.9}
 
-    def test_overwrite_rewrites_the_step(self, tmp_path: Path, model: SimpleModel) -> None:
-        store = OrbaxCheckpointStore(tmp_path / "ckpt")
-        store.save(10, {"model": nnx.state(model)}, metrics={"loss": 0.9})
+    def test_overwrite_kwarg_is_rejected_and_existing_step_stays_intact(
+        self, tmp_path: Path, model: SimpleModel
+    ) -> None:
+        root = tmp_path / "ckpt"
+        with OrbaxCheckpointStore(root, max_to_keep=None) as store:
+            store.save(
+                10,
+                {"model": nnx.state(model)},
+                metrics={"loss": 0.9},
+                extra={"identity": "original"},
+            )
+            with pytest.raises(TypeError, match="overwrite"):
+                store.save(10, {"model": nnx.state(model)}, overwrite=True)  # type: ignore[call-arg]
+            with pytest.raises(TypeError, match="overwrite"):
+                store.save_async(10, {"model": nnx.state(model)}, overwrite=True)  # type: ignore[call-arg]
 
-        store.save(10, {"model": nnx.state(model)}, metrics={"loss": 0.1}, overwrite=True)
+        with OrbaxCheckpointStore(root, max_to_keep=None) as reopened:
+            assert reopened.list_steps() == [10]
+            assert reopened.latest_step() == 10
+            assert reopened.read_metadata(10).metrics == {"loss": 0.9}
+            assert reopened.read_metadata(10).extra == {"identity": "original"}
 
-        assert store.list_steps() == [10]
-        assert store.read_metadata(10).metrics == {"loss": 0.1}
+    def test_explicit_delete_then_resave_replaces_step(
+        self, tmp_path: Path, model: SimpleModel
+    ) -> None:
+        with OrbaxCheckpointStore(tmp_path / "ckpt") as store:
+            store.save(10, {"model": nnx.state(model)}, metrics={"loss": 0.9})
+            store.delete(10)
+            store.save(10, {"model": nnx.state(model)}, metrics={"loss": 0.1})
+            assert store.list_steps() == [10]
+            assert store.read_metadata(10).metrics == {"loss": 0.1}
 
     def test_a_step_below_the_latest_is_refused(self, tmp_path: Path, model: SimpleModel) -> None:
         store = OrbaxCheckpointStore(tmp_path / "ckpt")

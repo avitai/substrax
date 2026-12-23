@@ -137,7 +137,7 @@ def test_async_metadata_is_isolated_from_caller_changes(
         assert store.read_metadata(1).extra == {"run": {"labels": ["original"]}}
 
 
-def test_invalid_replacement_keeps_the_completed_checkpoint(tmp_path: Path) -> None:
+def test_invalid_metric_write_keeps_the_completed_checkpoint(tmp_path: Path) -> None:
     with OrbaxCheckpointStore(tmp_path, best=("loss", "min")) as store:
         store.save(1, {"data_iterator": {"position": 3}}, metrics={"loss": 2.0})
         with pytest.raises(ValueError, match="must be finite"):
@@ -145,10 +145,11 @@ def test_invalid_replacement_keeps_the_completed_checkpoint(tmp_path: Path) -> N
                 1,
                 {"data_iterator": {"position": 9}},
                 metrics={"loss": float("nan")},
-                overwrite=True,
             )
-        assert store.list_steps() == [1]
-        assert store.restore(1).items["data_iterator"] == {"position": 3}
+    with OrbaxCheckpointStore(tmp_path, best=("loss", "min")) as reopened:
+        assert reopened.list_steps() == [1]
+        assert reopened.restore(1).items["data_iterator"] == {"position": 3}
+        assert reopened.read_metadata(1).metrics == {"loss": 2.0}
 
 
 @pytest.mark.parametrize("observe", ["wait", "close"])
@@ -290,3 +291,80 @@ def test_store_recovers_and_closes_backend_after_failed_async_save(
     with pytest.raises(OSError, match="injected metadata persistence failure"):
         store.close()
     assert deleter_closed
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_duplicate_step_refuses_before_mutation_and_preserves_state_on_reopen(
+    tmp_path: Path, asynchronous: bool
+) -> None:
+    """Duplicate-step writes fail before mutating storage, verified by a fresh reader."""
+    original = {"model": {"weight": jnp.asarray([17, 31], dtype=jnp.int32)}}
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=None) as store:
+        store.save(1, original, metrics={"loss": 1.5}, extra={"identity": "original"})
+
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=None) as store:
+        save = store.save_async if asynchronous else store.save
+        for candidate in ({"model": {}}, {"model": {"weight": object()}}, {"model": {"weight": 9}}):
+            with pytest.raises(CheckpointNotWrittenError) as caught:
+                save(1, candidate, metrics={"loss": 0.1}, extra={"identity": "replacement"})
+            assert caught.value.step == 1
+            assert caught.value.latest_step == 1
+            assert caught.value.reason == "exists"
+
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=None) as reopened:
+        assert reopened.list_steps() == [1]
+        assert reopened.latest_step() == 1
+        restored = reopened.restore(1)
+        assert restored.items["model"]["weight"].dtype == jnp.int32
+        assert restored.items["model"]["weight"].tolist() == [17, 31]
+        assert reopened.read_metadata(1).metrics == {"loss": 1.5}
+        assert reopened.read_metadata(1).extra == {"identity": "original"}
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_failed_new_step_write_preserves_completed_step(tmp_path: Path, asynchronous: bool) -> None:
+    """Failed new-step writes (empty item or unsupported leaf) leave prior steps intact."""
+    original = {"model": {"weight": 17}}
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=None) as store:
+        store.save(1, original, extra={"identity": "original"})
+
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=None) as store:
+
+        def _write(items: dict[str, object]) -> None:
+            if asynchronous:
+                store.save_async(2, items)
+                store.wait_until_finished()
+            else:
+                store.save(2, items)
+
+        with pytest.raises(ValueError, match="Found empty item"):
+            _write({"model": {}})
+        with pytest.raises((KeyError, ValueError, TypeError), match=r"handler|TypeHandler"):
+            _write({"model": {"weight": object()}})
+
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=None) as reopened:
+        assert reopened.list_steps() == [1]
+        assert reopened.restore(1).items == original
+        assert reopened.read_metadata(1).extra == {"identity": "original"}
+
+
+@pytest.mark.parametrize("observe", ["wait", "close"])
+def test_failed_metadata_on_new_step_preserves_committed_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observe: str
+) -> None:
+    """Late metadata persistence failure on a new step preserves prior steps and metadata."""
+    reached, release = Event(), Event()
+    release.set()
+    handler = _defer_metadata(monkeypatch, reached, release)
+    original = {"data_iterator": {"position": 3}}
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=None) as store:
+        store.save(1, original, extra={"identity": "original"})
+        handler.fail = True
+        store.save_async(2, {"data_iterator": {"position": 9}})
+        complete = store.wait_until_finished if observe == "wait" else store.close
+        with pytest.raises(OSError, match="injected metadata persistence failure"):
+            complete()
+    with OrbaxCheckpointStore(tmp_path, max_to_keep=None) as reopened:
+        assert reopened.list_steps() == [1]
+        assert reopened.restore(1).items == original
+        assert reopened.read_metadata(1).extra == {"identity": "original"}

@@ -7,6 +7,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Breaking
+
+- `substrax.checkpoint`: completed checkpoint steps are now strictly immutable. Removed the
+  `overwrite` keyword argument from `CheckpointStore` and `OrbaxCheckpointStore` (`save` and
+  `save_async`) to eliminate data loss when a replacement write fails after deleting the
+  existing step (#163). Writing to an already-committed step always raises
+  `CheckpointNotWrittenError(..., reason="exists")` before mutating storage; callers should
+  write a strictly newer step or explicitly call `delete(step)` first.
+
 ## [0.1.53] - 2026-12-22
 
 ### Fixed
