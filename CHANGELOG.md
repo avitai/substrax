@@ -23,6 +23,7 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Changed
 
+- `substrax.math.pow2_divisor`: clarified in the docstring that on flush-to-zero / denormals-are-zero backends (such as XLA CPU) floating-point division of a subnormal input flushes `x / pow2_divisor(x)` to `0.0`, while exact round-trip holds on normal inputs `|x| >= finfo(dtype).tiny`.
 - `substrax.testing.accuracy.mixed_condition_number`: replaced dense `jax.jacrev` host Jacobian
   materialization with per-row XLA `frexp`-scaled pullback reductions via `jax.vjp` and
   `substrax.jacobians.chunks.map_in_chunks`, adding an optional keyword-only `batch_size`

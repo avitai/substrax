@@ -171,8 +171,10 @@ def pow2_divisor(x: ArrayLike) -> jax.Array:
       through floating-point comparisons or ``ldexp``, preventing XLA CPU DAZ/FTZ worker pools from
       diverging between eager and ``jax.jit`` execution on subnormal inputs.
     * Maps zero and non-finite magnitudes to ``1.0``, floors subnormals at ``finfo(dtype).tiny``
-      (so ``x / pow2_divisor(x)`` stays finite in ``(0, 1)``, whereas exact round-trip without
-      underflow holds on normal inputs ``|x| >= finfo(dtype).tiny``), and caps the top binade
+      (preserving finite division without overflow; note that on backends with flush-to-zero /
+      denormals-are-zero enabled — such as XLA CPU — floating-point division of a subnormal input
+      flushes ``x / pow2_divisor(x)`` to ``0.0``, whereas exact round-trip without underflow holds
+      on normal inputs ``|x| >= finfo(dtype).tiny``), and caps the top binade
       ``[2**max_exp, finfo.max]`` at ``1 / finfo(dtype).tiny`` (``2**(max_exp - 1)``) so both
       ``d`` and its reciprocal ``1 / d`` remain normal IEEE-754 numbers whether a caller evaluates
       ``x / d`` or ``x * (1 / d)`` (or XLA rewrites broadcast division ``x / d[..., None]``).
