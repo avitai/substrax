@@ -35,11 +35,15 @@ from substrax.math.safe import (
     safe_sqrt,
     scaled_norm,
 )
+from substrax.math.spd import matrix_inv_sqrtm, matrix_log_spd, matrix_sqrtm
 
 
 __all__ = [
     "as_bool_mask",
     "floor_at",
+    "matrix_inv_sqrtm",
+    "matrix_log_spd",
+    "matrix_sqrtm",
     "pow2_divisor",
     "promote_dtype",
     "promote_dtypes",
