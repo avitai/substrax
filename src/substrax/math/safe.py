@@ -31,6 +31,7 @@ and exact power-of-two tangent rescaling.
 from __future__ import annotations
 
 import functools
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -63,6 +64,13 @@ def _as_inexact(x: ArrayLike) -> jax.Array:
     if jnp.issubdtype(arr.dtype, jnp.inexact):
         return arr
     return arr.astype(promote_dtypes(arr, 0.0))
+
+
+def _real_or_integer(raw: jax.Array, name: str) -> jax.Array:
+    """Validate that ``raw`` has a real floating-point or integer dtype (not bool/complex)."""
+    if raw.dtype.kind in {"b", "c"}:
+        raise TypeError(f"{name} requires real floating or integer inputs, got {raw.dtype}")
+    return raw
 
 
 @jax.jit(inline=True)
@@ -100,6 +108,18 @@ def safe_sqrt(x: ArrayLike) -> jax.Array:
     return _safe_sqrt_impl(arr)
 
 
+@jax.jit(inline=True)
+def _safe_root_general_impl(x: jax.Array, order: ArrayLike) -> jax.Array:
+    """Compiled general-order root body with zero derivative at ``+/-0.0``."""
+    arr = _as_floating(x)
+    zero = jnp.zeros((), dtype=arr.dtype)
+    one = jnp.ones((), dtype=arr.dtype)
+    order_arr = jnp.asarray(order).astype(arr.dtype)
+    at_zero = arr == zero
+    safe = jnp.where(at_zero, one, arr)
+    return jnp.where(at_zero, zero, safe ** (one / order_arr))
+
+
 def safe_root(x: ArrayLike, *, order: float | ArrayLike = 2.0) -> jax.Array:
     """The ``order``-th root of non-negative ``x`` with zero derivative at ``0``.
 
@@ -117,23 +137,30 @@ def safe_root(x: ArrayLike, *, order: float | ArrayLike = 2.0) -> jax.Array:
     """
     if isinstance(order, (int, float)) and order == _SQUARE_ROOT_ORDER:
         return safe_sqrt(x)
-    arr = _as_floating(x)
-    zero = jnp.zeros((), dtype=arr.dtype)
-    one = jnp.ones((), dtype=arr.dtype)
-    order_arr = (
-        jnp.asarray(order, dtype=arr.dtype)
-        if isinstance(order, (int, float))
-        else jnp.asarray(order).astype(arr.dtype)
-    )
-    at_zero = arr == zero
-    safe = jnp.where(at_zero, one, arr)
-    return jnp.where(at_zero, zero, safe ** (one / order_arr))
+    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    return _safe_root_general_impl(arr, order)
+
+
+@functools.partial(jax.jit, inline=True, static_argnames=("axis", "keepdims"))
+def _safe_norm_impl(
+    x: jax.Array,
+    *,
+    axis: int | tuple[int, ...] | None = None,
+    keepdims: bool = False,
+) -> jax.Array:
+    """Compiled Euclidean norm body with zero gradient at the zero vector."""
+    arr = _as_inexact(x)
+    if jnp.issubdtype(arr.dtype, jnp.complexfloating):
+        sq = jnp.square(jnp.real(arr)) + jnp.square(jnp.imag(arr))
+    else:
+        sq = jnp.square(arr)
+    return _safe_sqrt_impl(jnp.sum(sq, axis=axis, keepdims=keepdims))
 
 
 def safe_norm(
     x: ArrayLike,
     *,
-    axis: int | tuple[int, ...] | None = None,
+    axis: int | Sequence[int] | None = None,
     keepdims: bool = False,
 ) -> jax.Array:
     """Euclidean norm of ``x`` over ``axis`` with zero gradient at the zero vector.
@@ -150,15 +177,33 @@ def safe_norm(
     Returns:
         Euclidean norm reduced over ``axis``.
     """
-    arr = _as_inexact(x)
-    if jnp.issubdtype(arr.dtype, jnp.complexfloating):
-        sq = jnp.square(jnp.real(arr)) + jnp.square(jnp.imag(arr))
-    else:
-        sq = jnp.square(arr)
-    return safe_root(jnp.sum(sq, axis=axis, keepdims=keepdims))
+    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    axis_key = axis if axis is None or isinstance(axis, int) else tuple(axis)
+    return _safe_norm_impl(arr, axis=axis_key, keepdims=keepdims)
 
 
-def pow2_divisor(x: ArrayLike) -> jax.Array:
+@jax.jit(inline=True)
+def _pow2_divisor_impl(raw: jax.Array) -> jax.Array:
+    """Compiled integer bit-space radix-2 divisor body."""
+    val = jax.lax.stop_gradient(_as_floating(_real_or_integer(raw, "pow2_divisor")))
+    width = 8 * val.dtype.itemsize
+    nmant = jnp.finfo(val.dtype).nmant
+    exp_bits = width - 1 - nmant
+    uint_dtype = jnp.dtype(f"uint{width}")
+    abs_mask = jnp.asarray((1 << (width - 1)) - 1, dtype=uint_dtype)
+    exp_mask = jnp.asarray(((1 << exp_bits) - 1) << nmant, dtype=uint_dtype)
+    tiny_bits = jnp.asarray(1 << nmant, dtype=uint_dtype)
+    max_div_bits = jnp.asarray(((1 << exp_bits) - 3) << nmant, dtype=uint_dtype)
+    one_bits = jax.lax.bitcast_convert_type(jnp.ones((), dtype=val.dtype), uint_dtype)
+
+    abs_bits = jax.lax.bitcast_convert_type(val, uint_dtype) & abs_mask
+    is_finite_nonzero = (abs_bits > 0) & (abs_bits < exp_mask)
+    pow2_bits = jnp.clip(abs_bits & exp_mask, tiny_bits, max_div_bits)
+    out_bits = jnp.where(is_finite_nonzero, pow2_bits, one_bits)
+    return jax.lax.bitcast_convert_type(out_bits, val.dtype)
+
+
+def pow2_divisor(x: ArrayLike) -> jax.Array:  # noqa: DOC502
     """Return ``clip(2**floor(log2(|x|)), finfo.tiny, 1 / finfo.tiny)`` as a power-of-two divisor.
 
     Dividing and multiplying by an exact normal power of two shifts only the IEEE-754 exponent,
@@ -190,27 +235,47 @@ def pow2_divisor(x: ArrayLike) -> jax.Array:
     Raises:
         TypeError: If ``x`` has a complex or boolean dtype.
     """
-    if isinstance(x, bool):
-        raise TypeError("pow2_divisor requires real floating or integer inputs, got bool")
     raw = x if isinstance(x, jax.Array) else jnp.asarray(x)
-    if raw.dtype == jnp.bool_ or jnp.issubdtype(raw.dtype, jnp.complexfloating):
-        raise TypeError(f"pow2_divisor requires real floating or integer inputs, got {raw.dtype}")
-    val = jax.lax.stop_gradient(_as_floating(raw))
-    width = 8 * val.dtype.itemsize
-    nmant = jnp.finfo(val.dtype).nmant
-    exp_bits = width - 1 - nmant
-    uint_dtype = jnp.dtype(f"uint{width}")
-    abs_mask = jnp.asarray((1 << (width - 1)) - 1, dtype=uint_dtype)
-    exp_mask = jnp.asarray(((1 << exp_bits) - 1) << nmant, dtype=uint_dtype)
-    tiny_bits = jnp.asarray(1 << nmant, dtype=uint_dtype)
-    max_div_bits = jnp.asarray(((1 << exp_bits) - 3) << nmant, dtype=uint_dtype)
-    one_bits = jax.lax.bitcast_convert_type(jnp.ones((), dtype=val.dtype), uint_dtype)
+    return _pow2_divisor_impl(raw)
 
-    abs_bits = jax.lax.bitcast_convert_type(val, uint_dtype) & abs_mask
-    is_finite_nonzero = (abs_bits > 0) & (abs_bits < exp_mask)
-    pow2_bits = jnp.clip(abs_bits & exp_mask, tiny_bits, max_div_bits)
-    out_bits = jnp.where(is_finite_nonzero, pow2_bits, one_bits)
-    return jax.lax.bitcast_convert_type(out_bits, val.dtype)
+
+@functools.partial(jax.jit, inline=True, static_argnames=("axis", "keepdims"))
+def _scaled_norm_impl(
+    x: jax.Array,
+    *,
+    axis: int | tuple[int, ...] | None = None,
+    keepdims: bool = False,
+) -> jax.Array:
+    """Compiled rescaled Euclidean norm body with zero gradient at the zero vector."""
+    values = _as_inexact(x)
+    if jnp.issubdtype(values.dtype, jnp.complexfloating):
+        re = jnp.real(values)
+        im = jnp.imag(values)
+        scale = jax.lax.stop_gradient(
+            jnp.max(jnp.maximum(jnp.abs(re), jnp.abs(im)), axis=axis, keepdims=True)
+        )
+        divisor = _pow2_divisor_impl(scale)
+        squares = jnp.sum(
+            jnp.square(re / divisor) + jnp.square(im / divisor),
+            axis=axis,
+            keepdims=keepdims,
+        )
+    else:
+        scale = jax.lax.stop_gradient(jnp.max(jnp.abs(values), axis=axis, keepdims=True))
+        divisor = _pow2_divisor_impl(scale)
+        squares = jnp.sum(jnp.square(values / divisor), axis=axis, keepdims=keepdims)
+    zero = jnp.zeros((), dtype=scale.dtype)
+    if keepdims:
+        divisor_out = divisor
+        is_zero = scale == zero
+    elif axis is not None:
+        divisor_out = jnp.squeeze(divisor, axis=axis)
+        is_zero = jnp.squeeze(scale, axis=axis) == zero
+    else:
+        divisor_out = divisor.reshape(())
+        is_zero = scale.reshape(()) == zero
+    squares_safe = jnp.where(is_zero, jnp.ones_like(squares), squares)
+    return jnp.where(is_zero, jnp.zeros_like(squares), divisor_out * jnp.sqrt(squares_safe))
 
 
 @jax.custom_jvp
@@ -283,10 +348,10 @@ _frexp_core.defjvp(_frexp_jvp)
 @jax.jit(inline=True)
 def _frexp_impl(raw: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Compiled wrapper around :func:`_frexp_core` for single-dispatch eager execution."""
-    return _frexp_core(_as_floating(raw))
+    return _frexp_core(_as_floating(_real_or_integer(raw, "frexp")))
 
 
-def frexp(x: ArrayLike) -> tuple[jax.Array, jax.Array]:
+def frexp(x: ArrayLike) -> tuple[jax.Array, jax.Array]:  # noqa: DOC502
     """Decompose ``x`` into ``(mantissa, exponent)`` with exact subnormal handling on every backend.
 
     Unlike :func:`jax.numpy.frexp`, which flushes subnormal inputs to signed zero before
@@ -310,18 +375,14 @@ def frexp(x: ArrayLike) -> tuple[jax.Array, jax.Array]:
     Raises:
         TypeError: If ``x`` has a complex or boolean dtype.
     """
-    if isinstance(x, bool):
-        raise TypeError("frexp requires real floating or integer inputs, got bool")
     raw = x if isinstance(x, jax.Array) else jnp.asarray(x)
-    if raw.dtype.kind in {"b", "c"}:
-        raise TypeError(f"frexp requires real floating or integer inputs, got {raw.dtype}")
     return _frexp_impl(raw)
 
 
 def scaled_norm(
     x: ArrayLike,
     *,
-    axis: int | tuple[int, ...] | None = None,
+    axis: int | Sequence[int] | None = None,
     keepdims: bool = False,
 ) -> jax.Array:
     """Overflow- and underflow-free Euclidean norm with zero gradient at the zero vector.
@@ -338,35 +399,9 @@ def scaled_norm(
     Returns:
         Rescaled Euclidean norm reduced over ``axis``.
     """
-    values = _as_inexact(x)
-    if jnp.issubdtype(values.dtype, jnp.complexfloating):
-        re = jnp.real(values)
-        im = jnp.imag(values)
-        scale = jax.lax.stop_gradient(
-            jnp.max(jnp.maximum(jnp.abs(re), jnp.abs(im)), axis=axis, keepdims=True)
-        )
-        divisor = pow2_divisor(scale)
-        squares = jnp.sum(
-            jnp.square(re / divisor) + jnp.square(im / divisor),
-            axis=axis,
-            keepdims=keepdims,
-        )
-    else:
-        scale = jax.lax.stop_gradient(jnp.max(jnp.abs(values), axis=axis, keepdims=True))
-        divisor = pow2_divisor(scale)
-        squares = jnp.sum(jnp.square(values / divisor), axis=axis, keepdims=keepdims)
-    zero = jnp.zeros((), dtype=scale.dtype)
-    if keepdims:
-        divisor_out = divisor
-        is_zero = scale == zero
-    elif axis is not None:
-        divisor_out = jnp.squeeze(divisor, axis=axis)
-        is_zero = jnp.squeeze(scale, axis=axis) == zero
-    else:
-        divisor_out = divisor.reshape(())
-        is_zero = scale.reshape(()) == zero
-    squares_safe = jnp.where(is_zero, jnp.ones_like(squares), squares)
-    return jnp.where(is_zero, jnp.zeros_like(squares), divisor_out * jnp.sqrt(squares_safe))
+    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    axis_key = axis if axis is None or isinstance(axis, int) else tuple(axis)
+    return _scaled_norm_impl(arr, axis=axis_key, keepdims=keepdims)
 
 
 def safe_hypot(p: ArrayLike, q: ArrayLike) -> jax.Array:
