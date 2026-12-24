@@ -76,9 +76,10 @@ from substrax.control_flow.trees import (
     tree_equal,
 )
 from substrax.typing import PyTree
+from substrax.validation import validate_non_negative_int, validate_positive_int
 
 
-def checkpointed_while_loop[T](
+def checkpointed_while_loop[T](  # noqa: DOC503  # TypeError raised via substrax.validation
     cond_fun: Callable[[T], Any],
     body_fun: Callable[[T], T],
     init_val: T,
@@ -129,9 +130,17 @@ def checkpointed_while_loop[T](
         The final value, as ``lax.while_loop``.
 
     Raises:
-        ValueError: If neither ``max_steps`` nor ``checkpoints`` is given, or ``checkpoints``
-            is below one.
+        TypeError: If ``max_steps`` or ``checkpoints`` is a ``bool``, non-integer, or tracer.
+        ValueError: If neither ``max_steps`` nor ``checkpoints`` is given, ``max_steps`` is
+            negative, or ``checkpoints`` is below one.
     """
+    if max_steps is not None:
+        max_steps = validate_non_negative_int(max_steps, "max_steps")
+    if checkpoints is not None:
+        checkpoints = validate_positive_int(checkpoints, "checkpoints")
+    init_val = jtu.tree_map(fixed_asarray, init_val)
+    if max_steps == 0:
+        return init_val
     if checkpoints is None:
         if max_steps is None:
             raise ValueError(
@@ -154,11 +163,6 @@ def checkpointed_while_loop[T](
         else:
             checkpoints = math.floor(-1.5 + math.sqrt(2 * max_steps + 0.25)) + 1
             assert 2 * max_steps < ((checkpoints + 1) * (checkpoints + 2))  # noqa: S101  # ref
-    if checkpoints < 1:
-        raise ValueError("Must have at least one checkpoint")
-    init_val = jtu.tree_map(fixed_asarray, init_val)
-    if max_steps == 0:
-        return init_val
     if max_steps is not None:
         checkpoints = min(checkpoints, max_steps)
     cond_fun_, body_fun_, init_val_, buffers_ = common_rewrite(

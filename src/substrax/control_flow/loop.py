@@ -21,7 +21,7 @@ from substrax.control_flow.bounded import bounded_while_loop
 from substrax.control_flow.checkpointed import checkpointed_while_loop
 from substrax.control_flow.common import common_rewrite
 from substrax.typing import PyTree
-from substrax.validation import validate_positive_int
+from substrax.validation import validate_non_negative_int, validate_positive_int
 
 
 def _validate_remat_fields(
@@ -74,7 +74,7 @@ class RematConfig:
         _validate_remat_fields(self.policy, self.checkpoint_name_tag, self.prevent_cse)
 
 
-def while_loop[Carry](
+def while_loop[Carry](  # noqa: DOC503  # TypeError raised via substrax.validation
     cond_fun: Callable[[Carry], Any],
     body_fun: Callable[[Carry], Carry],
     init_val: Carry,
@@ -123,9 +123,13 @@ def while_loop[Carry](
         The final value, as ``lax.while_loop``.
 
     Raises:
-        ValueError: If ``kind`` is not one of the three, or is ``"bounded"`` without
-            ``max_steps``.
+        TypeError: If ``max_steps``, ``checkpoints``, or ``base`` is a ``bool``, non-integer,
+            or tracer.
+        ValueError: If ``kind`` is not one of the three, ``kind`` is ``"bounded"`` without
+            ``max_steps``, ``max_steps < 0``, ``checkpoints < 1``, or ``base < 2``.
     """
+    if max_steps is not None:
+        max_steps = validate_non_negative_int(max_steps, "max_steps")
     if kind == "lax":
         del kind, checkpoints, base
         cond_fun_, body_fun_, init_val_, _ = common_rewrite(

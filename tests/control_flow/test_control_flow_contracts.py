@@ -641,6 +641,164 @@ def test_loop_arguments_are_checked() -> None:
     assert int(out) == 3
 
 
+def _count_below_ten(counter: Any) -> Any:
+    return counter < 10
+
+
+def _increment_counter(counter: Any) -> Any:
+    return counter + 1
+
+
+@pytest.mark.parametrize("kind", ["lax", "checkpointed", "bounded"])
+def test_while_loop_max_steps_validation_for_every_kind(kind: Any) -> None:
+    """``while_loop`` validates ``max_steps`` uniformly across all three kinds."""
+    # PEP 357 integer scalar returns 3, eagerly and under jit (and preserves loop integer dtype).
+    eager_out = while_loop(
+        _count_below_ten,
+        _increment_counter,
+        jnp.asarray(0),
+        max_steps=np.int64(3),  # type: ignore[arg-type]
+        kind=kind,
+    )
+    jit_out = jax.jit(
+        lambda x0: while_loop(
+            _count_below_ten,
+            _increment_counter,
+            x0,
+            max_steps=np.int64(3),  # type: ignore[arg-type]
+            kind=kind,
+        )
+    )(jnp.asarray(0))
+    assert int(eager_out) == 3
+    assert int(jit_out) == 3
+
+    # max_steps=0 returns the initial value, eagerly and under jit.
+    init_val = jnp.asarray(7)
+    assert (
+        int(while_loop(_count_below_ten, _increment_counter, init_val, max_steps=0, kind=kind)) == 7
+    )
+    zero_jit = jax.jit(
+        lambda x0: while_loop(_count_below_ten, _increment_counter, x0, max_steps=0, kind=kind)
+    )(init_val)
+    assert int(zero_jit) == 7
+
+    for bad_type in (True, False, 2.5):
+        with pytest.raises(TypeError, match="max_steps"):
+            while_loop(
+                _count_below_ten,
+                _increment_counter,
+                jnp.asarray(0),
+                max_steps=bad_type,  # type: ignore[arg-type]
+                kind=kind,
+            )
+
+    with pytest.raises(ValueError, match="max_steps"):
+        while_loop(_count_below_ten, _increment_counter, jnp.asarray(0), max_steps=-1, kind=kind)
+
+
+def test_while_loop_checkpoints_and_base_validation() -> None:
+    """``checkpoints`` and ``base`` follow ``substrax.validation`` and require ``base >= 2``."""
+    # checkpoints on kind="checkpointed" with max_steps=3
+    assert (
+        int(
+            while_loop(
+                _count_below_ten,
+                _increment_counter,
+                jnp.asarray(0),
+                max_steps=3,
+                checkpoints=np.int64(2),  # type: ignore[arg-type]
+                kind="checkpointed",
+            )
+        )
+        == 3
+    )
+    assert (
+        int(
+            jax.jit(
+                lambda x0: while_loop(
+                    _count_below_ten,
+                    _increment_counter,
+                    x0,
+                    max_steps=3,
+                    checkpoints=np.int64(2),  # type: ignore[arg-type]
+                    kind="checkpointed",
+                )
+            )(jnp.asarray(0))
+        )
+        == 3
+    )
+    for bad_type in (True, False, 2.5):
+        with pytest.raises(TypeError, match="checkpoints"):
+            while_loop(
+                _count_below_ten,
+                _increment_counter,
+                jnp.asarray(0),
+                max_steps=3,
+                checkpoints=bad_type,  # type: ignore[arg-type]
+                kind="checkpointed",
+            )
+    for bad_value in (0, -1):
+        with pytest.raises(ValueError, match="checkpoints"):
+            while_loop(
+                _count_below_ten,
+                _increment_counter,
+                jnp.asarray(0),
+                max_steps=3,
+                checkpoints=bad_value,
+                kind="checkpointed",
+            )
+
+    # base on kind="bounded" with max_steps=3
+    assert (
+        int(
+            while_loop(
+                _count_below_ten,
+                _increment_counter,
+                jnp.asarray(0),
+                max_steps=3,
+                base=np.int64(2),  # type: ignore[arg-type]
+                kind="bounded",
+            )
+        )
+        == 3
+    )
+    assert (
+        int(
+            jax.jit(
+                lambda x0: while_loop(
+                    _count_below_ten,
+                    _increment_counter,
+                    x0,
+                    max_steps=3,
+                    base=np.int64(2),  # type: ignore[arg-type]
+                    kind="bounded",
+                )
+            )(jnp.asarray(0))
+        )
+        == 3
+    )
+    for bad_type in (True, False, 2.5):
+        with pytest.raises(TypeError, match="base"):
+            while_loop(
+                _count_below_ten,
+                _increment_counter,
+                jnp.asarray(0),
+                max_steps=3,
+                base=bad_type,  # type: ignore[arg-type]
+                kind="bounded",
+            )
+    for bad_value in (1, 0, -2):
+        with pytest.raises(ValueError, match="base"):
+            while_loop(
+                _count_below_ten,
+                _increment_counter,
+                jnp.asarray(0),
+                max_steps=3,
+                base=bad_value,
+                kind="bounded",
+            )
+
+
 def test_unvmap_reductions_reduce_over_the_batch() -> None:
     """Outside ``vmap`` each is its ``jnp`` reduction; under ``vmap`` it also reduces the batch."""
     flags = jnp.array([[True, False], [True, True]])

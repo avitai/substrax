@@ -44,9 +44,15 @@ and uses semantic versioning while the public API stabilizes.
     coerce PEP 357 integer scalars to plain `int`.
   - `struct_from_spec` and `struct_tree_from_specs`: raise `TypeError` (previously `ValueError`)
     for `bool` and non-integer shape entries, and accept PEP 357 integer scalars.
-  - `while_loop` (`kind="bounded"`) and `bounded_while_loop`: raise `TypeError` for `bool`
-    (previously accepted `True`/`False` as `1`/`0`) and non-integer `max_steps` (previously
-    `ValueError`), and accept PEP 357 integer scalars.
+  - `while_loop` (all `kind` values), `bounded_while_loop`, and `checkpointed_while_loop`:
+    validate `max_steps` (`>= 0`), `checkpoints` (`>= 1`), and `base` (`>= 2`) via
+    `substrax.validation` and pass plain Python `int`s internally. `bool` and non-integer values
+    now raise `TypeError` (previously `ValueError` for `max_steps` on `lax`/`checkpointed`,
+    accepted `True`/`False` for `bounded` `max_steps`, accepted non-integers for `checkpoints`,
+    or raised `ZeroDivisionError`/`RecursionError` for `base`); negative `max_steps` now raises
+    `ValueError` across all kinds (previously ran 0 steps on `lax` or raised a math domain error
+    on `checkpointed`); `base < 2` raises `ValueError` (previously `ZeroDivisionError` or math
+    domain error); PEP 357 integer scalars are accepted and coerced to plain `int`.
   - `OptimizerConfig`: accepts PEP 357 integer scalars for `max_consecutive_nonfinite`
     (previously `TypeError`) and coerces to plain `int`, keeping the signed `int32` upper bound.
   - `@pytest.mark.devices`: accepts PEP 357 integer scalars for `count` (previously

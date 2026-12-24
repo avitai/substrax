@@ -610,8 +610,6 @@ def common_rewrite(  # noqa: C901, PLR0915  # ported whole: nested rules, as in 
         buffer_val = _wrap_buffers(val, prev_pred, None)
         out = unvmap_any(cond_fun(buffer_val))
         if max_steps is not None:
-            if type(max_steps) is not int:
-                raise ValueError("`max_steps` must be a Python integer")
             out = out & (step < max_steps)
         # Need to allow being constant across the batch. This seems to arise in some
         # edge case when using `bounded_while_loop`, in which:
