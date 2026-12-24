@@ -15,9 +15,8 @@ and uses semantic versioning while the public API stabilizes.
   floor `eps` and `jax.default_matmul_precision("float32")`) from a single eigendecomposition,
   a 4-matmul (`8 d^3`) unscaled self-adjoint Daleckii-Krein linear primitive for first-order
   `jax.jvp` and `jax.grad` across both strictly SPD and floored spectra, and exact
-  arbitrary-order derivatives via the smooth interior operators and the structured
-  Riesz-projector decomposition `P f(M) P + f(eps) (I - P)` away from the `lambda == eps`
-  kink (#161, #174).
+  arbitrary-order derivatives via the unified Riesz-projector decomposition
+  `P f(M) P + f(eps) (I - P)` away from the `lambda == eps` kink (#161, #174).
 
 ### Breaking
 

@@ -17,26 +17,30 @@ through a self-adjoint Daleckii-Krein linear primitive sharing that same eigende
    no projector matmuls and no rescaling.
 2. **Higher-order forward and reverse-then-forward AD:** differentiating ``_spd_dk_apply_p``
    with respect to the matrix (invoked only at AD order >= 2, such as ``jvp(jvp)``,
-   ``jvp(grad)``, ``jax.hessian``, and third-order derivatives) delegates via ``jax.lax.cond``
-   to the smooth interior operator ``f(M)`` when all eigenvalues exceed ``eps``, and to the
+   ``jvp(grad)``, ``jax.hessian``, and third-order derivatives) always evaluates the unified
    Riesz spectral projector decomposition ``P f(M) P + f(eps) (I - P)`` with
    ``M = P A P + alpha (I - P)`` (Kato 1995, *Perturbation Theory for Linear Operators*,
    Ch. II, §1.4; Higham 2008, Ch. 1 and Ch. 3; JAX ``_pinv_jvp`` projector pattern in
-   ``jax/_src/numpy/linalg.py``) when any eigenvalue is floored. The projector derivative
-   ``dP`` solves the smooth block-commutator equation via ``jax.lax.custom_linear_solve``,
-   which supports arbitrary-order differentiation without forming ``(f(M) - f(eps) I)^{-1}``,
-   so second- and higher-order derivatives remain backward-stable uniformly in ``eps``
-   (including ``inv_sqrt`` at ``eps=1e-8``), away from the ``lambda == eps`` kink, while
-   executing under ``jax.numpy_dtype_promotion("strict")``, ``jax.debug_nans(True)``, and
+   ``jax/_src/numpy/linalg.py``). When all eigenvalues exceed ``eps``, ``P = I`` and
+   ``Q = 0`` so the decomposition reduces identically to ``f(M)`` with zero projector
+   perturbation ``dP = 0``. The projector derivative ``dP`` solves the smooth
+   block-commutator equation via ``jax.lax.custom_linear_solve``, which supports
+   arbitrary-order differentiation without forming ``(f(M) - f(eps) I)^{-1}``, so second-
+   and higher-order derivatives remain backward-stable uniformly in ``eps`` (including
+   ``inv_sqrt`` at ``eps=1e-8``), away from the ``lambda == eps`` kink, while executing under
+   ``jax.numpy_dtype_promotion("strict")``, ``jax.debug_nans(True)``, and
    ``jax.debug_infs(True)`` with at most one ``syevd`` call.
 
-Cost note under ``jax.vmap``:
-    For unbatched calls, ``jax.lax.cond`` executes only the active or floored higher-order
-    branch. Under ``jax.vmap``, XLA lowers ``jax.lax.cond`` to a ``select``, so batched
-    higher-order calls (such as ``vmap(jvp(grad))``) execute both ``_active_d2`` and
-    ``_floored_d2`` across the batch; measured CPU wall-time overhead at ``d=256``,
-    ``batch=8`` is approximately 1.12x for ``matrix_sqrtm``, 1.19x for ``matrix_inv_sqrtm``,
-    and 1.67x for ``matrix_log_spd`` relative to evaluating ``_direct_pfmp`` alone.
+Cost design note (unified higher-order path vs ``jax.lax.cond``):
+    Branching on ``all(raw_vals > eps)`` via ``jax.lax.cond`` lowers to a ``select`` under
+    ``jax.vmap``, forcing batched higher-order calls (``vmap(jvp(grad))``) to execute both
+    the interior and projector branches on every batch item (measured CPU ``float64`` at
+    ``d=256``, ``batch=8``: ``1.23x`` for ``matrix_sqrtm``, ``1.16x..1.21x`` for
+    ``matrix_inv_sqrtm``, and ``1.66x..1.67x`` for ``matrix_log_spd`` vs the projector path
+    alone). Evaluating ``_direct_pfmp`` directly without ``jax.lax.cond`` keeps batched
+    ``vmap(8) jvp(grad)`` at ``1.08x..1.17x`` (``matrix_sqrtm``), ``1.03x..1.08x``
+    (``matrix_inv_sqrtm``), and ``0.99x..1.01x`` (``matrix_log_spd``) across all-SPD and
+    mixed batches while keeping unbatched ``jvp(grad)`` within ``1.00x..1.12x``.
 """
 
 from __future__ import annotations
@@ -385,7 +389,7 @@ def _dk_apply_jvp(
     eps: float,
     kind: _SpectralKind,
 ) -> tuple[jax.Array, Any]:
-    """Differentiate the Daleckii-Krein operator using ``_interior_op`` or ``_direct_pfmp``."""
+    """Differentiate the Daleckii-Krein operator via the unified Riesz-projector path."""
     sym_mat, raw_vals, eigvecs, ds_sym = primals
     d_sym, _, _, d_ds = tangents
     out = _spd_dk_apply_p.bind(sym_mat, raw_vals, eigvecs, ds_sym, eps=eps, kind=kind)
@@ -401,32 +405,13 @@ def _dk_apply_jvp(
             # diagonal norms and P (I - P) does not leak ~10 u drift into dP / d^2P.
             col_norms = jnp.sqrt(jnp.sum(eigvecs * eigvecs, axis=-2, keepdims=True))
             unit_eigvecs = eigvecs / col_norms
-            eps_arr = jnp.asarray(eps, dtype=raw_vals.dtype)
-            all_active = jnp.all(raw_vals > eps_arr)
-            # Clamp raw_vals for the speculative _active_d2 branch when vmap lowers cond to select.
-            safe_vals = jnp.maximum(raw_vals, eps_arr)
-
-            def _active_d2(args: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
-                s, d, e = args
-                return jax.jvp(
-                    lambda m: jax.jvp(
-                        lambda x: _INTERIOR_OP[kind](x, safe_vals, unit_eigvecs), (m,), (e,)
-                    )[1],
-                    (s,),
-                    (d,),
-                )[1]
-
-            def _floored_d2(args: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
-                s, d, e = args
-                return jax.jvp(
-                    lambda m: jax.jvp(
-                        lambda x: _direct_pfmp(x, raw_vals, unit_eigvecs, eps, kind), (m,), (e,)
-                    )[1],
-                    (s,),
-                    (d,),
-                )[1]
-
-            d2 = jax.lax.cond(all_active, _active_d2, _floored_d2, (sym_mat, d_sym_sym, ds_sym))
+            d2 = jax.jvp(
+                lambda m: jax.jvp(
+                    lambda x: _direct_pfmp(x, raw_vals, unit_eigvecs, eps, kind), (m,), (ds_sym,)
+                )[1],
+                (sym_mat,),
+                (d_sym_sym,),
+            )[1]
         tangent_out = d2 if tangent_out is None else tangent_out + d2
     if tangent_out is None:
         tangent_out = ad.Zero(jax.core.ShapedArray(out.shape, out.dtype))
