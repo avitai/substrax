@@ -30,6 +30,9 @@ and uses semantic versioning while the public API stabilizes.
   `division_roundoff(dtype, *, backend=None)` supporting verified `'cpu'` and `'cuda'` backends
   for real floating-point dtypes, rejecting complex/non-floating dtypes with `TypeError` and
   unverified backends with `ValueError` (#172).
+- `substrax.math`: added `masked_mean(values, mask=None, *, axis=None, keepdims=False)` with
+  `as_bool_mask` broadcasting (matching `numpy.mean(..., where=...)`), masked non-finite
+  isolation, and `safe_divide` zero-denominator value and gradient semantics (#171).
 
 ### Changed
 

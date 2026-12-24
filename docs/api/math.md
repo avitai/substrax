@@ -30,7 +30,15 @@ active/floored spectra) and remain finite at the kink. All matrix multiplication
 import jax
 import jax.numpy as jnp
 
-from substrax.math import pow2_divisor, safe_atan2, safe_divide, safe_log, safe_norm, scaled_norm
+from substrax.math import (
+    masked_mean,
+    pow2_divisor,
+    safe_atan2,
+    safe_divide,
+    safe_log,
+    safe_norm,
+    scaled_norm,
+)
 
 zero = jnp.zeros(3)
 assert float(safe_norm(zero)) == 0.0
