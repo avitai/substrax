@@ -252,10 +252,14 @@ Pass the reference formula rather than the implementation under test so a wrong 
 widen its own threshold, and note that this `κ` conditions the mathematical map rather than internal
 evaluation cancellation. Both ratios are compared with `THRESHOLD`,
 LAPACK's `THRESH` of 30, one value for every check. `u` is half the machine epsilon
-(`unit_roundoff`), as in LAPACK's `dlamch`. On CUDA under XLA, `float32` division is not IEEE-754
-correctly rounded (`163,982` of `1,000,000` uniform `x / x != 1.0` and `297,736` of `1,000,000`
-`a / b` differing by up to 1 ULP on RTX 4090 with JAX 0.12.1); use `division_roundoff(dtype)`
-(`2 u` for `float32` on GPU, `u` otherwise) when deriving GPU division error bounds.
+(`unit_roundoff`), as in LAPACK's `dlamch`. On CUDA under XLA, `float32` division is lowered via
+`-nvptx-prec-divf32=1` (`openxla/xla` `xla/backends/gpu/target_lowering/nvptx_backend.cc:209-211`)
+to PTX `div.full.f32`, which the NVIDIA PTX ISA documents as having a maximum error of 2 ULP across
+the full range of inputs (giving a relative bound of `4 u` for normal quotients; as an illustration
+on an RTX 4090 with JAX 0.12.1 over `2,999,686` random normal `float32` pairs, the measured maximum
+was `2.47 u` / `2.05` ULP). Use `division_roundoff(dtype)` (`4 u` for `float32` on CUDA, `u` for
+CPU and CUDA `float16` / `bfloat16` / `float64`; raises `ValueError` for unverified backends) when
+deriving backend-aware division error bounds.
 
 `assert_ulp_against_reference` rounds the reference once to the result's dtype before counting
 units in the last place with `chex.assert_trees_all_close_ulp`. Without that rounding the count is
