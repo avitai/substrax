@@ -11,9 +11,11 @@ and uses semantic versioning while the public API stabilizes.
 
 - `substrax.math`: added shared differentiable symmetric positive-definite matrix functions
   `matrix_sqrtm`, `matrix_inv_sqrtm`, and `matrix_log_spd` (`substrax.math.spd`), evaluating
-  the cheap one-matmul primal `U diag(f(max(lambda, eps))) U^T` from a single eigendecomposition
-  with exact arbitrary-order derivatives across active, repeated, and floored spectra via the
-  Riesz spectral projector and `jax.lax.custom_linear_solve` (#161).
+  the cheap one-matmul primal `U diag(f(max(lambda, eps))) U^T` (with absolute eigenvalue
+  floor `eps` and `jax.default_matmul_precision("float32")`) from a single eigendecomposition,
+  a 4-matmul Daleckii-Krein first-order gradient on strictly SPD spectra via a single
+  invertible `jax.lax.custom_linear_solve`, and exact arbitrary-order derivatives away from
+  the `lambda == eps` kink across active, repeated, and floored spectra (#161, #174).
 
 ### Breaking
 

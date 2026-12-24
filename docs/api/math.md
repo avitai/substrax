@@ -17,6 +17,15 @@ Every primitive follows three invariants:
 3. **Full transform compatibility.** Every function composes cleanly under `jax.jit`, `jax.vmap`,
    `jax.jvp`, `jax.grad`, `jax.hessian`, and Flax NNX tree mode (`nnx.jit(..., graph=False)`).
 
+## Symmetric Positive-Definite Matrix Functions
+
+`matrix_sqrtm`, `matrix_inv_sqrtm`, and `matrix_log_spd` apply an explicit **absolute** eigenvalue
+floor `max(lambda, eps)` (`eps=1e-8` by default) rather than the zero-epsilon rule of the scalar
+primitives above. Because `max(lambda, eps)` has a kink at `lambda == eps`, derivatives are exact
+to all orders away from the kink (including repeated active, repeated floored, and mixed
+active/floored spectra) and remain finite at the kink. All matrix multiplications run under
+`jax.default_matmul_precision("float32")` (highest precision, no TF32/bfloat16 truncation).
+
 ```python
 import jax
 import jax.numpy as jnp

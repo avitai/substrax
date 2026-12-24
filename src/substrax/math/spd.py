@@ -2,23 +2,26 @@
 
 All three spectral operators (``matrix_sqrtm``, ``matrix_inv_sqrtm``, ``matrix_log_spd``)
 evaluate ``U diag(f(max(lambda, eps))) U^T`` in one matrix multiply on the value path from a
-single ``stop_gradient`` eigendecomposition, and compute arbitrary-order derivatives via a
-two-stage ``jax.lax.custom_linear_solve`` decomposition sharing that same eigendecomposition:
+single ``stop_gradient`` eigendecomposition, and compute first- and arbitrary-order
+derivatives through a single invertible ``jax.lax.custom_linear_solve`` sharing that same
+eigendecomposition:
 
-1. **Riesz spectral projector** ``P_+(A)``: analytic away from the floor kink
-   (``lambda_i != eps``) even when active or floored eigenvalues are repeated. Its Frechet
-   derivative satisfies the symmetric positive-definite commutator system
-   ``P H P + Q H Q + P (A H - H A) Q - Q (A H - H A) P = P dA Q + Q dA P`` (``Q = I - P``).
-2. **Well-conditioned interior operator** ``f(M)`` on ``M = P A P + alpha Q`` where
-   ``alpha`` is the stopped maximum active eigenvalue (or ``1.0`` when all modes are
-   floored), so ``kappa(M) <= kappa(A_+)`` and ``f(eps)`` never multiplies float32
-   ``Q``-subspace rounding noise. The differentiated expression ``P f(M) P + f(eps) Q`` is an
-   exact identity independent of ``alpha`` to all derivative orders.
+1. **First-order forward and reverse AD (4 matmuls):** the ``solve`` callback applies the
+   shifted Daleckii-Krein operator ``U (K_tilde * (U^T rhs U)) U^T`` where ``K_tilde`` equals
+   the exact divided-difference kernel on active-active (``PP``) and active-floored
+   (``PQ``/``QP``) blocks and ``1`` on the floored-floored (``QQ``) block. Subtracting
+   ``Q ds Q`` (skipped via ``jax.lax.cond`` whenever all eigenvalues exceed ``eps``) yields
+   the exact Daleckii-Krein derivative at 4-matmul cost on strictly SPD inputs.
+2. **Higher-order forward and reverse-then-forward AD:** the ``matvec`` callback of
+   ``custom_linear_solve`` (never called on first-order value, JVP, or ``jax.grad``) encodes
+   the exact symmetric inverse operator across ``PP`` (Lyapunov / ``S H M + M H S`` /
+   ``D(expm)(L)``), ``PQ``/``QP`` (commutator composed with ``(P (f(M) - f(eps) I) P + Q)^{-1}``),
+   and ``QQ`` (``Q H Q``) using the differentiable Riesz spectral projector ``P_+(A)``.
 
 Because every ``jax.lax.custom_linear_solve`` satisfies ``matvec(solve(matvec, b)) == b``
 identically, first-, second-, and higher-order forward- and reverse-mode derivatives are
-exact away from the kink (including repeated active, repeated floored, and mixed
-active/floored spectra), remain finite at the kink, and execute under
+exact away from the ``lambda == eps`` kink (including repeated active, repeated floored, and
+mixed active/floored spectra), remain finite at the kink, and execute under
 ``jax.numpy_dtype_promotion("strict")``, ``jax.debug_nans(True)``, and
 ``jax.debug_infs(True)`` with at most one ``syevd`` call.
 """
@@ -58,8 +61,9 @@ def _symmetrize(mat: jax.Array) -> jax.Array:
 
 def _spectral_apply(eigvecs: jax.Array, kernel: jax.Array, rhs: jax.Array) -> jax.Array:
     """Apply a symmetric spectral Hadamard kernel ``U (K * (U^T R U)) U^T`` batch-safely."""
-    eigvecs_t = jnp.swapaxes(eigvecs, -1, -2)
-    return eigvecs @ (kernel * (eigvecs_t @ rhs @ eigvecs)) @ eigvecs_t
+    with jax.default_matmul_precision("float32"):
+        eigvecs_t = jnp.swapaxes(eigvecs, -1, -2)
+        return eigvecs @ (kernel * (eigvecs_t @ rhs @ eigvecs)) @ eigvecs_t
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(3,))
@@ -67,12 +71,13 @@ def _spd_active_projector(
     sym_mat: jax.Array, raw_vals: jax.Array, eigvecs: jax.Array, eps: float
 ) -> jax.Array:
     """Orthogonal Riesz spectral projector ``P_+`` onto eigenvalues strictly above ``eps``."""
-    dtype = sym_mat.dtype
-    active = raw_vals > eps
-    all_active = jnp.all(active, axis=-1, keepdims=True)[..., None]
-    eye = jnp.eye(sym_mat.shape[-1], dtype=dtype)
-    p_proj = (eigvecs * active.astype(dtype)[..., None, :]) @ jnp.swapaxes(eigvecs, -1, -2)
-    return jnp.where(all_active, eye, p_proj)
+    with jax.default_matmul_precision("float32"):
+        dtype = sym_mat.dtype
+        active = raw_vals > eps
+        all_active = jnp.all(active, axis=-1, keepdims=True)[..., None]
+        eye = jnp.eye(sym_mat.shape[-1], dtype=dtype)
+        p_proj = (eigvecs * active.astype(dtype)[..., None, :]) @ jnp.swapaxes(eigvecs, -1, -2)
+        return jnp.where(all_active, eye, p_proj)
 
 
 def _spd_active_projector_jvp(
@@ -81,37 +86,39 @@ def _spd_active_projector_jvp(
     tangents: tuple[jax.Array, jax.Array, jax.Array],
 ) -> tuple[jax.Array, jax.Array]:
     """Arbitrary-order JVP of ``P_+(A)`` via the exact SPD commutator solve."""
-    sym_mat, raw_vals, eigvecs = primals
-    ds, _, _ = tangents
-    dtype = sym_mat.dtype
-    active = raw_vals > eps
-    eye = jnp.eye(sym_mat.shape[-1], dtype=dtype)
-    p = _spd_active_projector(sym_mat, raw_vals, eigvecs, eps)
-    q = eye - p
+    with jax.default_matmul_precision("float32"):
+        sym_mat, raw_vals, eigvecs = primals
+        ds, _, _ = tangents
+        dtype = sym_mat.dtype
+        active = raw_vals > eps
+        eye = jnp.eye(sym_mat.shape[-1], dtype=dtype)
+        p = _spd_active_projector(sym_mat, raw_vals, eigvecs, eps)
+        q = eye - p
 
-    # Block eigenvalues in the eigenbasis of A: 1 on (++, --) and |lambda_i - lambda_j| > 0
-    # on (+-, -+). Zero-gap pairs within a cluster stay in same_block with kernel 1 and
-    # zero RHS, avoiding division by small gaps even at repeated eigenvalues or the kink.
-    same_block = (active[..., :, None] & active[..., None, :]) | (
-        (~active[..., :, None]) & (~active[..., None, :])
-    )
-    abs_gap = jnp.abs(raw_vals[..., :, None] - raw_vals[..., None, :])
-    one = jnp.ones((), dtype=dtype)
-    safe_gap = jnp.where(same_block, one, abs_gap)
-    inv_kernel = jnp.where(same_block, one, one / safe_gap)
+        # Block eigenvalues in the eigenbasis of A: 1 on (++, --) and |lambda_i - lambda_j| > 0
+        # on (+-, -+). Zero-gap pairs within a cluster stay in same_block with kernel 1 and
+        # zero RHS, avoiding division by small gaps even at repeated eigenvalues or the kink.
+        same_block = (active[..., :, None] & active[..., None, :]) | (
+            (~active[..., :, None]) & (~active[..., None, :])
+        )
+        abs_gap = jnp.abs(raw_vals[..., :, None] - raw_vals[..., None, :])
+        one = jnp.ones((), dtype=dtype)
+        safe_gap = jnp.where(same_block, one, abs_gap)
+        inv_kernel = jnp.where(same_block, one, one / safe_gap)
 
-    def _commutator_matvec(h: jax.Array) -> jax.Array:
-        comm = sym_mat @ h - h @ sym_mat
-        return p @ h @ p + q @ h @ q + p @ comm @ q - q @ comm @ p
+        def _commutator_matvec(h: jax.Array) -> jax.Array:
+            with jax.default_matmul_precision("float32"):
+                comm = sym_mat @ h - h @ sym_mat
+                return p @ h @ p + q @ h @ q + p @ comm @ q - q @ comm @ p
 
-    rhs = p @ ds @ q + q @ ds @ p
-    dp = jax.lax.custom_linear_solve(
-        _commutator_matvec,
-        rhs,
-        solve=lambda _mv, r: _spectral_apply(eigvecs, inv_kernel, r),
-        symmetric=True,
-    )
-    return p, dp
+        rhs = p @ ds @ q + q @ ds @ p
+        dp = jax.lax.custom_linear_solve(
+            _commutator_matvec,
+            rhs,
+            solve=lambda _mv, r: _spectral_apply(eigvecs, inv_kernel, r),
+            symmetric=True,
+        )
+        return p, dp
 
 
 _spd_active_projector.defjvp(_spd_active_projector_jvp)
@@ -121,7 +128,8 @@ _spd_active_projector.defjvp(_spd_active_projector_jvp)
 def _interior_sqrt(m_mat: jax.Array, eigvals: jax.Array, eigvecs: jax.Array) -> jax.Array:
     """Smooth interior SPD square root sharing precomputed ``eigh`` of ``m_mat``."""
     del m_mat
-    return (eigvecs * jnp.sqrt(eigvals)[..., None, :]) @ jnp.swapaxes(eigvecs, -1, -2)
+    with jax.default_matmul_precision("float32"):
+        return (eigvecs * jnp.sqrt(eigvals)[..., None, :]) @ jnp.swapaxes(eigvecs, -1, -2)
 
 
 def _interior_sqrt_jvp(
@@ -129,19 +137,25 @@ def _interior_sqrt_jvp(
     tangents: tuple[jax.Array, jax.Array, jax.Array],
 ) -> tuple[jax.Array, jax.Array]:
     """Arbitrary-order JVP solving ``X @ dX + dX @ X = dM`` on strictly PD ``M``."""
-    m_mat, eigvals, eigvecs = primals
-    dm, _, _ = tangents
-    ds = _symmetrize(dm)
-    sqrt_vals = jnp.sqrt(eigvals)
-    x = _interior_sqrt(m_mat, eigvals, eigvecs)
-    kernel = 1.0 / (sqrt_vals[..., :, None] + sqrt_vals[..., None, :])
-    dx = jax.lax.custom_linear_solve(
-        lambda h: x @ h + h @ x,
-        ds,
-        solve=lambda _mv, rhs: _spectral_apply(eigvecs, kernel, rhs),
-        symmetric=True,
-    )
-    return x, dx
+    with jax.default_matmul_precision("float32"):
+        m_mat, eigvals, eigvecs = primals
+        dm, _, _ = tangents
+        ds = _symmetrize(dm)
+        sqrt_vals = jnp.sqrt(eigvals)
+        x = _interior_sqrt(m_mat, eigvals, eigvecs)
+        kernel = 1.0 / (sqrt_vals[..., :, None] + sqrt_vals[..., None, :])
+
+        def _lyapunov_matvec(h: jax.Array) -> jax.Array:
+            with jax.default_matmul_precision("float32"):
+                return x @ h + h @ x
+
+        dx = jax.lax.custom_linear_solve(
+            _lyapunov_matvec,
+            ds,
+            solve=lambda _mv, rhs: _spectral_apply(eigvecs, kernel, rhs),
+            symmetric=True,
+        )
+        return x, dx
 
 
 _interior_sqrt.defjvp(_interior_sqrt_jvp)
@@ -151,7 +165,8 @@ _interior_sqrt.defjvp(_interior_sqrt_jvp)
 def _interior_inv_sqrt(m_mat: jax.Array, eigvals: jax.Array, eigvecs: jax.Array) -> jax.Array:
     """Smooth interior SPD inverse square root sharing precomputed ``eigh`` of ``m_mat``."""
     del m_mat
-    return (eigvecs * (1.0 / jnp.sqrt(eigvals))[..., None, :]) @ jnp.swapaxes(eigvecs, -1, -2)
+    with jax.default_matmul_precision("float32"):
+        return (eigvecs * (1.0 / jnp.sqrt(eigvals))[..., None, :]) @ jnp.swapaxes(eigvecs, -1, -2)
 
 
 def _interior_inv_sqrt_jvp(
@@ -159,21 +174,27 @@ def _interior_inv_sqrt_jvp(
     tangents: tuple[jax.Array, jax.Array, jax.Array],
 ) -> tuple[jax.Array, jax.Array]:
     """Arbitrary-order JVP solving ``S @ dY + dY @ S = -Y @ dM @ Y`` with ``S = M^{1/2}``."""
-    m_mat, eigvals, eigvecs = primals
-    dm, _, _ = tangents
-    ds = _symmetrize(dm)
-    sqrt_vals = jnp.sqrt(eigvals)
-    y = _interior_inv_sqrt(m_mat, eigvals, eigvecs)
-    sqrt_m = _interior_sqrt(m_mat, eigvals, eigvecs)
-    kernel = 1.0 / (sqrt_vals[..., :, None] + sqrt_vals[..., None, :])
-    rhs = _symmetrize(-(y @ ds @ y))
-    dy = jax.lax.custom_linear_solve(
-        lambda h: sqrt_m @ h + h @ sqrt_m,
-        rhs,
-        solve=lambda _mv, r: _spectral_apply(eigvecs, kernel, r),
-        symmetric=True,
-    )
-    return y, dy
+    with jax.default_matmul_precision("float32"):
+        m_mat, eigvals, eigvecs = primals
+        dm, _, _ = tangents
+        ds = _symmetrize(dm)
+        sqrt_vals = jnp.sqrt(eigvals)
+        y = _interior_inv_sqrt(m_mat, eigvals, eigvecs)
+        sqrt_m = _interior_sqrt(m_mat, eigvals, eigvecs)
+        kernel = 1.0 / (sqrt_vals[..., :, None] + sqrt_vals[..., None, :])
+        rhs = _symmetrize(-(y @ ds @ y))
+
+        def _lyapunov_matvec(h: jax.Array) -> jax.Array:
+            with jax.default_matmul_precision("float32"):
+                return sqrt_m @ h + h @ sqrt_m
+
+        dy = jax.lax.custom_linear_solve(
+            _lyapunov_matvec,
+            rhs,
+            solve=lambda _mv, r: _spectral_apply(eigvecs, kernel, r),
+            symmetric=True,
+        )
+        return y, dy
 
 
 _interior_inv_sqrt.defjvp(_interior_inv_sqrt_jvp)
@@ -183,20 +204,14 @@ _interior_inv_sqrt.defjvp(_interior_inv_sqrt_jvp)
 def _interior_log(m_mat: jax.Array, eigvals: jax.Array, eigvecs: jax.Array) -> jax.Array:
     """Smooth interior SPD matrix logarithm sharing precomputed ``eigh`` of ``m_mat``."""
     del m_mat
-    return (eigvecs * jnp.log(eigvals)[..., None, :]) @ jnp.swapaxes(eigvecs, -1, -2)
+    with jax.default_matmul_precision("float32"):
+        return (eigvecs * jnp.log(eigvals)[..., None, :]) @ jnp.swapaxes(eigvecs, -1, -2)
 
 
-def _interior_log_jvp(
-    primals: tuple[jax.Array, jax.Array, jax.Array],
-    tangents: tuple[jax.Array, jax.Array, jax.Array],
-) -> tuple[jax.Array, jax.Array]:
-    """Arbitrary-order JVP inverting ``D(expm)(L)[dL] = dM`` on strictly PD ``M``."""
-    m_mat, eigvals, eigvecs = primals
-    dm, _, _ = tangents
-    ds = _symmetrize(dm)
-    dtype = m_mat.dtype
+def _log_loewner_kernel(eigvals: jax.Array) -> jax.Array:
+    """Three-region cancellation-free Daleckii-Krein kernel for ``log`` on strictly PD spectra."""
+    dtype = eigvals.dtype
     log_e = jnp.log(eigvals)
-    log_m = _interior_log(m_mat, eigvals, eigvecs)
     eig_diff = eigvals[..., :, None] - eigvals[..., None, :]
     eig_sum = eigvals[..., :, None] + eigvals[..., None, :]
     t = eig_diff / eig_sum
@@ -214,18 +229,32 @@ def _interior_log_jvp(
     phi_small = (2.0 * poly) / eig_sum
     diff_safe = jnp.where(wide, eig_diff, one)
     phi_wide = (log_e[..., :, None] - log_e[..., None, :]) / diff_safe
-    kernel = jnp.where(small, phi_small, jnp.where(wide, phi_wide, phi_mid))
+    return jnp.where(small, phi_small, jnp.where(wide, phi_wide, phi_mid))
 
-    def _expm_jvp(h: jax.Array) -> jax.Array:
-        return jax.jvp(_expm, (log_m,), (h,))[1]
 
-    dlog = jax.lax.custom_linear_solve(
-        _expm_jvp,
-        ds,
-        solve=lambda _mv, rhs: _spectral_apply(eigvecs, kernel, rhs),
-        symmetric=True,
-    )
-    return log_m, dlog
+def _interior_log_jvp(
+    primals: tuple[jax.Array, jax.Array, jax.Array],
+    tangents: tuple[jax.Array, jax.Array, jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Arbitrary-order JVP inverting ``D(expm)(L)[dL] = dM`` on strictly PD ``M``."""
+    with jax.default_matmul_precision("float32"):
+        m_mat, eigvals, eigvecs = primals
+        dm, _, _ = tangents
+        ds = _symmetrize(dm)
+        log_m = _interior_log(m_mat, eigvals, eigvecs)
+        kernel = _log_loewner_kernel(eigvals)
+
+        def _expm_jvp(h: jax.Array) -> jax.Array:
+            with jax.default_matmul_precision("float32"):
+                return jax.jvp(_expm, (log_m,), (h,))[1]
+
+        dlog = jax.lax.custom_linear_solve(
+            _expm_jvp,
+            ds,
+            solve=lambda _mv, rhs: _spectral_apply(eigvecs, kernel, rhs),
+            symmetric=True,
+        )
+        return log_m, dlog
 
 
 _interior_log.defjvp(_interior_log_jvp)
@@ -244,26 +273,101 @@ _INTERIOR_OP: dict[_SpectralKind, Callable[[jax.Array, jax.Array, jax.Array], ja
 }
 
 
-def _structured_floored_spectral(
+def _dk_kernel_pp(m_vals: jax.Array, kind: _SpectralKind) -> jax.Array:
+    """Cancellation-free Daleckii-Krein kernel on the active-active (``PP``) block."""
+    one = jnp.ones((), dtype=m_vals.dtype)
+    if kind == "sqrt":
+        s = jnp.sqrt(m_vals)
+        return one / (s[..., :, None] + s[..., None, :])
+    if kind == "inv_sqrt":
+        s = jnp.sqrt(m_vals)
+        return -one / (s[..., :, None] * s[..., None, :] * (s[..., :, None] + s[..., None, :]))
+    return _log_loewner_kernel(m_vals)
+
+
+def _dk_kernel_shifted(raw_vals: jax.Array, eps: float, kind: _SpectralKind) -> jax.Array:
+    """Invertible Daleckii-Krein kernel: exact on ``PP``/``PQ``/``QP`` and ``1`` on ``QQ``."""
+    dtype = raw_vals.dtype
+    one = jnp.ones((), dtype=dtype)
+    eps_arr = jnp.asarray(eps, dtype=dtype)
+    active = raw_vals > eps_arr
+    m_vals = jnp.maximum(raw_vals, eps_arr)
+    same_q = (~active[..., :, None]) & (~active[..., None, :])
+    both_p = active[..., :, None] & active[..., None, :]
+    cross = active[..., :, None] ^ active[..., None, :]
+    fa = _SCALAR_FN[kind](m_vals)
+    diff_lam = raw_vals[..., :, None] - raw_vals[..., None, :]
+    safe_diff = jnp.where(cross, diff_lam, one)
+    k_cross = (fa[..., :, None] - fa[..., None, :]) / safe_diff
+    k_pp = _dk_kernel_pp(m_vals, kind)
+    return jnp.where(same_q, one, jnp.where(both_p, k_pp, k_cross))
+
+
+def _interior_inverse_matvec(
+    m_mat: jax.Array,
+    m_vals: jax.Array,
+    eigvecs: jax.Array,
+    f_m: jax.Array,
+    php: jax.Array,
+    kind: _SpectralKind,
+) -> jax.Array:
+    """Apply the symmetric inverse of ``D(f)(M)`` on the ``PP`` block."""
+    if kind == "sqrt":
+        return f_m @ php + php @ f_m
+    if kind == "inv_sqrt":
+        sqrt_m = _interior_sqrt(m_mat, m_vals, eigvecs)
+        return -(sqrt_m @ php @ m_mat + m_mat @ php @ sqrt_m)
+    return jax.jvp(_expm, (f_m,), (php,))[1]
+
+
+def _shifted_inverse_matvec(
     sym_mat: jax.Array,
     raw_vals: jax.Array,
     eigvecs: jax.Array,
     eps: float,
     kind: _SpectralKind,
+    h: jax.Array,
 ) -> jax.Array:
-    """Differentiable ``P f(M) P + f(eps) Q`` split used exclusively on tangent paths."""
-    dtype = sym_mat.dtype
-    active = raw_vals > eps
-    one = jnp.ones((), dtype=dtype)
-    has_active = jnp.any(active, axis=-1, keepdims=True)
-    alpha = jnp.where(has_active, jnp.max(raw_vals, axis=-1, keepdims=True), one)
-    m_vals = jnp.where(active, raw_vals, alpha)
-    eye = jnp.eye(sym_mat.shape[-1], dtype=dtype)
-    p = _spd_active_projector(sym_mat, raw_vals, eigvecs, eps)
-    q = eye - p
-    m_mat = p @ sym_mat @ p + alpha[..., None] * q
-    f_eps = _SCALAR_FN[kind](jnp.asarray(eps, dtype=dtype))
-    return p @ _INTERIOR_OP[kind](m_mat, m_vals, eigvecs) @ p + f_eps * q
+    """Exact symmetric inverse of ``_dk_kernel_shifted``, evaluated only at AD order >= 2."""
+    with jax.default_matmul_precision("float32"):
+        dtype = sym_mat.dtype
+        active = raw_vals > eps
+        one = jnp.ones((), dtype=dtype)
+        zero = jnp.zeros((), dtype=dtype)
+        has_active = jnp.any(active, axis=-1, keepdims=True)
+        alpha = jnp.where(has_active, jnp.max(raw_vals, axis=-1, keepdims=True), one)
+        m_vals = jnp.where(active, raw_vals, alpha)
+        eye = jnp.eye(sym_mat.shape[-1], dtype=dtype)
+        p = _spd_active_projector(sym_mat, raw_vals, eigvecs, eps)
+        q = eye - p
+        m_mat = p @ sym_mat @ p + alpha[..., None] * q
+        f_eps = _SCALAR_FN[kind](jnp.asarray(eps, dtype=dtype))
+        f_m = _INTERIOR_OP[kind](m_mat, m_vals, eigvecs)
+
+        php = p @ h @ p
+        l_pp = p @ _interior_inverse_matvec(m_mat, m_vals, eigvecs, f_m, php, kind) @ p
+
+        # PQ/QP block: D^{-1} P (A H - H A) Q + transpose, where D = P (f(M) - f(eps) I) P + Q.
+        d_op = p @ (f_m - f_eps * eye) @ p + q
+        raw_d_eig = _SCALAR_FN[kind](m_vals) - f_eps
+        safe_d = active & (raw_d_eig != zero)
+        inv_d_eig = jnp.where(safe_d, one / jnp.where(safe_d, raw_d_eig, one), one)
+
+        def _inv_d_left(rhs: jax.Array) -> jax.Array:
+            with jax.default_matmul_precision("float32"):
+                return jax.lax.custom_linear_solve(
+                    lambda x: d_op @ x,
+                    rhs,
+                    solve=lambda _mv, r: (
+                        (eigvecs * inv_d_eig[..., None, :]) @ (jnp.swapaxes(eigvecs, -1, -2) @ r)
+                    ),
+                    symmetric=True,
+                )
+
+        comm = sym_mat @ h - h @ sym_mat
+        pq_term = _inv_d_left(p @ comm @ q)
+        l_cross = pq_term + jnp.swapaxes(pq_term, -1, -2)
+        return l_pp + l_cross + q @ h @ q
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(3, 4))
@@ -274,10 +378,11 @@ def _floored_spectral(
     eps: float,
     kind: _SpectralKind,
 ) -> jax.Array:
-    """One-matmul primal ``U diag(f(max(lambda, eps))) U^T`` with structured higher-order JVP."""
-    eps_arr = jnp.asarray(eps, dtype=sym_mat.dtype)
-    scaled_vals = _SCALAR_FN[kind](jnp.maximum(raw_vals, eps_arr))
-    return (eigvecs * scaled_vals[..., None, :]) @ jnp.swapaxes(eigvecs, -1, -2)
+    """One-matmul primal ``U diag(f(max(lambda, eps))) U^T`` with 4-matmul first-order AD."""
+    with jax.default_matmul_precision("float32"):
+        eps_arr = jnp.asarray(eps, dtype=sym_mat.dtype)
+        scaled_vals = _SCALAR_FN[kind](jnp.maximum(raw_vals, eps_arr))
+        return (eigvecs * scaled_vals[..., None, :]) @ jnp.swapaxes(eigvecs, -1, -2)
 
 
 def _floored_spectral_jvp(
@@ -286,16 +391,40 @@ def _floored_spectral_jvp(
     primals: tuple[jax.Array, jax.Array, jax.Array],
     tangents: tuple[jax.Array, jax.Array, jax.Array],
 ) -> tuple[jax.Array, jax.Array]:
-    """Keep the cheap one-matmul primal while differentiating the exact Riesz-projector split."""
-    sym_mat, raw_vals, eigvecs = primals
-    ds, _, _ = tangents
-    out = _floored_spectral(sym_mat, raw_vals, eigvecs, eps, kind)
-    _, d_out = jax.jvp(
-        lambda s: _structured_floored_spectral(s, raw_vals, eigvecs, eps, kind),
-        (sym_mat,),
-        (ds,),
-    )
-    return out, d_out
+    """4-matmul Daleckii-Krein first-order AD with exact arbitrary-order implicit matvec."""
+    with jax.default_matmul_precision("float32"):
+        sym_mat, raw_vals, eigvecs = primals
+        ds, _, _ = tangents
+        ds_sym = _symmetrize(ds)
+        out = _floored_spectral(sym_mat, raw_vals, eigvecs, eps, kind)
+        # Re-normalize syevd eigenvector columns (O(d^2), zero matmuls) so P = U_+ U_+^T has
+        # unit diagonal norms and P (I - P) does not leak ~10 u column-norm drift into dP / d^2P.
+        col_norms = jnp.sqrt(jnp.sum(eigvecs * eigvecs, axis=-2, keepdims=True))
+        unit_eigvecs = eigvecs / col_norms
+        k_shifted = _dk_kernel_shifted(raw_vals, eps, kind)
+
+        z = jax.lax.custom_linear_solve(
+            lambda h: _shifted_inverse_matvec(sym_mat, raw_vals, unit_eigvecs, eps, kind, h),
+            ds_sym,
+            solve=lambda _mv, r: _spectral_apply(unit_eigvecs, k_shifted, r),
+            symmetric=True,
+        )
+        eye = jnp.eye(sym_mat.shape[-1], dtype=sym_mat.dtype)
+        all_active = jnp.all(raw_vals > eps)
+
+        def _q_ds_q(args: tuple[jax.Array, jax.Array]) -> jax.Array:
+            with jax.default_matmul_precision("float32"):
+                s, v = args
+                q = eye - _spd_active_projector(s, raw_vals, unit_eigvecs, eps)
+                return q @ v @ q
+
+        q_ds_q = jax.lax.cond(
+            all_active,
+            lambda args: jnp.zeros_like(args[1]),
+            _q_ds_q,
+            (sym_mat, ds_sym),
+        )
+        return out, z - q_ds_q
 
 
 _floored_spectral.defjvp(_floored_spectral_jvp)
@@ -303,65 +432,79 @@ _floored_spectral.defjvp(_floored_spectral_jvp)
 
 def _apply_spd_spectral(matrix: ArrayLike, eps: float, kind: _SpectralKind, name: str) -> jax.Array:
     """Validate, cast, run one ``stop_gradient`` ``eigh``, and apply ``_floored_spectral``."""
-    arr = jnp.asarray(matrix)
-    _validate_square_matrix(arr, name)
-    dtype = working_float_dtype(arr)
-    mat = arr if arr.dtype == dtype else arr.astype(dtype)
-    sym_mat = _symmetrize(mat)
-    raw_vals, eigvecs = jnp.linalg.eigh(jax.lax.stop_gradient(sym_mat))
-    return _floored_spectral(sym_mat, raw_vals, eigvecs, float(eps), kind)
+    with jax.default_matmul_precision("float32"):
+        arr = jnp.asarray(matrix)
+        _validate_square_matrix(arr, name)
+        dtype = working_float_dtype(arr)
+        mat = arr if arr.dtype == dtype else arr.astype(dtype)
+        sym_mat = _symmetrize(mat)
+        raw_vals, eigvecs = jnp.linalg.eigh(jax.lax.stop_gradient(sym_mat))
+        return _floored_spectral(sym_mat, raw_vals, eigvecs, float(eps), kind)
 
 
-def matrix_sqrtm(matrix: ArrayLike, *, eps: float = _DEFAULT_EPS) -> jax.Array:
+def matrix_sqrtm(matrix: ArrayLike, *, eps: float = _DEFAULT_EPS) -> jax.Array:  # noqa: DOC502
     """Square root of a symmetric positive semi-definite matrix by eigendecomposition.
 
-    Eigenvalues are floored at ``eps`` before the square root, keeping the result real and
-    finite for covariance matrices that are only semi-definite in floating point while
-    supporting exact arbitrary-order differentiation away from the ``lambda == eps`` kink
-    (including repeated active, repeated floored, and mixed active/floored modes).
+    Eigenvalues are clamped with an absolute floor ``max(lambda, eps)`` before the square root,
+    keeping the result real and finite for covariance matrices that are only semi-definite in
+    floating point while supporting exact arbitrary-order differentiation away from the
+    ``lambda == eps`` kink (including repeated active, repeated floored, and mixed
+    active/floored modes). All matrix multiplications run at ``float32`` highest precision
+    (no TF32/bfloat16 truncation).
 
     Args:
         matrix: Symmetric positive semi-definite matrix with shape ``(..., d, d)``.
-        eps: Floor applied to the eigenvalues.
+        eps: Absolute eigenvalue floor applied before ``sqrt``.
 
     Returns:
         The matrix square root with shape ``(..., d, d)``.
+
+    Raises:
+        ValueError: If ``matrix`` has fewer than 2 dimensions or non-square trailing axes.
     """
     return _apply_spd_spectral(matrix, eps, "sqrt", "matrix_sqrtm")
 
 
-def matrix_inv_sqrtm(matrix: ArrayLike, *, eps: float = _DEFAULT_EPS) -> jax.Array:
+def matrix_inv_sqrtm(matrix: ArrayLike, *, eps: float = _DEFAULT_EPS) -> jax.Array:  # noqa: DOC502
     """Inverse square root ``A^{-1/2}`` of a symmetric positive-definite matrix.
 
-    Eigenvalues are floored at ``eps``; exact arbitrary-order forward- and reverse-mode
-    derivatives hold away from the ``lambda == eps`` kink across repeated active, repeated
-    floored, and mixed active/floored modes.
+    Eigenvalues are clamped with an absolute floor ``max(lambda, eps)``; exact arbitrary-order
+    forward- and reverse-mode derivatives hold away from the ``lambda == eps`` kink across
+    repeated active, repeated floored, and mixed active/floored modes. All matrix
+    multiplications run at ``float32`` highest precision (no TF32/bfloat16 truncation).
 
     Args:
         matrix: Symmetric positive-definite matrix with shape ``(..., d, d)``.
-        eps: Floor applied to the eigenvalues.
+        eps: Absolute eigenvalue floor applied before ``lambda**(-1/2)``.
 
     Returns:
         The inverse matrix square root with shape ``(..., d, d)``.
+
+    Raises:
+        ValueError: If ``matrix`` has fewer than 2 dimensions or non-square trailing axes.
     """
     return _apply_spd_spectral(matrix, eps, "inv_sqrt", "matrix_inv_sqrtm")
 
 
-def matrix_log_spd(matrix: ArrayLike, *, eps: float = _DEFAULT_EPS) -> jax.Array:
+def matrix_log_spd(matrix: ArrayLike, *, eps: float = _DEFAULT_EPS) -> jax.Array:  # noqa: DOC502
     """Matrix logarithm ``log(A)`` of a symmetric positive-definite matrix.
 
-    Eigenvalues are floored at ``eps`` via the differentiable Riesz spectral projector and
-    inverted through a three-region Daleckii-Krein kernel (Taylor series for ``|t| < 1e-3``,
-    ``arctanh(t)/t`` for ``1e-3 <= |t| < 0.5``, and direct ``(log l_i - log l_j) / (l_i - l_j)``
-    for wide ratios ``|t| >= 0.5``), yielding exact arbitrary-order derivatives away from
-    the ``lambda == eps`` kink.
+    Eigenvalues are clamped with an absolute floor ``max(lambda, eps)`` via the differentiable
+    Riesz spectral projector and inverted through a three-region Daleckii-Krein kernel (Taylor
+    series for ``|t| < 1e-3``, ``arctanh(t)/t`` for ``1e-3 <= |t| < 0.5``, and direct
+    ``(log l_i - log l_j) / (l_i - l_j)`` for wide ratios ``|t| >= 0.5``), yielding exact
+    arbitrary-order derivatives away from the ``lambda == eps`` kink. All matrix multiplications
+    run at ``float32`` highest precision (no TF32/bfloat16 truncation).
 
     Args:
         matrix: Symmetric positive-definite matrix with shape ``(..., d, d)``.
-        eps: Floor applied to the eigenvalues.
+        eps: Absolute eigenvalue floor applied before ``log``.
 
     Returns:
         The symmetric matrix logarithm with shape ``(..., d, d)``.
+
+    Raises:
+        ValueError: If ``matrix`` has fewer than 2 dimensions or non-square trailing axes.
     """
     return _apply_spd_spectral(matrix, eps, "log", "matrix_log_spd")
 
