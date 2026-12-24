@@ -76,7 +76,12 @@ def test_struct_spec_collision_fallback_and_validation() -> None:
         (), np.dtype(np.int32)
     )
 
-    # Corrupt, bool, or negative shape dimensions fail fast with ValueError.
-    for bad_shape in [["bad"], [True, 3], [-1, 3]]:
-        with pytest.raises(ValueError, match="non-negative ints"):
-            struct_from_spec({"shape": bad_shape, "dtype": "float32"})
+    # Corrupt, bool, float, or negative shape dimensions fail fast.
+    for bad_type_shape in [["bad"], [True, 3], [1.5, 3]]:
+        with pytest.raises(TypeError, match="shape entry"):
+            struct_from_spec({"shape": bad_type_shape, "dtype": "float32"})
+    with pytest.raises(ValueError, match="shape entry"):
+        struct_from_spec({"shape": [-1, 3], "dtype": "float32"})
+    parsed_np = struct_from_spec({"shape": [np.int64(2), np.int64(3)], "dtype": "float32"})
+    assert parsed_np == jax.ShapeDtypeStruct((2, 3), np.dtype(np.float32))
+    assert all(type(dim) is int for dim in parsed_np.shape)

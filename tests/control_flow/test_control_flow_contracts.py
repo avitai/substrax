@@ -614,6 +614,31 @@ def test_loop_arguments_are_checked() -> None:
         _power(a, x0, steps, "bounded")
     with pytest.raises(ValueError, match="inconsistent lengths"):
         scan(lambda c, x: (c + x, c), x0, jnp.ones(3), 4, kind="checkpointed")
+    for bad_max_steps in (True, False, 2.5):
+        with pytest.raises(TypeError, match="max_steps"):
+            while_loop(
+                lambda x: x < 3,
+                lambda x: x + 1,
+                jnp.asarray(0),
+                max_steps=bad_max_steps,  # type: ignore[arg-type]
+                kind="bounded",
+            )
+    with pytest.raises(ValueError, match="max_steps"):
+        while_loop(
+            lambda x: x < 3,
+            lambda x: x + 1,
+            jnp.asarray(0),
+            max_steps=-1,
+            kind="bounded",
+        )
+    out = while_loop(
+        lambda x: x < 3,
+        lambda x: x + 1,
+        jnp.asarray(0),
+        max_steps=np.int64(3),  # type: ignore[arg-type]
+        kind="bounded",
+    )
+    assert int(out) == 3
 
 
 def test_unvmap_reductions_reduce_over_the_batch() -> None:

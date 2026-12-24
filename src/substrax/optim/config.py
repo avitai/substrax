@@ -8,6 +8,8 @@ from typing import Final, get_args, Literal
 import optax
 from flax import nnx
 
+from substrax.validation import validate_positive_int
+
 
 OptimizerType = Literal["adam", "adamw", "sgd", "rmsprop", "adagrad", "lamb", "radam", "nadam"]
 OPTIMIZER_TYPES: Final[tuple[str, ...]] = get_args(OptimizerType)
@@ -87,7 +89,12 @@ class OptimizerConfig:  # pylint: disable=too-many-instance-attributes
         _check_momentum(self.optimizer_type, self.momentum)
         _check_filter(self.weight_decay_filter)
         _check_learning_rate(self.learning_rate)
-        _check_max_consecutive_nonfinite(self.max_consecutive_nonfinite)
+        if self.max_consecutive_nonfinite is not None:
+            object.__setattr__(
+                self,
+                "max_consecutive_nonfinite",
+                _check_max_consecutive_nonfinite(self.max_consecutive_nonfinite),
+            )
 
 
 def _check_optimizer_type(optimizer_type: str) -> None:
@@ -138,15 +145,11 @@ def _check_learning_rate(learning_rate: float | optax.Schedule) -> None:
         raise ValueError(f"learning_rate must be positive, got {learning_rate}")
 
 
-def _check_max_consecutive_nonfinite(limit: object) -> None:
+def _check_max_consecutive_nonfinite(limit: object) -> int:
     """Reject consecutive non-finite limits outside optax's signed ``int32`` range."""
-    if limit is None:
-        return
-    if isinstance(limit, bool) or not isinstance(limit, int):
-        raise TypeError(
-            f"max_consecutive_nonfinite must be an int or None, got {type(limit).__name__}"
-        )
-    if limit <= 0 or limit > NEVER_APPLY_NON_FINITE:
+    checked = validate_positive_int(limit, "max_consecutive_nonfinite")
+    if checked > NEVER_APPLY_NON_FINITE:
         raise ValueError(
-            f"max_consecutive_nonfinite must be in [1, {NEVER_APPLY_NON_FINITE}], got {limit}"
+            f"max_consecutive_nonfinite must be in [1, {NEVER_APPLY_NON_FINITE}], got {checked}"
         )
+    return checked

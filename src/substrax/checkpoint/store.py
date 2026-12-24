@@ -52,6 +52,7 @@ from substrax.checkpoint.metadata import (
     Producer,
 )
 from substrax.typing import JsonValue, PyTree
+from substrax.validation import validate_non_negative_int
 
 
 logger = logging.getLogger(__name__)
@@ -196,14 +197,6 @@ def _dtype_mismatches(item: str, saved: Mapping[str, str], tree: PyTree) -> list
     ]
 
 
-def _check_max_to_keep(max_to_keep: int | None) -> None:
-    """Validate ``max_to_keep`` before opening storage."""
-    if max_to_keep is None:
-        return
-    if isinstance(max_to_keep, bool) or max_to_keep < 0:
-        raise ValueError("max_to_keep must be a non-negative integer or None")
-
-
 def _check_best(best: tuple[str, BestMode] | None) -> None:
     """Validate ``best=(metric, mode)`` before opening storage."""
     if best is None:
@@ -331,7 +324,7 @@ class OrbaxCheckpointStore:
             store.save(step, {"model": nnx.state(model)}, metrics={"loss": loss})
     """
 
-    def __init__(
+    def __init__(  # noqa: DOC503  # TypeError raised via validate_non_negative_int
         self,
         directory: str | Path,
         *,
@@ -349,15 +342,19 @@ class OrbaxCheckpointStore:
                 retention.
 
         Raises:
+            TypeError: If ``max_to_keep`` is not ``None`` and is a ``bool``, non-integer, or
+                tracer.
             ValueError: If ``directory`` is empty or whitespace-only, ``max_to_keep`` is
-                negative or a boolean, or ``best`` does not name a metric and a valid mode.
+                negative, or ``best`` does not name a metric and a valid mode.
         """
         if not str(directory).strip():
             raise ValueError("Checkpoint directory cannot be empty")
-        _check_max_to_keep(max_to_keep)
+        checked_max_to_keep = (
+            None if max_to_keep is None else validate_non_negative_int(max_to_keep, "max_to_keep")
+        )
         _check_best(best)
         self.directory = Path(directory).resolve()
-        self.max_to_keep = max_to_keep
+        self.max_to_keep = checked_max_to_keep
         self.best = best
         self._checkpointer: ocp.training.Checkpointer | None = None
         self._pending: tuple[int, int | None, ocp.AsyncResponse[bool]] | None = None
@@ -504,9 +501,10 @@ class OrbaxCheckpointStore:
             The checkpoint's directory, ``directory / str(step)``.
 
         Raises:
-            ValueError: If ``step`` is negative or a boolean, ``items`` is empty or names an
-                unknown item, ``extra`` is not valid JSON or shadows a reserved key, or the
-                ranking metric is non-finite.
+            TypeError: If ``step`` is a ``bool``, non-integer, or tracer.
+            ValueError: If ``step`` is negative, ``items`` is empty or names an unknown item,
+                ``extra`` is not valid JSON or shadows a reserved key, or the ranking metric is
+                non-finite.
             CheckpointNotWrittenError: If ``step`` is already written, if it is below the latest
                 step, or if Orbax declines the write.
         """
@@ -522,7 +520,7 @@ class OrbaxCheckpointStore:
         logger.info("Saved checkpoint step %s with items %s", step, tuple(items))
         return path
 
-    def save_async(
+    def save_async(  # noqa: DOC503  # TypeError/ValueError raised via validate_non_negative_int
         self,
         step: int,
         items: Mapping[str, PyTree],
@@ -551,11 +549,11 @@ class OrbaxCheckpointStore:
             The submitted checkpoint's directory. Completion must be observed before use.
 
         Raises:
+            TypeError: If ``step`` is a ``bool``, non-integer, or tracer.
             ValueError: If the step, items, metadata, or configured ranking metric is invalid.
             CheckpointNotWrittenError: If the write is refused by admission or Orbax.
         """
-        if isinstance(step, bool) or step < 0:
-            raise ValueError("Step must be a non-negative integer")
+        step = validate_non_negative_int(step, "step")
         names = check_item_names(items)
         # Detach nested JSON before native persistence runs in the background.
         checked_extra = _JSON_OBJECT.validate_python(check_extra(extra), strict=True)

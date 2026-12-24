@@ -6,6 +6,7 @@ import dataclasses
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from substrax.runtime import JaxRuntime, XlaFlagConflictError
@@ -84,6 +85,7 @@ def test_an_invalid_value_raises_and_names_the_field(fields: dict[str, Any], mes
     ("fields", "message"),
     [
         ({"cpu_devices": True}, "cpu_devices"),
+        ({"cpu_devices": 2.5}, "cpu_devices"),
         ({"memory_fraction": True}, "memory_fraction"),
         ({"enable_x64": 1}, "enable_x64"),
         ({"preallocate": "false"}, "preallocate"),
@@ -99,3 +101,9 @@ def test_a_value_of_the_wrong_type_raises_and_names_the_field(
 def test_conflicting_values_for_one_requested_flag_raise() -> None:
     with pytest.raises(XlaFlagConflictError, match="--xla_gpu_autotune_level"):
         JaxRuntime(xla_flags=("--xla_gpu_autotune_level=2", "--xla_gpu_autotune_level=4"))
+
+
+def test_cpu_devices_accepts_pep357_integer_and_coerces_to_int() -> None:
+    runtime = JaxRuntime(cpu_devices=np.int64(4))  # type: ignore[arg-type]
+    assert type(runtime.cpu_devices) is int
+    assert runtime.cpu_devices == 4

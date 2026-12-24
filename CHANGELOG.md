@@ -23,11 +23,34 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Breaking
 
-- `substrax.control_flow`: removed the duplicate `substrax.control_flow.loop.validate_positive_int`
-  helper in favor of `substrax.validation.validate_positive_int`. `segmented_remat_scan`,
-  `create_nnx_stack`, and `scan_nnx_stack` now raise `TypeError` (previously `ValueError`) for
-  `bool` and non-integer `count`/`length`/`num_segments` arguments and accept PEP 357
-  integer-like scalars such as `np.int64` (#180).
+- `substrax.validation`: consolidated internal integer validators across the package onto
+  `validate_positive_int(value, name)` and `validate_non_negative_int(value, name)` (both with
+  required `name`), removing the duplicate `substrax.control_flow.loop.validate_positive_int`,
+  `substrax.spmd.data_parallel._require_positive_int`, `substrax.runtime.config._check_int`, and
+  `substrax.checkpoint.store._check_max_to_keep` helpers (#180). The following public APIs now
+  follow the PEP 357 `operator.index` contract (accepting integer-like scalars such as `np.int64`
+  as plain Python `int`, refusing `bool`, floats, non-scalar arrays, and tracers):
+  - `segmented_remat_scan`, `create_nnx_stack`, and `scan_nnx_stack`: raise `TypeError`
+    (previously `ValueError`) for `bool` and non-integer `count`, `length`, or `num_segments`.
+  - `split_batch_evenly`: raises `TypeError` (previously `ValueError`) for `bool` and non-integer
+    `global_batch_size` or `shards`, and accepts PEP 357 integer scalars (previously `ValueError`).
+  - `JaxRuntime`: accepts PEP 357 integer scalars for `cpu_devices` (previously `TypeError`) and
+    coerces to plain `int`.
+  - `OrbaxCheckpointStore`: raises `TypeError` for `bool` (previously `ValueError`) and
+    non-integer `max_to_keep` (previously accepted floats), and coerces PEP 357 integer scalars
+    to plain `int`.
+  - `OrbaxCheckpointStore.save` and `OrbaxCheckpointStore.save_async`: raise `TypeError` for
+    `bool` (previously `ValueError`) and non-integer `step` (previously accepted floats), and
+    coerce PEP 357 integer scalars to plain `int`.
+  - `struct_from_spec` and `struct_tree_from_specs`: raise `TypeError` (previously `ValueError`)
+    for `bool` and non-integer shape entries, and accept PEP 357 integer scalars.
+  - `while_loop` (`kind="bounded"`) and `bounded_while_loop`: raise `TypeError` for `bool`
+    (previously accepted `True`/`False` as `1`/`0`) and non-integer `max_steps` (previously
+    `ValueError`), and accept PEP 357 integer scalars.
+  - `OptimizerConfig`: accepts PEP 357 integer scalars for `max_consecutive_nonfinite`
+    (previously `TypeError`) and coerces to plain `int`, keeping the signed `int32` upper bound.
+  - `@pytest.mark.devices`: accepts PEP 357 integer scalars for `count` (previously
+    `pytest.UsageError`), converting `TypeError` and `ValueError` to `pytest.UsageError`.
 - `substrax.checkpoint`: completed checkpoint steps are now strictly immutable. Removed the
   `overwrite` keyword argument from `CheckpointStore` and `OrbaxCheckpointStore` (`save` and
   `save_async`) to eliminate data loss when a replacement write fails after deleting the
