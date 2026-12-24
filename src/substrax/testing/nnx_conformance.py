@@ -100,7 +100,7 @@ from substrax.testing._conformance_expectations import (
     CaseExpectations,
     ExpectedFailure,
 )
-from substrax.testing.accuracy import unit_roundoff
+from substrax.testing.accuracy import THRESHOLD, unit_roundoff
 from substrax.testing.gradients import as_float64, check_parameter_gradients
 from substrax.testing.traces import TraceCounter
 from substrax.typing import PyTree
@@ -108,9 +108,6 @@ from substrax.typing import PyTree
 
 DEPTH = 1e4
 """A bound on the roundings any output of a small test module passes through."""
-
-_BUILD_STATE_ULP_BOUND = 30.0
-"""Normwise unit-roundoff multiplier for eager-vs-XLA initializer fusion rounding."""
 
 STREAMS = STANDARD_STREAMS
 """The streams a case's module is built with: :data:`substrax.rng.STANDARD_STREAMS`."""
@@ -441,11 +438,15 @@ def _require_same_state_leaf(path_str: str, actual: PyTree, expected: PyTree) ->
         return
     if expected.size == 0 or bool(jnp.array_equal(actual, expected)):
         return
-    # Exact bitwise equality holds for most CPU initializers; GPU XLA FMA fusion in
-    # truncated_normal/erfinv and transcendental tables introduces up to ~13.6 u * max|e|.
+    # Exact bitwise equality holds for most CPU initializers (measured max 1.25 * u * max|e|
+    # across 235 artifex CPU cases; 0 across 5 opifex CPU cases). On GPU, XLA FMA fusion in
+    # truncated_normal/erfinv measured at most 13.062 * u * max|e| over 1,005 RTX 4090 leaves
+    # (max InceptionV3Feature.conv4/kernel, shape (3, 3, 512, 2048); derived estimate 13.6).
+    # For complex leaves, componentwise errors <= k * u * max|e| give modulus error at most
+    # sqrt(2) * k * u * max|e| (18.5 at k = 13.062), within LAPACK THRESHOLD.
     # Bound normwise without a 1.0 floor so small-scale wrong-key bugs fail at every scale.
     scale = float(jnp.max(jnp.abs(expected)))
-    bound = _BUILD_STATE_ULP_BOUND * unit_roundoff(expected.dtype) * scale
+    bound = THRESHOLD * unit_roundoff(expected.dtype) * scale
     error = float(jnp.max(jnp.abs(actual - expected)))
     _require(
         error <= bound,
