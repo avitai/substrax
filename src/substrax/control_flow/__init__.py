@@ -10,7 +10,7 @@ body writes once per location, so the write happens in place; outside a loop
 ``buffer_at_set`` performs the same write on a plain array. ``unvmap_any``, ``unvmap_all`` and
 ``unvmap_max`` reduce over batch dimensions as well. ``nondifferentiable``,
 ``nondifferentiable_backward``, ``nonbatchable`` and ``nontraceable`` are identities that refuse
-a transform.
+a transform. ``error_if`` and ``branched_error_if`` raise from traced predicates at run time.
 
 Ported from ``patrick-kidger/equinox`` (``b112222``, Apache-2.0), ``equinox/internal/_loop/`` and
 the parts of ``equinox`` it uses; each module names its source lines.
@@ -18,6 +18,7 @@ the parts of ``equinox`` it uses; each module names its source lines.
 
 from substrax.control_flow.ad import nondifferentiable
 from substrax.control_flow.common import buffer_at_set, MaybeBuffer
+from substrax.control_flow.errors import branched_error_if, error_if
 from substrax.control_flow.loop import RematConfig, scan, segmented_remat_scan, while_loop
 from substrax.control_flow.nnx_stack import create_nnx_stack, scan_nnx_stack
 from substrax.control_flow.nontraceable import (
@@ -31,8 +32,10 @@ from substrax.control_flow.unvmap import unvmap_all, unvmap_any, unvmap_max
 __all__ = [
     "MaybeBuffer",
     "RematConfig",
+    "branched_error_if",
     "buffer_at_set",
     "create_nnx_stack",
+    "error_if",
     "nonbatchable",
     "nondifferentiable",
     "nondifferentiable_backward",
