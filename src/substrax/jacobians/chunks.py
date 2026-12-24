@@ -7,22 +7,27 @@ from collections.abc import Callable
 import jax
 
 from substrax.typing import PyTree
+from substrax.validation import validate_positive_int
 
 
-def check_batch_size(batch_size: int | None) -> None:
+def check_batch_size(  # noqa: DOC502  # TypeError/ValueError raised via validate_positive_int
+    batch_size: int | None,
+) -> int | None:
     """Refuse a ``batch_size`` that is neither ``None`` nor a positive integer.
 
     Args:
         batch_size: ``None``, or how many elements one chunk maps over.
 
+    Returns:
+        ``None``, or the validated plain Python ``int`` chunk size.
+
     Raises:
-        ValueError: If ``batch_size`` is not ``None`` and not a positive ``int``.
+        TypeError: If ``batch_size`` is not ``None`` and is a ``bool``, non-integer, or tracer.
+        ValueError: If ``batch_size`` is less than ``1``.
     """
     if batch_size is None:
-        return
-    if type(batch_size) is not int or batch_size < 1:
-        msg = f"batch_size must be None or a positive int, got {batch_size!r}"
-        raise ValueError(msg)
+        return None
+    return validate_positive_int(batch_size, "batch_size")
 
 
 def map_in_chunks(fn: Callable[[PyTree], PyTree], xs: PyTree, batch_size: int | None) -> PyTree:

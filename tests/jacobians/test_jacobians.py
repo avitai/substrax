@@ -192,6 +192,74 @@ def test_invalid_arguments_are_refused(call: Callable[..., Any], match: str) -> 
         call(theta, points)
 
 
+def test_pep357_and_type_validation_for_jacobian_sizes() -> None:
+    """``batch_size`` and ``size`` accept PEP 357 ints eagerly/under jit and reject bool/float."""
+    theta, points = _problem(jnp.float32)
+    matrix = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
+
+    ref_mat = materialize_linear_map(lambda v: matrix @ v, 4, jnp.float32, batch_size=2)
+    ref_blk = block_jacobian(_point_residual, theta, points, batch_size=2)
+
+    for scalar_batch, scalar_size in ((np.int64(2), np.int64(4)), (jnp.int32(2), jnp.int32(4))):
+        eager_mat = materialize_linear_map(
+            lambda v: matrix @ v,
+            scalar_size,  # type: ignore[arg-type]
+            jnp.float32,
+            batch_size=scalar_batch,  # type: ignore[arg-type]
+        )
+        np.testing.assert_array_equal(np.asarray(eager_mat), np.asarray(ref_mat))
+
+        jit_mat = jax.jit(
+            lambda m, sz=scalar_size, bs=scalar_batch: materialize_linear_map(
+                lambda v: m @ v,
+                sz,  # type: ignore[arg-type]
+                jnp.float32,
+                batch_size=bs,  # type: ignore[arg-type]
+            )
+        )(matrix)
+        np.testing.assert_array_equal(np.asarray(jit_mat), np.asarray(ref_mat))
+
+        eager_blk = block_jacobian(
+            _point_residual,
+            theta,
+            points,
+            batch_size=scalar_batch,  # type: ignore[arg-type]
+        )
+        np.testing.assert_array_equal(np.asarray(eager_blk), np.asarray(ref_blk))
+
+        jit_blk = jax.jit(
+            lambda th, pts, bs=scalar_batch: block_jacobian(
+                _point_residual,
+                th,
+                pts,
+                batch_size=bs,  # type: ignore[arg-type]
+            )
+        )(theta, points)
+        np.testing.assert_array_equal(np.asarray(jit_blk), np.asarray(ref_blk))
+
+    for bad_type in (True, False, 2.5):
+        with pytest.raises(TypeError, match="batch_size"):
+            materialize_linear_map(
+                lambda v: v,
+                4,
+                jnp.float32,
+                batch_size=bad_type,  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError, match="batch_size"):
+            block_jacobian(
+                _point_residual,
+                theta,
+                points,
+                batch_size=bad_type,  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError, match="size"):
+            materialize_linear_map(
+                lambda v: v,
+                bad_type,  # type: ignore[arg-type]
+                jnp.float32,
+            )
+
+
 # Structural memory checks. ``with batch_size, no intermediate may scale with what is mapped``.
 
 

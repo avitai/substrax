@@ -38,15 +38,16 @@ def _block_size(residual_fn: Callable[..., jax.Array], params: jax.Array, blocks
     return out.shape[0]
 
 
-def _check_arguments(params: jax.Array, mode: str, batch_size: int | None) -> None:
+def _check_arguments(params: jax.Array, mode: str, batch_size: int | None) -> int | None:
     """Refuse an unknown ``mode``, an invalid ``batch_size`` or ``params`` that is not a vector."""
     if mode not in _MODES:
         msg = f"mode must be one of {_MODES}, got {mode!r}"
         raise ValueError(msg)
-    check_batch_size(batch_size)
+    checked_batch_size = check_batch_size(batch_size)
     if np.ndim(params) != 1:
         msg = f"params must be a one-dimensional array, got shape {np.shape(params)}"
         raise ValueError(msg)
+    return checked_batch_size
 
 
 def block_jacobian(
@@ -80,11 +81,12 @@ def block_jacobian(
         Array of shape ``(number of blocks, k, n)``; reshaped to ``(-1, n)`` it is the Jacobian
         of the stacked residual.
 
-    An invalid ``mode`` or ``batch_size``, ``params`` that is not one-dimensional, ``blocks``
-    with no common leading axis, or a block residual that is not one-dimensional raises
-    ``ValueError`` before anything is traced.
+    An invalid ``mode`` or non-positive ``batch_size``, ``params`` that is not one-dimensional,
+    ``blocks`` with no common leading axis, or a block residual that is not one-dimensional
+    raises ``ValueError`` before anything is traced; a ``bool``, non-integer, or traced
+    ``batch_size`` raises ``TypeError``.
     """
-    _check_arguments(params, mode, batch_size)
+    checked_batch_size = _check_arguments(params, mode, batch_size)
     _check_blocks(blocks)
     k = _block_size(residual_fn, params, blocks)
     reverse = mode == "reverse" or (mode == "auto" and k < params.shape[0])
@@ -93,4 +95,4 @@ def block_jacobian(
     def one_block(block: PyTree) -> jax.Array:
         return differentiate(residual_fn)(params, block)
 
-    return map_in_chunks(one_block, blocks, batch_size)
+    return map_in_chunks(one_block, blocks, checked_batch_size)
