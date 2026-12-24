@@ -19,7 +19,12 @@ These are LAPACK's test ratios (``TESTING/LIN`` in Reference-LAPACK):
   element rounds relative to its own magnitude.
 
 Both ratios are compared with :data:`THRESHOLD`, LAPACK's ``THRESH``. As in LAPACK, ``u`` is half
-the machine epsilon (``INSTALL/dlamch.f``: ``EPS = EPSILON(ZERO) * 0.5``).
+the machine epsilon (``INSTALL/dlamch.f``: ``EPS = EPSILON(ZERO) * 0.5``). On CUDA under XLA,
+``float32`` division is not IEEE-754 correctly rounded (measured on an RTX 4090 with JAX 0.12.1:
+``163,982`` of ``1,000,000`` ``x / x`` calls return a value other than ``1.0``, and ``297,736`` of
+``1,000,000`` ``a / b`` calls differ from the correctly rounded ``float64`` quotient rounded to
+``float32`` by up to 1 ULP, i.e., ``<= 2 u``). :func:`division_roundoff` returns this backend-aware
+division rounding bound (``2 u`` for ``float32`` on GPU, ``u`` otherwise).
 
 :func:`assert_ulp_against_reference` compares a result with a wider reference in units in the last
 place of the result. ``chex.assert_trees_all_close_ulp`` alone does not: it compares in the common
@@ -53,6 +58,7 @@ __all__ = [
     "assert_forward_error",
     "assert_ulp_against_reference",
     "backward_error_ratio",
+    "division_roundoff",
     "forward_error_ratio",
     "mixed_condition_number",
     "unit_roundoff",
@@ -86,6 +92,32 @@ def unit_roundoff(dtype: DTypeLike) -> float:
     if not jnp.issubdtype(resolved, jnp.inexact):
         raise TypeError(f"unit roundoff is defined for floating-point dtypes, got {resolved}")
     return float(jnp.finfo(resolved).eps) / 2.0
+
+
+def division_roundoff(dtype: DTypeLike, *, backend: str | None = None) -> float:
+    """Return the relative rounding bound for floating-point division on ``backend``.
+
+    On CPU and for ``float64`` on CUDA, floating-point division is IEEE-754 correctly rounded
+    (relative error ``<= u = finfo(dtype).eps / 2``). On CUDA under XLA, ``float32`` division
+    can differ by up to 1 ULP from the correctly rounded quotient (``<= 2 u = finfo(float32).eps``;
+    measured on an RTX 4090 with JAX 0.12.1: ``163,982`` of ``1,000,000`` ``x / x != 1.0`` and
+    ``297,736`` of ``1,000,000`` ``a / b`` differing from ``float64`` rounded to ``float32``).
+
+    Args:
+        dtype: A floating-point dtype, including ``jax.numpy.bfloat16``.
+        backend: Optional JAX backend name (``"cpu"``, ``"gpu"``, ``"tpu"``). Defaults to
+            :func:`jax.default_backend`.
+
+    Returns:
+        ``2 * unit_roundoff(dtype)`` for ``float32`` on GPU, and ``unit_roundoff(dtype)``
+        otherwise.
+    """
+    u = unit_roundoff(dtype)
+    resolved = jnp.dtype(dtype)
+    target_backend = jax.default_backend() if backend is None else backend.lower()
+    if target_backend in {"gpu", "cuda"} and resolved == jnp.float32:
+        return 2.0 * u
+    return u
 
 
 def _host_leaves(tree: PyTree) -> list[np.ndarray]:

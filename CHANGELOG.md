@@ -24,6 +24,8 @@ and uses semantic versioning while the public API stabilizes.
   unsigned integer bit space (using `bitcast_convert_type` and `jax.lax.clz`, with a custom JVP
   matching `jax.numpy.frexp`) that matches `numpy.frexp` bit-for-bit across `float16`,
   `bfloat16`, `float32`, and `float64` (including subnormals) on all backends.
+- `substrax.testing.accuracy`: documented the CUDA `float32` division rounding model under XLA
+  (up to 1 ULP, `<= 2 u`) and added `division_roundoff(dtype, *, backend=None)` (#172).
 
 ### Changed
 
