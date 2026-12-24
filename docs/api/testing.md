@@ -254,12 +254,18 @@ evaluation cancellation. Both ratios are compared with `THRESHOLD`,
 LAPACK's `THRESH` of 30, one value for every check. `u` is half the machine epsilon
 (`unit_roundoff`), as in LAPACK's `dlamch`. On CUDA under XLA, `float32` division is lowered via
 `-nvptx-prec-divf32=1` (`openxla/xla` `xla/backends/gpu/target_lowering/nvptx_backend.cc:209-211`)
-to PTX `div.full.f32`, which the NVIDIA PTX ISA documents as having a maximum error of 2 ULP across
-the full range of inputs (giving a relative bound of `4 u` for normal quotients; as an illustration
-on an RTX 4090 with JAX 0.12.1 over `2,999,686` random normal `float32` pairs, the measured maximum
-was `2.47 u` / `2.05` ULP). Use `division_roundoff(dtype)` (`4 u` for `float32` on CUDA, `u` for
-CPU and CUDA `float16` / `bfloat16` / `float64`; raises `ValueError` for unverified backends) when
-deriving backend-aware division error bounds.
+to PTX `div.full.f32` (`llvm/lib/Target/NVPTX/NVPTXInstrInfo.td:1320-1335`), which the NVIDIA PTX
+ISA specifies as at most 2 ULP across the full range (`4 u = 2^-22` relative for normal quotients;
+as an illustration on an RTX 4090 with JAX 0.12.1 over `2,999,686` random normal `float32` pairs,
+the measured maximum was `2.47 u` / `2.05` ULP). LLVM NVPTX promotes `fdiv half` and `fdiv bfloat`
+to `f32` (`llvm/lib/Target/NVPTX/NVPTXISelLowering.cpp:1061-1071`, `cvt.f32.{f16,bf16}` ->
+`div.full.f32` -> `cvt.rn.{f16,bf16}.f32`) and lowers `fdiv double` to `div.rn.f64`: for
+`bfloat16`, all `16,384` significand pairs have minimum midpoint gap `8.4e-6` (`2^-16.9 > 2^-22`),
+so `u` holds provably; for `float16`, all `292` significand pairs within `2^-22` of a midpoint
+across every normal exponent pair (`196,516` quotients on RTX 4090, JAX 0.12.1) stay within `u`
+(`0` violations, max `0.999023 u`). Use `division_roundoff(dtype)` (`4 u` for `float32` on CUDA,
+`u` for CPU and CUDA `float16` / `bfloat16` / `float64`; raises `ValueError` for unverified
+backends) when deriving backend-aware division error bounds.
 
 `assert_ulp_against_reference` rounds the reference once to the result's dtype before counting
 units in the last place with `chex.assert_trees_all_close_ulp`. Without that rounding the count is

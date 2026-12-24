@@ -102,3 +102,43 @@ def test_division_roundoff_holds_over_random_normal_bit_patterns() -> None:
         ref64 = a64 / b64
         rel_err_64 = float(np.max(np.abs(got64 - ref64) / np.abs(ref64)))
         assert rel_err_64 <= division_roundoff(jnp.float64)
+
+
+def test_division_roundoff_float16_critical_significand_pairs_and_bf16_gap() -> None:
+    """All 292 critical float16 significand pairs across normal exponents stay within u16."""
+    u32_4 = 4.0 * unit_roundoff(jnp.float32)
+
+    # bfloat16 (p = 8): verify 0 of all 16,384 significand pairs lie within 4 * u32 = 2^-22
+    # of a bfloat16 rounding midpoint, proving cvt.rn.bf16.f32(div.full.f32(...)) <= u_bf16.
+    sig_bf16 = np.arange(128, 256, dtype=np.float64)
+    q_bf16 = sig_bf16[:, None] / sig_bf16[None, :]
+    s_bf16 = q_bf16 / (2.0 ** np.floor(np.log2(q_bf16))) * 128.0
+    rel_bf16 = np.abs(s_bf16 - (np.floor(s_bf16) + 0.5)) / s_bf16
+    assert int(np.sum(rel_bf16 < u32_4)) == 0
+
+    # float16 (p = 11): enumerate all 292 significand pairs within 4 * u32 of a midpoint and
+    # evaluate every normal exponent pair whose exact quotient lies in normal float16 range.
+    sig_f16 = np.arange(1024, 2048, dtype=np.float64)
+    q_f16 = sig_f16[:, None] / sig_f16[None, :]
+    s_f16 = q_f16 / (2.0 ** np.floor(np.log2(q_f16))) * 1024.0
+    rel_f16 = np.abs(s_f16 - (np.floor(s_f16) + 0.5)) / s_f16
+    ia, ib = np.nonzero(rel_f16 < u32_4)
+    assert len(ia) == 292
+
+    m_a = sig_f16[ia] / 1024.0
+    m_b = sig_f16[ib] / 1024.0
+    exps = np.arange(-14, 16, dtype=np.int32)
+    ea_grid, eb_grid = np.meshgrid(exps, exps, indexing="ij")
+    a64 = m_a[:, None] * (2.0 ** ea_grid.ravel()[None, :])
+    b64 = m_b[:, None] * (2.0 ** eb_grid.ravel()[None, :])
+    q_exact = a64 / b64
+    f16_info = np.finfo(np.float16)
+    keep = (q_exact >= float(f16_info.tiny)) & (q_exact <= float(f16_info.max))
+    a_f16 = a64[keep].astype(np.float16)
+    b_f16 = b64[keep].astype(np.float16)
+    q_ref = a_f16.astype(np.float64) / b_f16.astype(np.float64)
+
+    div = jax.jit(lambda x, y: x / y)
+    got_f16 = np.asarray(div(jnp.asarray(a_f16), jnp.asarray(b_f16)), dtype=np.float64)
+    max_rel = float(np.max(np.abs(got_f16 - q_ref) / np.abs(q_ref)))
+    assert max_rel <= division_roundoff(jnp.float16)
