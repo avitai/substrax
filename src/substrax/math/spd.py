@@ -6,17 +6,22 @@ single ``stop_gradient`` eigendecomposition, and compute first- and arbitrary-or
 derivatives through a single invertible ``jax.lax.custom_linear_solve`` sharing that same
 eigendecomposition:
 
-1. **First-order forward and reverse AD (4 matmuls):** the ``solve`` callback applies the
-   shifted Daleckii-Krein operator ``U (K_tilde * (U^T rhs U)) U^T`` where ``K_tilde`` equals
-   the exact divided-difference kernel on active-active (``PP``) and active-floored
-   (``PQ``/``QP``) blocks and ``1`` on the floored-floored (``QQ``) block. Subtracting
-   ``Q ds Q`` (skipped via ``jax.lax.cond`` whenever all eigenvalues exceed ``eps``) yields
-   the exact Daleckii-Krein derivative at 4-matmul cost on strictly SPD inputs.
+1. **First-order forward and reverse AD (4 matmuls on strictly SPD inputs):** the ``solve``
+   callback applies the diagonally equilibrated shifted Daleckii-Krein operator
+   ``U (K_eq * (U^T rhs U)) U^T`` where ``K_eq`` equals the exact divided-difference kernel on
+   ``PP``, the equilibrated cross kernel ``((f(l_i) - f(eps)) / s) / (l_i - l_j)`` with
+   ``s = max(|f(eps)|, 1)`` on ``PQ``/``QP``, and ``1`` on ``QQ``. Equilibrating by ``s`` keeps
+   all blocks ``O(1)`` uniformly in ``eps`` (avoiding ``O(|f(eps)|)`` cancellation in
+   higher-order AD at small ``eps`` such as ``inv_sqrt`` at ``1e-8``). When any eigenvalue is
+   floored (skipped via ``jax.lax.cond`` whenever all eigenvalues exceed ``eps``), using
+   ``Q y Q == Q ds Q`` recovers ``P y P + s (P y Q + Q y P) = s (P y + (P y)^T) - (2 s - 1) P y P``
+   in 3 matmuls, yielding the exact Daleckii-Krein derivative within the same 7-matmul ceiling.
 2. **Higher-order forward and reverse-then-forward AD:** the ``matvec`` callback of
    ``custom_linear_solve`` (never called on first-order value, JVP, or ``jax.grad``) encodes
    the exact symmetric inverse operator across ``PP`` (Lyapunov / ``S H M + M H S`` /
-   ``D(expm)(L)``), ``PQ``/``QP`` (commutator composed with ``(P (f(M) - f(eps) I) P + Q)^{-1}``),
-   and ``QQ`` (``Q H Q``) using the differentiable Riesz spectral projector ``P_+(A)``.
+   ``D(expm)(L)``), ``PQ``/``QP`` (commutator composed with
+   ``(P ((f(M) - f(eps) I) / s) P + Q)^{-1}``), and ``QQ`` (``Q H Q``) using the differentiable
+   Riesz spectral projector ``P_+(A)``.
 
 Because every ``jax.lax.custom_linear_solve`` satisfies ``matvec(solve(matvec, b)) == b``
 identically, first-, second-, and higher-order forward- and reverse-mode derivatives are
@@ -285,8 +290,10 @@ def _dk_kernel_pp(m_vals: jax.Array, kind: _SpectralKind) -> jax.Array:
     return _log_loewner_kernel(m_vals)
 
 
-def _dk_kernel_shifted(raw_vals: jax.Array, eps: float, kind: _SpectralKind) -> jax.Array:
-    """Invertible Daleckii-Krein kernel: exact on ``PP``/``PQ``/``QP`` and ``1`` on ``QQ``."""
+def _dk_kernel_shifted(
+    raw_vals: jax.Array, eps: float, kind: _SpectralKind, scale: jax.Array
+) -> jax.Array:
+    """Invertible equilibrated Daleckii-Krein kernel (``K_pp``, ``K_pq / s``, ``1`` on ``QQ``)."""
     dtype = raw_vals.dtype
     one = jnp.ones((), dtype=dtype)
     eps_arr = jnp.asarray(eps, dtype=dtype)
@@ -298,7 +305,7 @@ def _dk_kernel_shifted(raw_vals: jax.Array, eps: float, kind: _SpectralKind) -> 
     fa = _SCALAR_FN[kind](m_vals)
     diff_lam = raw_vals[..., :, None] - raw_vals[..., None, :]
     safe_diff = jnp.where(cross, diff_lam, one)
-    k_cross = (fa[..., :, None] - fa[..., None, :]) / safe_diff
+    k_cross = ((fa[..., :, None] - fa[..., None, :]) / scale) / safe_diff
     k_pp = _dk_kernel_pp(m_vals, kind)
     return jnp.where(same_q, one, jnp.where(both_p, k_pp, k_cross))
 
@@ -326,6 +333,7 @@ def _shifted_inverse_matvec(
     eigvecs: jax.Array,
     eps: float,
     kind: _SpectralKind,
+    scale: jax.Array,
     h: jax.Array,
 ) -> jax.Array:
     """Exact symmetric inverse of ``_dk_kernel_shifted``, evaluated only at AD order >= 2."""
@@ -347,9 +355,11 @@ def _shifted_inverse_matvec(
         php = p @ h @ p
         l_pp = p @ _interior_inverse_matvec(m_mat, m_vals, eigvecs, f_m, php, kind) @ p
 
-        # PQ/QP block: D^{-1} P (A H - H A) Q + transpose, where D = P (f(M) - f(eps) I) P + Q.
-        d_op = p @ (f_m - f_eps * eye) @ p + q
-        raw_d_eig = _SCALAR_FN[kind](m_vals) - f_eps
+        # Equilibrated PQ/QP block: D_eq^{-1} P (A H - H A) Q - Q (A H - H A) P D_eq^{-1},
+        # where D_eq = P ((f(M) - f(eps) I) / scale) P + Q stays O(1) uniformly in eps.
+        inv_scale = one / scale
+        d_op = p @ ((f_m - f_eps * eye) * inv_scale) @ p + q
+        raw_d_eig = (_SCALAR_FN[kind](m_vals) - f_eps) * inv_scale
         safe_d = active & (raw_d_eig != zero)
         inv_d_eig = jnp.where(safe_d, one / jnp.where(safe_d, raw_d_eig, one), one)
 
@@ -402,32 +412,42 @@ def _floored_spectral_jvp(
         out = _floored_spectral(sym_mat, raw_vals, eigvecs, eps, kind)
         # Re-normalize syevd eigenvector columns (O(d^2), zero matmuls) so P = U_+ U_+^T has
         # unit diagonal norms and P (I - P) does not leak ~10 u column-norm drift into dP / d^2P.
+        dtype = sym_mat.dtype
+        one = jnp.ones((), dtype=dtype)
+        two = jnp.asarray(2.0, dtype=dtype)
         col_norms = jnp.sqrt(jnp.sum(eigvecs * eigvecs, axis=-2, keepdims=True))
         unit_eigvecs = eigvecs / col_norms
-        k_shifted = _dk_kernel_shifted(raw_vals, eps, kind)
+        f_eps = _SCALAR_FN[kind](jnp.asarray(eps, dtype=dtype))
+        scale = jnp.maximum(jnp.abs(f_eps), one)
+        k_shifted = _dk_kernel_shifted(raw_vals, eps, kind, scale)
 
-        z = jax.lax.custom_linear_solve(
-            lambda h: _shifted_inverse_matvec(sym_mat, raw_vals, unit_eigvecs, eps, kind, h),
+        y = jax.lax.custom_linear_solve(
+            lambda h: _shifted_inverse_matvec(sym_mat, raw_vals, unit_eigvecs, eps, kind, scale, h),
             ds_sym,
             solve=lambda _mv, r: _spectral_apply(unit_eigvecs, k_shifted, r),
             symmetric=True,
         )
-        eye = jnp.eye(sym_mat.shape[-1], dtype=sym_mat.dtype)
         all_active = jnp.all(raw_vals > eps)
 
-        def _q_ds_q(args: tuple[jax.Array, jax.Array]) -> jax.Array:
+        def _project_and_rescale(args: tuple[jax.Array, jax.Array]) -> jax.Array:
+            """Remove the ``QQ`` block and undo ``PQ``/``QP`` equilibration in 3 matmuls."""
             with jax.default_matmul_precision("float32"):
-                s, v = args
-                q = eye - _spd_active_projector(s, raw_vals, unit_eigvecs, eps)
-                return q @ v @ q
+                s, y_mat = args
+                p = _spd_active_projector(s, raw_vals, unit_eigvecs, eps)
+                # Since Q y Q == Q ds_sym Q identically on all orders, recovering
+                # P y P + s (P y Q + Q y P) = s (P y + (P y)^T) - (2 s - 1) P y P
+                # removes QQ and undoes the PQ/QP equilibration in 3 matmuls total.
+                py = p @ y_mat
+                pyp = py @ p
+                return scale * (py + jnp.swapaxes(py, -1, -2)) - (two * scale - one) * pyp
 
-        q_ds_q = jax.lax.cond(
+        dout = jax.lax.cond(
             all_active,
-            lambda args: jnp.zeros_like(args[1]),
-            _q_ds_q,
-            (sym_mat, ds_sym),
+            lambda args: args[1],
+            _project_and_rescale,
+            (sym_mat, y),
         )
-        return out, z - q_ds_q
+        return out, dout
 
 
 _floored_spectral.defjvp(_floored_spectral_jvp)

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import decimal
 import re
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any
 
 import jax
@@ -39,63 +41,58 @@ def _sym_perturbation(dim: int, *, seed: int) -> np.ndarray:
     return sym / np.linalg.norm(sym)
 
 
-_SCALAR_DERIVS: dict[
-    str,
-    tuple[Callable[[float], float], Callable[[float], float], Callable[[float], float]],
-] = {
-    "sqrt": (
-        lambda m: float(np.sqrt(m)),
-        lambda x: float(0.5 / np.sqrt(x)),
-        lambda x: float(-0.25 * (x**-1.5)),
-    ),
-    "inv_sqrt": (
-        lambda m: float(1.0 / np.sqrt(m)),
-        lambda x: float(-0.5 * (x**-1.5)),
-        lambda x: float(0.75 * (x**-2.5)),
-    ),
-    "log": (
-        lambda m: float(np.log(m)),
-        lambda x: float(1.0 / x),
-        lambda x: float(-1.0 / (x * x)),
-    ),
-}
+def _dec_scalar(x: Decimal, kind: str) -> tuple[Decimal, Decimal, Decimal]:
+    """Return ``(f(x), f'(x), f''(x))`` in high-precision ``Decimal`` for ``x > 0``."""
+    one = Decimal(1)
+    two = Decimal(2)
+    if kind == "sqrt":
+        s = x.sqrt()
+        return s, one / (two * s), -one / (Decimal(4) * x * s)
+    if kind == "inv_sqrt":
+        s = x.sqrt()
+        return one / s, -one / (two * x * s), Decimal(3) / (Decimal(4) * x * x * s)
+    return x.ln(), one / x, -one / (x * x)
 
 
-def _second_divided_difference(
-    li: float,
-    lk: float,
-    lj: float,
-    eps: float,
+def _second_divided_difference_dec(
+    li: Decimal,
+    lk: Decimal,
+    lj: Decimal,
+    eps: Decimal,
     kind: str,
-) -> float:
-    """Exact second divided difference ``g[l_i, l_k, l_j]`` of ``g(x) = f(max(x, eps))``.
+) -> Decimal:
+    """Exact second divided difference ``g[l_i, l_k, l_j]`` of ``g(x) = f(max(x, eps))``."""
+    zero = Decimal(0)
 
-    Evaluated away from the ``lambda == eps`` kink using analytic derivatives on equal arguments
-    and exact divided differences across distinct arguments (Higham 2008; Daleckii-Krein).
-    """
-    f0, f1, f2 = _SCALAR_DERIVS[kind]
+    def g0(x: Decimal) -> Decimal:
+        return _dec_scalar(x if x > eps else eps, kind)[0]
 
-    def g0(x: float) -> float:
-        return f0(max(x, eps))
+    def g1(x: Decimal) -> Decimal:
+        return zero if x <= eps else _dec_scalar(x, kind)[1]
 
-    def g1(x: float) -> float:
-        return 0.0 if x <= eps else f1(x)
+    def g2(x: Decimal) -> Decimal:
+        return zero if x <= eps else _dec_scalar(x, kind)[2]
 
-    def g2(x: float) -> float:
-        return 0.0 if x <= eps else f2(x)
-
-    def d1(a: float, b: float) -> float:
+    def d1(a: Decimal, b: Decimal) -> Decimal:
         return g1(a) if a == b else (g0(a) - g0(b)) / (a - b)
 
-    # Sort to keep symmetric arguments grouped cleanly.
     a, b, c = sorted((li, lk, lj))
     if a == c:
-        return 0.5 * g2(a)
+        return g2(a) / Decimal(2)
     if a == b:
         return (d1(a, c) - g1(a)) / (c - a)
     if b == c:
         return (g1(c) - d1(a, c)) / (c - a)
     return (d1(b, c) - d1(a, b)) / (c - a)
+
+
+def _dec_matmul(a: list[list[Decimal]], b: list[list[Decimal]]) -> list[list[Decimal]]:
+    """Multiply two square ``Decimal`` matrices at the active context precision."""
+    dim = len(a)
+    return [
+        [sum((a[i][k] * b[k][j] for k in range(dim)), Decimal(0)) for j in range(dim)]
+        for i in range(dim)
+    ]
 
 
 def _closed_form_second_order(
@@ -105,21 +102,30 @@ def _closed_form_second_order(
     eps: float,
     kind: str,
 ) -> np.ndarray:
-    """Closed-form second directional derivative ``D^2 g(A)[E, E]`` in float64."""
+    """Closed-form second directional derivative ``D^2 g(A)[E, E]`` at 60-digit precision."""
     dim = len(eigs)
-    e_tilde = q_np.T @ pert_np @ q_np
-    mid = np.zeros((dim, dim), dtype=np.float64)
-    for i in range(dim):
-        for j in range(dim):
-            acc = 0.0
-            for k in range(dim):
-                acc += (
-                    _second_divided_difference(eigs[i], eigs[k], eigs[j], eps, kind)
-                    * e_tilde[i, k]
-                    * e_tilde[k, j]
-                )
-            mid[i, j] = 2.0 * acc
-    return q_np @ mid @ q_np.T
+    with decimal.localcontext(prec=60):
+        q_dec = [[Decimal(float(q_np[i, j])) for j in range(dim)] for i in range(dim)]
+        qt_dec = [[q_dec[j][i] for j in range(dim)] for i in range(dim)]
+        p_dec = [[Decimal(float(pert_np[i, j])) for j in range(dim)] for i in range(dim)]
+        eigs_dec = [Decimal(float(v)) for v in eigs]
+        eps_dec = Decimal(float(eps))
+        e_tilde = _dec_matmul(_dec_matmul(qt_dec, p_dec), q_dec)
+        mid = [[Decimal(0)] * dim for _ in range(dim)]
+        for i in range(dim):
+            for j in range(dim):
+                acc = Decimal(0)
+                for k in range(dim):
+                    acc += (
+                        _second_divided_difference_dec(
+                            eigs_dec[i], eigs_dec[k], eigs_dec[j], eps_dec, kind
+                        )
+                        * e_tilde[i][k]
+                        * e_tilde[k][j]
+                    )
+                mid[i][j] = Decimal(2) * acc
+        out_dec = _dec_matmul(_dec_matmul(q_dec, mid), qt_dec)
+        return np.array([[float(out_dec[i][j]) for j in range(dim)] for i in range(dim)])
 
 
 @pytest.mark.parametrize(
@@ -199,17 +205,19 @@ def test_spd_third_order_taylor_jets_at_4i(
         ((0.5, 1.5, 3.0), 11),
         ((2.0, 2.0, 1.0), 13),
         ((-0.05, -0.02, 1.2, 2.5), 17),
+        ((-0.05, -0.02, 0.7, 1.3, 2.2), 73),
         ((0.02, 0.02, 2.5), 19),
     ],
 )
+@pytest.mark.parametrize("eps", [0.1, 1e-8])
 def test_spd_second_order_closed_form_jvp_jvp_and_jvp_grad(
     kind: str,
     op: Callable[..., jax.Array],
     eigs: tuple[float, ...],
     seed: int,
+    eps: float,
 ) -> None:
-    """Both ``jvp(jvp)`` and reverse-then-forward ``jvp(grad)`` match closed-form Daleckii-Krein."""
-    eps = 0.1
+    """Both ``jvp(jvp)`` and ``jvp(grad)`` match a 60-digit exact Daleckii-Krein reference."""
     dim = len(eigs)
     with jax.enable_x64(True):
         q_np = np.asarray(_rot_matrix(dim, seed=seed), dtype=np.float64)
@@ -232,7 +240,7 @@ def test_spd_second_order_closed_form_jvp_jvp_and_jvp_grad(
             ad_jvp2,
             ref,
             condition=max(float(kappa_jvp2), 1.0),
-            what=f"{kind} jvp(jvp) eigs={eigs}",
+            what=f"{kind} jvp(jvp) eigs={eigs} eps={eps}",
         )
 
         # Reverse-then-forward HVP with a non-symmetric weight W separate from direction E:
@@ -256,7 +264,7 @@ def test_spd_second_order_closed_form_jvp_jvp_and_jvp_grad(
             ad_hvp_nonsym,
             ref_hvp_nonsym,
             condition=max(float(kappa_hvp_nonsym), 1.0),
-            what=f"{kind} jvp(grad) nonsymmetric W eigs={eigs}",
+            what=f"{kind} jvp(grad) nonsymmetric W eigs={eigs} eps={eps}",
         )
 
 
@@ -289,22 +297,21 @@ def test_spd_hessian_invariance_to_nonsymmetric_cotangent(
         def loss_sym(x: jax.Array) -> jax.Array:
             return jnp.sum(op(0.5 * (x + x.T), eps=eps) * w_sym)
 
+        hess_sym_fn = jax.hessian(loss_sym)
         hess_nonsym = jax.hessian(loss_nonsym)(mat)
-        hess_sym = jax.hessian(loss_sym)(mat)
+        hess_sym = hess_sym_fn(mat)
         hess_fwd = jax.jacfwd(jax.jacfwd(loss_nonsym))(mat)
-        # Conditioning of the floored spectral operator scales inversely with the spectral gap
-        # and active floor (1 / eps for inv_sqrt at eps=1e-8).
-        cond_hess = max(float(jnp.linalg.norm(hess_fwd)) / max(eps, 1e-8), 10.0)
+        kappa_hess = max(float(mixed_condition_number(hess_sym_fn, mat)), 1.0)
         assert_forward_error(
             hess_nonsym,
             hess_sym,
-            condition=cond_hess,
+            condition=kappa_hess,
             what=f"{kind} hessian nonsymmetric vs symmetrized W eps={eps}",
         )
         assert_forward_error(
             hess_nonsym,
             hess_fwd,
-            condition=cond_hess,
+            condition=kappa_hess,
             what=f"{kind} hessian vs jacfwd(jacfwd) nonsymmetric W eps={eps}",
         )
 
