@@ -618,7 +618,9 @@ def _assert_frexp_matches_numpy(values_np: np.ndarray, jax_dtype: jax.typing.DTy
         # NumPy has no native bfloat16 frexp; widen to float32 where every bf16 value is exact.
         with np.errstate(invalid="ignore"):
             ref_m32, ref_e = np.frexp(np.asarray(x_jax.astype(jnp.float32), dtype=np.float32))
-        ref_m_bits = np.asarray(jnp.asarray(ref_m32, dtype=jnp.bfloat16)).view(np.uint16)
+        # Every non-NaN bfloat16 frexp mantissa has exact zero low 16 bits in float32, so reading
+        # the upper 16 bits avoids NumPy/ml_dtypes cast RuntimeWarnings on NaN bit patterns.
+        ref_m_bits = (ref_m32.view(np.uint32) >> np.uint32(16)).astype(np.uint16)
     else:
         with np.errstate(invalid="ignore"):
             ref_m, ref_e = np.frexp(values_np)
