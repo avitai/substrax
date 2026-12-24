@@ -364,9 +364,12 @@ def _shifted_inverse_matvec(
                     symmetric=True,
                 )
 
+        # PQ/QP block: D^{-1} P (A H - H A) Q - Q (A H - H A) P D^{-1}, exact for general
+        # (including non-symmetric) H so custom_linear_solve(symmetric=True) transposes exactly.
         comm = sym_mat @ h - h @ sym_mat
         pq_term = _inv_d_left(p @ comm @ q)
-        l_cross = pq_term + jnp.swapaxes(pq_term, -1, -2)
+        qp_term = -jnp.swapaxes(_inv_d_left(p @ jnp.swapaxes(comm, -1, -2) @ q), -1, -2)
+        l_cross = pq_term + qp_term
         return l_pp + l_cross + q @ h @ q
 
 

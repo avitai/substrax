@@ -235,22 +235,77 @@ def test_spd_second_order_closed_form_jvp_jvp_and_jvp_grad(
             what=f"{kind} jvp(jvp) eigs={eigs}",
         )
 
-        # Reverse-then-forward HVP: catches nested custom_jvp designs that zero out jvp(grad).
-        def hvp_fn(pair: tuple[jax.Array, jax.Array]) -> jax.Array:
-            x, v = pair
+        # Reverse-then-forward HVP with a non-symmetric weight W separate from direction E:
+        # catches inverse-matvec rules that only hold on symmetric inputs.
+        rng_w = np.random.default_rng(seed + 200)
+        w_nonsym = jnp.asarray(rng_w.standard_normal((dim, dim)), dtype=jnp.float64)
+        w_sym = 0.5 * (w_nonsym + w_nonsym.T)
+
+        def hvp_nonsym_scalar(inputs: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
+            x, v, w = inputs
 
             def grad_fn(y: jax.Array) -> jax.Array:
-                return jax.grad(lambda z: jnp.sum(sym_op(z) * v))(y)
+                return jax.grad(lambda z: jnp.sum(sym_op(z) * w))(y)
 
-            return jax.jvp(grad_fn, (x,), (v,))[1]
+            return jnp.sum(v * jax.jvp(grad_fn, (x,), (v,))[1])
 
-        ad_hvp = hvp_fn((mat, pert))
-        kappa_hvp = mixed_condition_number(hvp_fn, (mat, pert))
+        ad_hvp_nonsym = hvp_nonsym_scalar((mat, pert, w_nonsym))
+        ref_hvp_nonsym = jnp.sum(w_sym * jnp.asarray(ref, dtype=jnp.float64))
+        kappa_hvp_nonsym = mixed_condition_number(hvp_nonsym_scalar, (mat, pert, w_nonsym))
         assert_forward_error(
-            ad_hvp,
-            ref,
-            condition=max(float(kappa_hvp), 1.0),
-            what=f"{kind} jvp(grad) eigs={eigs}",
+            ad_hvp_nonsym,
+            ref_hvp_nonsym,
+            condition=max(float(kappa_hvp_nonsym), 1.0),
+            what=f"{kind} jvp(grad) nonsymmetric W eigs={eigs}",
+        )
+
+
+@pytest.mark.parametrize(
+    ("kind", "op"),
+    [
+        ("sqrt", matrix_sqrtm),
+        ("inv_sqrt", matrix_inv_sqrtm),
+        ("log", matrix_log_spd),
+    ],
+)
+@pytest.mark.parametrize("eps", [0.1, 1e-8])
+def test_spd_hessian_invariance_to_nonsymmetric_cotangent(
+    kind: str,
+    op: Callable[..., jax.Array],
+    eps: float,
+) -> None:
+    """``jax.hessian`` of ``sum(op(sym(x)) * W)`` matches symmetrized ``0.5 * (W + W.T)``."""
+    eigs = (-0.05, -0.02, 0.7, 1.3, 2.2)
+    dim = len(eigs)
+    with jax.enable_x64(True):
+        mat = _spd_from_eigs(eigs, seed=73)
+        rng = np.random.default_rng(74)
+        w_nonsym = jnp.asarray(rng.standard_normal((dim, dim)), dtype=jnp.float64)
+        w_sym = 0.5 * (w_nonsym + w_nonsym.T)
+
+        def loss_nonsym(x: jax.Array) -> jax.Array:
+            return jnp.sum(op(0.5 * (x + x.T), eps=eps) * w_nonsym)
+
+        def loss_sym(x: jax.Array) -> jax.Array:
+            return jnp.sum(op(0.5 * (x + x.T), eps=eps) * w_sym)
+
+        hess_nonsym = jax.hessian(loss_nonsym)(mat)
+        hess_sym = jax.hessian(loss_sym)(mat)
+        hess_fwd = jax.jacfwd(jax.jacfwd(loss_nonsym))(mat)
+        # Conditioning of the floored spectral operator scales inversely with the spectral gap
+        # and active floor (1 / eps for inv_sqrt at eps=1e-8).
+        cond_hess = max(float(jnp.linalg.norm(hess_fwd)) / max(eps, 1e-8), 10.0)
+        assert_forward_error(
+            hess_nonsym,
+            hess_sym,
+            condition=cond_hess,
+            what=f"{kind} hessian nonsymmetric vs symmetrized W eps={eps}",
+        )
+        assert_forward_error(
+            hess_nonsym,
+            hess_fwd,
+            condition=cond_hess,
+            what=f"{kind} hessian vs jacfwd(jacfwd) nonsymmetric W eps={eps}",
         )
 
 
