@@ -42,12 +42,14 @@ and uses semantic versioning while the public API stabilizes.
 - `substrax.devices.placement`: removed redundant private `_validate_memory_kind` helper and
   validated `memory_kind` directly via an upfront replicated `NamedSharding` constructor in
   `offload_to_memory_kind` (#166).
-- `substrax.testing.nnx_conformance`: tightened `_require_same_state_leaf` in
-  `check_builds_under_transform` from `DEPTH * eps * max(1.0, max|expected|)` to exact
-  `jnp.array_equal` fast-path plus a scale-free normwise rounding bound
-  `30 * unit_roundoff(dtype) * max|expected|` (no `1.0` floor) so small-scale wrong-key and
-  zero-leaf mismatches fail at any scale while preserving eager-vs-XLA FMA parity across CPU
-  and GPU initializers (#162).
+- `substrax.testing.nnx_conformance` and `substrax.testing.accuracy`: tightened
+  `_require_same_state_leaf` in `check_builds_under_transform` from
+  `DEPTH * eps * max(1.0, max|expected|)` to exact `jnp.array_equal` fast-path plus a scale-free
+  normwise rounding bound `THRESHOLD * unit_roundoff(dtype) * max|expected|` (no `1.0` floor) so
+  small-scale wrong-key and zero-leaf mismatches fail at any scale while accepting the
+  eager-vs-XLA rounding difference measured on CPU and GPU initializers (at most
+  `13.1 u max|e|`), and extended `unit_roundoff` to accept complex floating dtypes using the
+  component unit roundoff (#162).
 
 ### Breaking
 

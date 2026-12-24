@@ -13,6 +13,7 @@ from fractions import Fraction
 
 import chex
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -209,6 +210,14 @@ def test_float64_operands_keep_their_precision_with_x64_off() -> None:
     assert forward_error_ratio(result, reference, condition=1.0) == pytest.approx(
         expected, rel=1e-3
     )
+
+
+def test_unit_roundoff_accepts_complex_floating_dtypes() -> None:
+    """Complex dtypes return the unit roundoff of their real component type (Higham §3.6)."""
+    assert unit_roundoff(jnp.complex64) == unit_roundoff(jnp.float32)
+    assert unit_roundoff(jnp.complex128) == unit_roundoff(jnp.float64)
+    assert unit_roundoff(np.complex64) == unit_roundoff(np.float32)
+    assert unit_roundoff(np.complex128) == unit_roundoff(np.float64)
 
 
 def test_an_empty_pytree_is_refused_by_this_module_not_by_numpy() -> None:

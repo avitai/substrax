@@ -68,19 +68,22 @@ are O(1), typically below 10 or 100. One value serves every ratio here, so no te
 
 
 def unit_roundoff(dtype: DTypeLike) -> float:
-    """Return ``u``, half the machine epsilon of a floating-point ``dtype``.
+    """Return ``u``, half the machine epsilon of a floating-point or complex ``dtype``.
+
+    For complex dtypes this returns the unit roundoff of the real component type
+    (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., section 3.6).
 
     Args:
-        dtype: A floating-point dtype, including ``jax.numpy.bfloat16``.
+        dtype: A real or complex floating-point dtype, including ``jax.numpy.bfloat16``.
 
     Returns:
-        ``finfo(dtype).eps / 2``: 2^-24 for float32, 2^-53 for float64.
+        ``finfo(dtype).eps / 2``: 2^-24 for float32/complex64, 2^-53 for float64/complex128.
 
     Raises:
-        TypeError: If ``dtype`` is not a floating-point type.
+        TypeError: If ``dtype`` is not a real or complex floating-point type.
     """
     resolved = jnp.dtype(dtype)
-    if not jnp.issubdtype(resolved, jnp.floating):
+    if not jnp.issubdtype(resolved, jnp.inexact):
         raise TypeError(f"unit roundoff is defined for floating-point dtypes, got {resolved}")
     return float(jnp.finfo(resolved).eps) / 2.0
 

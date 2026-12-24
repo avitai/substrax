@@ -657,6 +657,36 @@ class _CorrectSmallInit(nnx.Module):
         return x @ self.weight[...]
 
 
+class _ComplexOneUlpTracedInit(nnx.Module):
+    """Complex leaf perturbed by 1 ULP under tracing, modeling eager-vs-XLA rounding."""
+
+    def __init__(self, *, rngs: nnx.Rngs) -> None:
+        key = rngs.params()
+        re = jax.random.normal(key, (3, 4), dtype=jnp.float32)
+        im = jax.random.normal(jax.random.fold_in(key, 1), (3, 4), dtype=jnp.float32)
+        eps = jnp.asarray(float(jnp.finfo(jnp.float32).eps), dtype=jnp.float32)
+        if isinstance(key, jax_core.Tracer):
+            re = re + eps
+        self.weight = nnx.Param(jax.lax.complex(re, im))
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return jnp.real(x.astype(jnp.complex64) @ self.weight[...])
+
+
+class _WrongKeyComplexInit(nnx.Module):
+    """Complex leaf drawn from a different key under tracing."""
+
+    def __init__(self, *, rngs: nnx.Rngs) -> None:
+        key = rngs.params()
+        use_key = jax.random.fold_in(key, 99) if isinstance(key, jax_core.Tracer) else key
+        re = jax.random.normal(use_key, (3, 4), dtype=jnp.float32)
+        im = jax.random.normal(jax.random.fold_in(use_key, 1), (3, 4), dtype=jnp.float32)
+        self.weight = nnx.Param(jax.lax.complex(re, im))
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        return jnp.real(x.astype(jnp.complex64) @ self.weight[...])
+
+
 # Each broken module, the check it must fail, the claims its case makes, and the failure its defect
 # must produce: a module that fails the check for another reason does not test that clause.
 BROKEN = [
@@ -665,6 +695,7 @@ BROKEN = [
     ("builds_under_transform", _case(_MismatchedTracedInit), r"max \|difference\|"),
     ("builds_under_transform", _case(_WrongKeySmallInit), r"max \|difference\|"),
     ("builds_under_transform", _case(_ExactZeroMismatchInit), r"max \|difference\|"),
+    ("builds_under_transform", _case(_WrongKeyComplexInit), r"max \|difference\|"),
     ("state_structure", _case(LazyParam), "changed the state's structure"),
     ("state_structure", _case(CachesPythonHash), "changed the state's structure"),
     ("state_holds_arrays", _case(PythonValueInVariable), "Variables holding Python values"),
@@ -1173,4 +1204,5 @@ def test_builds_under_transform_accepts_linear_and_closures() -> None:
     CHECKS["builds_under_transform"][0](linear_case)
     CHECKS["builds_under_transform"][0](_case(_ClosureHolder))
     CHECKS["builds_under_transform"][0](_case(_CorrectSmallInit))
+    CHECKS["builds_under_transform"][0](_case(_ComplexOneUlpTracedInit))
     CHECKS["builds_under_transform"][0](GOOD)
