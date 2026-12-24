@@ -77,6 +77,14 @@ transform. The checkpointed loop's backward pass respects `nondifferentiable` an
 `nondifferentiable_backward` inside the body, and does not differentiate a carry entry no input
 perturbs.
 
+## Runtime checks
+
+`error_if(x, pred, msg)` and `branched_error_if(x, pred, index, msgs)` raise a `RuntimeError`
+(surfaced as `jax.errors.JaxRuntimeError` or `ValueError` from the XLA host callback inside
+`jax.jit` / `jax.vmap`) when a traced boolean predicate `pred` evaluates to `True` at run time,
+while passing `x` and its derivatives through unchanged when `pred` is `False`. Checks whose
+predicate is statically `False` at trace time are elided from the compiled program.
+
 The loop family is ported from `patrick-kidger/equinox` at `b112222` (Apache-2.0); each module's
 docstring names its source lines.
 

@@ -35,6 +35,8 @@ and uses semantic versioning while the public API stabilizes.
   isolation, at-least-`float32` accumulation matching `jax.numpy.mean` so `float16` and
   `bfloat16` counts do not overflow, and `safe_divide` zero-denominator value and gradient
   semantics (#171).
+- `substrax.control_flow`: exported `error_if` and `branched_error_if` from the package root
+  and documented both in `docs/api/control_flow.md` (#173).
 
 ### Changed
 
