@@ -32,7 +32,9 @@ and uses semantic versioning while the public API stabilizes.
   unverified backends with `ValueError` (#172).
 - `substrax.math`: added `masked_mean(values, mask=None, *, axis=None, keepdims=False)` with
   `as_bool_mask` broadcasting (matching `numpy.mean(..., where=...)`), masked non-finite
-  isolation, and `safe_divide` zero-denominator value and gradient semantics (#171).
+  isolation, at-least-`float32` accumulation matching `jax.numpy.mean` so `float16` and
+  `bfloat16` counts do not overflow, and `safe_divide` zero-denominator value and gradient
+  semantics (#171).
 
 ### Changed
 
