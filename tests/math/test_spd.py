@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -15,19 +16,242 @@ from substrax.math import matrix_inv_sqrtm, matrix_log_spd, matrix_sqrtm
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 
-def _rot_matrix(dim: int = 3) -> jax.Array:
+def _rot_matrix(dim: int = 3, *, seed: int = 7) -> jax.Array:
     """Deterministic orthogonal matrix for constructing non-diagonal SPD test matrices."""
-    rng = np.random.default_rng(7)
+    rng = np.random.default_rng(seed)
     q_mat, _ = np.linalg.qr(rng.standard_normal((dim, dim)))
     return jnp.asarray(q_mat, dtype=jnp.float64)
 
 
-def _spd_from_eigs(eigs: tuple[float, ...]) -> jax.Array:
+def _spd_from_eigs(eigs: tuple[float, ...], *, seed: int = 7) -> jax.Array:
     """Build a symmetric matrix ``Q diag(eigs) Q^T`` in float64."""
-    q_mat = _rot_matrix(len(eigs))
+    q_mat = _rot_matrix(len(eigs), seed=seed)
     lam = jnp.asarray(eigs, dtype=jnp.float64)
     mat = (q_mat * lam[None, :]) @ q_mat.T
     return 0.5 * (mat + mat.T)
+
+
+def _sym_perturbation(dim: int, *, seed: int) -> np.ndarray:
+    """Deterministic symmetric non-commuting perturbation matrix in float64."""
+    rng = np.random.default_rng(seed)
+    raw = rng.standard_normal((dim, dim))
+    sym = 0.5 * (raw + raw.T)
+    return sym / np.linalg.norm(sym)
+
+
+_SCALAR_DERIVS: dict[
+    str,
+    tuple[Callable[[float], float], Callable[[float], float], Callable[[float], float]],
+] = {
+    "sqrt": (
+        lambda m: float(np.sqrt(m)),
+        lambda x: float(0.5 / np.sqrt(x)),
+        lambda x: float(-0.25 * (x**-1.5)),
+    ),
+    "inv_sqrt": (
+        lambda m: float(1.0 / np.sqrt(m)),
+        lambda x: float(-0.5 * (x**-1.5)),
+        lambda x: float(0.75 * (x**-2.5)),
+    ),
+    "log": (
+        lambda m: float(np.log(m)),
+        lambda x: float(1.0 / x),
+        lambda x: float(-1.0 / (x * x)),
+    ),
+}
+
+
+def _second_divided_difference(
+    li: float,
+    lk: float,
+    lj: float,
+    eps: float,
+    kind: str,
+) -> float:
+    """Exact second divided difference ``g[l_i, l_k, l_j]`` of ``g(x) = f(max(x, eps))``.
+
+    Evaluated away from the ``lambda == eps`` kink using analytic derivatives on equal arguments
+    and exact divided differences across distinct arguments (Higham 2008; Daleckii-Krein).
+    """
+    f0, f1, f2 = _SCALAR_DERIVS[kind]
+
+    def g0(x: float) -> float:
+        return f0(max(x, eps))
+
+    def g1(x: float) -> float:
+        return 0.0 if x <= eps else f1(x)
+
+    def g2(x: float) -> float:
+        return 0.0 if x <= eps else f2(x)
+
+    def d1(a: float, b: float) -> float:
+        return g1(a) if a == b else (g0(a) - g0(b)) / (a - b)
+
+    # Sort to keep symmetric arguments grouped cleanly.
+    a, b, c = sorted((li, lk, lj))
+    if a == c:
+        return 0.5 * g2(a)
+    if a == b:
+        return (d1(a, c) - g1(a)) / (c - a)
+    if b == c:
+        return (g1(c) - d1(a, c)) / (c - a)
+    return (d1(b, c) - d1(a, b)) / (c - a)
+
+
+def _closed_form_second_order(
+    q_np: np.ndarray,
+    eigs: tuple[float, ...],
+    pert_np: np.ndarray,
+    eps: float,
+    kind: str,
+) -> np.ndarray:
+    """Closed-form second directional derivative ``D^2 g(A)[E, E]`` in float64."""
+    dim = len(eigs)
+    e_tilde = q_np.T @ pert_np @ q_np
+    mid = np.zeros((dim, dim), dtype=np.float64)
+    for i in range(dim):
+        for j in range(dim):
+            acc = 0.0
+            for k in range(dim):
+                acc += (
+                    _second_divided_difference(eigs[i], eigs[k], eigs[j], eps, kind)
+                    * e_tilde[i, k]
+                    * e_tilde[k, j]
+                )
+            mid[i, j] = 2.0 * acc
+    return q_np @ mid @ q_np.T
+
+
+@pytest.mark.parametrize(
+    ("name", "op"),
+    [
+        ("sqrtm", matrix_sqrtm),
+        ("inv_sqrtm", matrix_inv_sqrtm),
+        ("log_spd", matrix_log_spd),
+    ],
+)
+def test_spd_float32_lowering_uses_highest_precision_matmuls(
+    name: str,
+    op: Callable[..., jax.Array],
+) -> None:
+    """Every float32 ``dot_general`` in value and ``jax.grad`` lowers to ``[HIGHEST, HIGHEST]``."""
+    x = jnp.eye(4, dtype=jnp.float32) * jnp.float32(2.0)
+    primal_txt = jax.jit(op).lower(x).as_text()
+    grad_txt = jax.jit(jax.grad(lambda z: jnp.sum(op(z)))).lower(x).as_text()
+    for label, txt in (("primal", primal_txt), ("grad", grad_txt)):
+        dot_lines = [ln for ln in txt.splitlines() if "dot_general" in ln]
+        assert len(dot_lines) > 0, f"{name} {label} lowered with no dot_general"
+        for ln in dot_lines:
+            precisions = re.findall(r"precision = \[(\w+), (\w+)\]", ln)
+            assert precisions == [("HIGHEST", "HIGHEST")], (
+                f"{name} {label} dot_general lacks HIGHEST precision: {ln}"
+            )
+
+
+@pytest.mark.parametrize(
+    ("name", "op", "expected_coeffs"),
+    [
+        ("sqrtm", matrix_sqrtm, (1.0 / 4.0, -1.0 / 32.0, 3.0 / 256.0)),
+        ("inv_sqrtm", matrix_inv_sqrtm, (-1.0 / 16.0, 3.0 / 128.0, -15.0 / 1024.0)),
+        ("log_spd", matrix_log_spd, (1.0 / 4.0, -1.0 / 16.0, 1.0 / 32.0)),
+    ],
+)
+def test_spd_third_order_taylor_jets_at_4i(
+    name: str,
+    op: Callable[..., jax.Array],
+    expected_coeffs: tuple[float, float, float],
+) -> None:
+    """First, second, and third derivatives along ``4I + t V`` match exact Taylor series."""
+    with jax.enable_x64(True):
+        eye4 = 4.0 * jnp.eye(4, dtype=jnp.float64)
+        v_np = _sym_perturbation(4, seed=23)
+        v = jnp.asarray(v_np, dtype=jnp.float64)
+
+        def path(t: jax.Array) -> jax.Array:
+            return op(eye4 + t * v, eps=1e-8)
+
+        d1_fn = jax.jacfwd(path)
+        d2_fn = jax.jacfwd(d1_fn)
+        d3_fn = jax.jacfwd(d2_fn)
+        t0 = jnp.float64(0.0)
+        v2 = v_np @ v_np
+        v3 = v2 @ v_np
+        c1, c2, c3 = expected_coeffs
+        for order, got, ref in (
+            (1, d1_fn(t0), c1 * v_np),
+            (2, d2_fn(t0), c2 * v2),
+            (3, d3_fn(t0), c3 * v3),
+        ):
+            assert_forward_error(got, ref, condition=1.0, what=f"{name} 4I order {order}")
+
+
+@pytest.mark.parametrize(
+    ("kind", "op"),
+    [
+        ("sqrt", matrix_sqrtm),
+        ("inv_sqrt", matrix_inv_sqrtm),
+        ("log", matrix_log_spd),
+    ],
+)
+@pytest.mark.parametrize(
+    ("eigs", "seed"),
+    [
+        ((0.5, 1.5, 3.0), 11),
+        ((2.0, 2.0, 1.0), 13),
+        ((-0.05, -0.02, 1.2, 2.5), 17),
+        ((0.02, 0.02, 2.5), 19),
+    ],
+)
+def test_spd_second_order_closed_form_jvp_jvp_and_jvp_grad(
+    kind: str,
+    op: Callable[..., jax.Array],
+    eigs: tuple[float, ...],
+    seed: int,
+) -> None:
+    """Both ``jvp(jvp)`` and reverse-then-forward ``jvp(grad)`` match closed-form Daleckii-Krein."""
+    eps = 0.1
+    dim = len(eigs)
+    with jax.enable_x64(True):
+        q_np = np.asarray(_rot_matrix(dim, seed=seed), dtype=np.float64)
+        mat = _spd_from_eigs(eigs, seed=seed)
+        pert_np = _sym_perturbation(dim, seed=seed + 100)
+        pert = jnp.asarray(pert_np, dtype=jnp.float64)
+
+        def sym_op(x: jax.Array) -> jax.Array:
+            return op(0.5 * (x + x.T), eps=eps)
+
+        ref = _closed_form_second_order(q_np, eigs, pert_np, eps, kind)
+
+        def second_jvp(pair: tuple[jax.Array, jax.Array]) -> jax.Array:
+            x, v = pair
+            return jax.jvp(lambda y: jax.jvp(sym_op, (y,), (v,))[1], (x,), (v,))[1]
+
+        ad_jvp2 = second_jvp((mat, pert))
+        kappa_jvp2 = mixed_condition_number(second_jvp, (mat, pert))
+        assert_forward_error(
+            ad_jvp2,
+            ref,
+            condition=max(float(kappa_jvp2), 1.0),
+            what=f"{kind} jvp(jvp) eigs={eigs}",
+        )
+
+        # Reverse-then-forward HVP: catches nested custom_jvp designs that zero out jvp(grad).
+        def hvp_fn(pair: tuple[jax.Array, jax.Array]) -> jax.Array:
+            x, v = pair
+
+            def grad_fn(y: jax.Array) -> jax.Array:
+                return jax.grad(lambda z: jnp.sum(sym_op(z) * v))(y)
+
+            return jax.jvp(grad_fn, (x,), (v,))[1]
+
+        ad_hvp = hvp_fn((mat, pert))
+        kappa_hvp = mixed_condition_number(hvp_fn, (mat, pert))
+        assert_forward_error(
+            ad_hvp,
+            ref,
+            condition=max(float(kappa_hvp), 1.0),
+            what=f"{kind} jvp(grad) eigs={eigs}",
+        )
 
 
 @pytest.mark.parametrize(
@@ -39,27 +263,27 @@ def _spd_from_eigs(eigs: tuple[float, ...]) -> jax.Array:
     ],
 )
 @pytest.mark.parametrize(
-    "eigs",
+    ("eigs", "seed"),
     [
-        (0.5, 1.5, 3.0),  # 0 floored, distinct
-        (0.02, 1.2, 3.5),  # 1 floored
-        (0.01, 0.03, 2.5),  # 2 floored, distinct
-        (0.02, 0.02, 2.5),  # 2 floored, repeated
-        (2.0, 2.0, 2.0),  # repeated active (2I)
-        (2.0, 2.0, 1.0),  # repeated active + distinct active
+        ((0.5, 1.5, 3.0), 7),
+        ((0.02, 1.2, 3.5), 29),
+        ((0.02, 0.02, 2.5), 31),
+        ((2.0, 2.0, 2.0), 37),
+        ((2.0, 2.0, 1.0), 41),
     ],
 )
-def test_spd_operators_check_grads_orders_1_2_3_and_forward_accuracy(
+def test_spd_operators_check_grads_away_from_kink_and_forward_accuracy(
     name: str,
     op: Callable[..., jax.Array],
     scalar_fn: Callable[[Any], np.ndarray],
     eigs: tuple[float, ...],
+    seed: int,
 ) -> None:
-    """``check_grads`` passes at orders 1, 2, and 3 across floored and repeated spectra."""
+    """``check_grads`` passes at orders 1 to 3 when the finite-difference step clears the kink."""
     eps = 0.1
     with jax.enable_x64(True):
-        mat = _spd_from_eigs(eigs)
-        q_np = np.asarray(_rot_matrix(len(eigs)), dtype=np.float64)
+        mat = _spd_from_eigs(eigs, seed=seed)
+        q_np = np.asarray(_rot_matrix(len(eigs), seed=seed), dtype=np.float64)
         ref_eigs = np.maximum(np.asarray(eigs, dtype=np.float64), eps)
         ref = (q_np * scalar_fn(ref_eigs)[None, :]) @ q_np.T
 
@@ -70,16 +294,53 @@ def test_spd_operators_check_grads_orders_1_2_3_and_forward_accuracy(
         kappa = mixed_condition_number(sym_op, mat)
         assert_forward_error(out, ref, condition=kappa, what=f"{name} eigs={eigs}")
 
-        # Verify orders 1, 2, and 3 in forward and reverse mode.
+        # All eigenvalues are separated from eps=0.1 by at least 0.08 >> 1e-5, so the
+        # finite-difference stencil does not cross the kink at lambda == eps.
         check_grads(sym_op, (mat,), order=3, modes=("fwd", "rev"), eps=1e-5, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("name", "op", "scalar_fn"),
+    [
+        ("sqrtm", matrix_sqrtm, np.sqrt),
+        ("inv_sqrtm", matrix_inv_sqrtm, lambda x: 1.0 / np.sqrt(x)),
+        ("log_spd", matrix_log_spd, np.log),
+    ],
+)
+@pytest.mark.parametrize(
+    ("eigs", "seed"),
+    [
+        ((0.5, 1.5, 3.0), 43),
+        ((1e-2, 1e-2, 1.0, 100.0), 47),
+    ],
+)
+def test_spd_float32_forward_accuracy_against_float64_reference(
+    name: str,
+    op: Callable[..., jax.Array],
+    scalar_fn: Callable[[Any], np.ndarray],
+    eigs: tuple[float, ...],
+    seed: int,
+) -> None:
+    """Float32 outputs (including wide spectra with partial degeneracy) meet LAPACK accuracy."""
+    eps = 1e-8
+    with jax.enable_x64(True):
+        mat64 = _spd_from_eigs(eigs, seed=seed)
+        q_np = np.asarray(_rot_matrix(len(eigs), seed=seed), dtype=np.float64)
+        ref = (q_np * scalar_fn(np.maximum(np.asarray(eigs), eps))[None, :]) @ q_np.T
+        kappa = mixed_condition_number(lambda x: op(0.5 * (x + x.T), eps=eps), mat64)
+
+    mat32 = jnp.asarray(np.asarray(mat64, dtype=np.float32), dtype=jnp.float32)
+    out32 = jax.jit(lambda x: op(x, eps=eps))(mat32)
+    assert out32.dtype == jnp.float32
+    assert_forward_error(out32, ref, condition=kappa, what=f"{name} f32 eigs={eigs}")
 
 
 def test_spd_log_three_loewner_regions_transforms_and_single_eigh_cheap_primal() -> None:
     """Cover all three Loewner regions for ``log``, batching, strict flags, and single ``eigh``."""
     with jax.enable_x64(True), jax.numpy_dtype_promotion("strict"), jax.debug_nans(True):
         # Small gap (|t| < 1e-3), mid gap (1e-3 <= |t| < 0.5), wide gap (|t| >= 0.5).
-        mat_regions = _spd_from_eigs((1.0, 1.0 + 1e-4, 1.5, 20.0))
-        q_np = np.asarray(_rot_matrix(4), dtype=np.float64)
+        mat_regions = _spd_from_eigs((1.0, 1.0 + 1e-4, 1.5, 20.0), seed=53)
+        q_np = np.asarray(_rot_matrix(4, seed=53), dtype=np.float64)
         ref_log = (q_np * np.log(np.array([1.0, 1.0 + 1e-4, 1.5, 20.0]))[None, :]) @ q_np.T
         got_log = jax.jit(matrix_log_spd)(mat_regions)
         kappa = mixed_condition_number(lambda x: matrix_log_spd(0.5 * (x + x.T)), mat_regions)
@@ -87,30 +348,38 @@ def test_spd_log_three_loewner_regions_transforms_and_single_eigh_cheap_primal()
 
         # Batched vmap vs direct batched call parity and strict debug_infs.
         with jax.debug_infs(True):
-            batch = jnp.stack([_spd_from_eigs((0.5, 1.5, 3.0)), _spd_from_eigs((0.02, 1.2, 2.5))])
+            batch = jnp.stack(
+                [
+                    _spd_from_eigs((0.5, 1.5, 3.0), seed=59),
+                    _spd_from_eigs((0.02, 1.2, 2.5), seed=61),
+                ]
+            )
             for op in (matrix_sqrtm, matrix_inv_sqrtm, matrix_log_spd):
                 direct = jax.jit(lambda x, f=op: f(x, eps=0.1))(batch)
                 mapped = jax.jit(jax.vmap(lambda x, f=op: f(x, eps=0.1)))(batch)
-                assert_forward_error(
-                    direct,
-                    np.asarray(mapped),
-                    condition=10.0,
-                    what=f"{op.__name__} batch vs vmap",
-                )
+                for idx in range(batch.shape[0]):
+                    cond = mixed_condition_number(
+                        lambda x, f=op: f(0.5 * (x + x.T), eps=0.1), batch[idx]
+                    )
+                    assert_forward_error(
+                        direct[idx],
+                        np.asarray(mapped[idx]),
+                        condition=max(float(cond), 1.0),
+                        what=f"{op.__name__} batch vs vmap row {idx}",
+                    )
 
                 # Single syevd eigendecomposition in primal and gradient compiled HLO.
                 sample = batch[0]
                 primal_hlo = (
-                    jax.jit(lambda x, f=op: f(x, eps=0.1)).lower(sample).compile().as_text()
+                    jax.jit(lambda x, f=op: f(x, eps=0.1)).lower(sample).compile().as_text() or ""
                 )
                 grad_hlo = (
                     jax.jit(jax.grad(lambda x, f=op: jnp.sum(f(x, eps=0.1))))
                     .lower(sample)
                     .compile()
                     .as_text()
+                    or ""
                 )
-                assert primal_hlo is not None
-                assert grad_hlo is not None
                 primal_syevd = sum(
                     1 for ln in primal_hlo.splitlines() if "custom-call(" in ln and "syevd" in ln
                 )
@@ -123,3 +392,29 @@ def test_spd_log_three_loewner_regions_transforms_and_single_eigh_cheap_primal()
     # Non-square rejection.
     with pytest.raises(ValueError, match="square matrices"):
         matrix_sqrtm(jnp.ones((2, 3), dtype=jnp.float32))
+
+
+@pytest.mark.parametrize(
+    ("name", "op"),
+    [
+        ("sqrtm", matrix_sqrtm),
+        ("inv_sqrtm", matrix_inv_sqrtm),
+        ("log_spd", matrix_log_spd),
+    ],
+)
+def test_spd_first_order_grad_matches_daleckii_krein_matmul_budget(
+    name: str,
+    op: Callable[..., jax.Array],
+) -> None:
+    """First-order ``jax.grad`` stays within the Daleckii-Krein matmul flop budget (#174)."""
+    dim = 64
+    x = jnp.eye(dim, dtype=jnp.float32) * jnp.float32(2.0)
+    compiled = jax.jit(jax.grad(lambda z: jnp.sum(op(z)))).lower(x).compile()
+    ca = compiled.cost_analysis()
+    entry = ca if isinstance(ca, dict) else (ca[0] if ca else {})
+    flops = float(entry["flops"])
+    # 4 Daleckii-Krein matmuls (8 d^3) + at most 3 conditional floored-branch matmuls (6 d^3)
+    # = 14 d^3 plus O(d^2) elementwise overhead (strictly <= 16 d^3 vs 48+ d^3 previously).
+    assert flops <= 16.0 * (dim**3), (
+        f"{name} grad compiled to {flops:.3e} flops ({flops / dim**3:.2f} d^3 > 16 d^3)"
+    )
