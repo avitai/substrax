@@ -129,17 +129,33 @@ def division_roundoff(dtype: DTypeLike, *, backend: str | None = None) -> float:
     """Return the relative rounding bound for floating-point division on ``backend``.
 
     On CPU (IEEE 754-2019 §4.3), floating-point division is correctly rounded
-    (relative error ``<= u = finfo(dtype).eps / 2``). On CUDA under XLA, ``float32`` division is
-    lowered with ``-nvptx-prec-divf32=1`` (``openxla/xla``
-    ``xla/backends/gpu/target_lowering/nvptx_backend.cc:209-211``, "Use div.full"), emitting PTX
-    ``div.full.f32``. The NVIDIA PTX ISA documents ``div.full.f32`` as having a maximum error of
-    2 ULP across the full range of inputs; since ``ulp(q) <= 2 u |q|`` for any normal quotient
-    ``q``, 2 ULP gives a relative error bound of ``4 u``. For ``float64`` (PTX ``div.rn.f64``),
-    ``float16``, and ``bfloat16`` on CUDA, division is bounded by ``u`` (measured on an RTX 4090
-    with JAX 0.12.1: 0 of ``2,999,926`` random normal ``float64`` pairs differed from IEEE-754
-    host division; maximum relative error over ``4,000,000`` uniform ``(1e-2, 1e2)`` pairs was
-    ``0.999 u`` for ``float16`` and ``0.992 u`` for ``bfloat16``; over ``2,999,686`` random normal
-    ``float32`` pairs the measured maximum was ``2.47 u`` / ``2.05`` ULP).
+    (relative error ``<= u = finfo(dtype).eps / 2``). On CUDA under XLA:
+
+    * ``float32``: XLA passes ``-nvptx-prec-divf32=1`` (``openxla/xla``
+      ``xla/backends/gpu/target_lowering/nvptx_backend.cc:209-211``, "Use div.full"),
+      selecting PTX ``div.full.f32`` (``llvm/lib/Target/NVPTX/NVPTXInstrInfo.td:1320-1335``).
+      The NVIDIA PTX ISA specifies ``div.full.f32`` as at most 2 ULP across the full range;
+      since ``ulp(q) <= 2 u |q|`` for any normal quotient ``q``, 2 ULP gives a relative error
+      bound of ``4 u = 2^-22`` (illustration on RTX 4090, JAX 0.12.1: over ``2,999,686`` random
+      normal ``float32`` pairs, measured maximum was ``2.47 u`` / ``2.05`` ULP).
+    * ``float64``: LLVM NVPTX lowers ``fdiv double`` to PTX ``div.rn.f64``
+      (``NVPTXInstrInfo.td:1283-1285``), which is IEEE 754 correctly rounded (``<= u``).
+    * ``bfloat16``: XLA emits LLVM ``fdiv bfloat`` and LLVM NVPTX promotes ``ISD::FDIV`` on
+      ``bf16`` to ``f32`` (``llvm/lib/Target/NVPTX/NVPTXISelLowering.cpp:1061-1071``),
+      evaluating ``cvt.f32.bf16`` -> ``div.full.f32`` -> ``cvt.rn.bf16.f32``. Across all
+      ``16,384`` ``bfloat16`` significand pairs (``p = 8``), the smallest relative distance from
+      an exact quotient to a ``bfloat16`` rounding midpoint is ``8.4e-6`` (``2^-16.9``), with
+      ``0`` pairs closer than ``4 u32 = 2^-22``, so rounding the ``div.full.f32`` quotient to
+      ``bfloat16`` is provably correctly rounded (``<= u``) for every normal pair.
+    * ``float16``: XLA emits LLVM ``fdiv half`` and LLVM NVPTX likewise promotes ``ISD::FDIV``
+      on ``f16`` to ``f32`` (``NVPTXISelLowering.cpp:1061-1071``), evaluating
+      ``cvt.f32.f16`` -> ``div.full.f32`` -> ``cvt.rn.f16.f32``. Across all ``1,048,576``
+      ``float16`` significand pairs (``p = 11``), ``292`` pairs lie within ``2^-22`` of a
+      ``float16`` midpoint (minimum gap ``1.2e-7 = 2^-22.95``). Exhaustive verification of all
+      ``292`` critical significand pairs across every normal exponent pair (``196,516`` normal
+      quotients on RTX 4090, JAX 0.12.1) recorded ``0`` violations of ``u`` and ``0`` mismatches
+      against IEEE-754 host ``float16`` division (maximum relative error ``0.999023 u``), and
+      these ``292`` pairs are pinned deterministically in the test suite.
 
     Backends whose division lowering has neither been cited nor measured (for example TPU or ROCm,
     or the ambiguous string ``"gpu"``) are rejected with ``ValueError`` rather than returning an
