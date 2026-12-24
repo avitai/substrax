@@ -93,6 +93,7 @@ nav:
       - Testing: api/testing.md
       - Notebooks: api/notebooks.md
       - Records: api/records.md
+      - Validation: api/validation.md
       - Devices: api/devices.md
       - Mesh: api/mesh.md
       - SPMD: api/spmd.md

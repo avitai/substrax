@@ -222,13 +222,20 @@ class TestCreateNnxStack:
         )
         assert not bool(jnp.allclose(stack_a.linear.kernel[...], stack_b.linear.kernel[...]))
 
-    def test_invalid_count_raises_value_error(self) -> None:
-        """Rejects non-positive, boolean, or non-integer layer counts."""
-        for bad_count in (0, -2, True, 2.5):
+    def test_invalid_count_raises_type_or_value_error(self) -> None:
+        """Rejects non-positive counts with ``ValueError`` and bool/non-int with ``TypeError``."""
+        for bad_val in (0, -2):
             with pytest.raises(ValueError, match="count"):
                 create_nnx_stack(
                     lambda r: _AffineBlock(2, dtype=jnp.dtype(jnp.float32), rngs=r),
-                    bad_count,  # type: ignore[arg-type]
+                    bad_val,
+                    rngs=nnx.Rngs(0),
+                )
+        for bad_type in (True, 2.5):
+            with pytest.raises(TypeError, match="count"):
+                create_nnx_stack(
+                    lambda r: _AffineBlock(2, dtype=jnp.dtype(jnp.float32), rngs=r),
+                    bad_type,  # type: ignore[arg-type]
                     rngs=nnx.Rngs(0),
                 )
 

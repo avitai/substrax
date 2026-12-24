@@ -120,11 +120,11 @@ def test_segmented_remat_scan_validation_errors() -> None:
 
     with pytest.raises(ValueError, match="num_segments"):
         segmented_remat_scan(step, jnp.asarray(0.0), length=4, num_segments=0)
-    with pytest.raises(ValueError, match="num_segments"):
+    with pytest.raises(TypeError, match="num_segments"):
         segmented_remat_scan(step, jnp.asarray(0.0), length=4, num_segments=2.0)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="length"):
+    with pytest.raises(TypeError, match="length"):
         segmented_remat_scan(step, jnp.asarray(0.0), length=None, num_segments=2)
-    with pytest.raises(ValueError, match="length"):
+    with pytest.raises(TypeError, match="length"):
         segmented_remat_scan(step, jnp.asarray(0.0), length=4.0, num_segments=2)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="length >= 1"):
         segmented_remat_scan(step, jnp.asarray(0.0), xs=jnp.zeros((0,)), num_segments=2)

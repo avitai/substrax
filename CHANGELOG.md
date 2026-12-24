@@ -17,9 +17,17 @@ and uses semantic versioning while the public API stabilizes.
   `jax.jvp` and `jax.grad` across both strictly SPD and floored spectra, and exact
   arbitrary-order derivatives via the unified Riesz-projector decomposition
   `P f(M) P + f(eps) (I - P)` away from the `lambda == eps` kink (#161, #174).
+- `substrax.validation`: added shared stdlib-only PEP 357 (`operator.index`) integer validators
+  `validate_positive_int(value, name)` and `validate_non_negative_int(value, name)` with
+  explicit `bool` refusal, returning plain Python `int` (#180).
 
 ### Breaking
 
+- `substrax.control_flow`: removed the duplicate `substrax.control_flow.loop.validate_positive_int`
+  helper in favor of `substrax.validation.validate_positive_int`. `segmented_remat_scan`,
+  `create_nnx_stack`, and `scan_nnx_stack` now raise `TypeError` (previously `ValueError`) for
+  `bool` and non-integer `count`/`length`/`num_segments` arguments and accept PEP 357
+  integer-like scalars such as `np.int64` (#180).
 - `substrax.checkpoint`: completed checkpoint steps are now strictly immutable. Removed the
   `overwrite` keyword argument from `CheckpointStore` and `OrbaxCheckpointStore` (`save` and
   `save_async`) to eliminate data loss when a replacement write fails after deleting the
