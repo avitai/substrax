@@ -31,8 +31,11 @@ def test_division_roundoff_contracts_and_backend_validation() -> None:
         with pytest.raises(ValueError, match="verified"):
             division_roundoff(jnp.float32, backend=unsupported)
 
-    with pytest.raises(TypeError, match="floating-point"):
-        division_roundoff(jnp.int32)
+    for invalid_dtype in (jnp.int32, jnp.complex64, jnp.complex128):
+        with pytest.raises(TypeError, match="real floating-point"):
+            division_roundoff(invalid_dtype, backend="cpu")
+        with pytest.raises(TypeError, match="real floating-point"):
+            division_roundoff(invalid_dtype, backend="cuda")
 
 
 def test_division_roundoff_auto_detection_distinguishes_cuda_rocm_and_tpu(
@@ -65,7 +68,11 @@ def test_division_roundoff_auto_detection_distinguishes_cuda_rocm_and_tpu(
 
 
 def test_division_roundoff_holds_over_random_normal_bit_patterns() -> None:
-    """Random normal pairs across the full exponent range stay within ``division_roundoff``."""
+    """Random normal pairs across the full exponent range stay within ``division_roundoff``.
+
+    CI runs on CPU, where division is IEEE-754 correctly rounded; the CUDA ``div.full.f32``
+    claim is exercised only when this test runs on a CUDA GPU host.
+    """
     rng = np.random.default_rng(172)
     div = jax.jit(lambda a, b: a / b)
     n_pairs = 2_000_000 if jax.default_backend() == "gpu" else 200_000
@@ -105,7 +112,11 @@ def test_division_roundoff_holds_over_random_normal_bit_patterns() -> None:
 
 
 def test_division_roundoff_float16_critical_significand_pairs_and_bf16_gap() -> None:
-    """All 292 critical float16 significand pairs across normal exponents stay within u16."""
+    """All 292 critical float16 significand pairs across normal exponents stay within ``u16``.
+
+    CI runs on CPU, where division is IEEE-754 correctly rounded; the CUDA ``div.full.f32``
+    rounding claim for the 292 critical ``float16`` pairs is checked only on a CUDA GPU host.
+    """
     u32_4 = 4.0 * unit_roundoff(jnp.float32)
 
     # bfloat16 (p = 8): verify 0 of all 16,384 significand pairs lie within 4 * u32 = 2^-22
