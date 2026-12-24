@@ -37,7 +37,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
-from substrax.math.dtypes import promote_dtypes
+from substrax.math.dtypes import as_bool_mask, promote_dtypes
 
 
 _SQUARE_ROOT_ORDER = 2.0
@@ -499,6 +499,45 @@ def safe_divide(
     use_fill = (den == 0.0) & ~jnp.isnan(num)
     safe_den = jnp.where(use_fill, 1.0, den)
     return jnp.where(use_fill, fill_value, num / safe_den)
+
+
+def masked_mean(
+    values: ArrayLike,
+    mask: ArrayLike | None = None,
+    *,
+    axis: int | tuple[int, ...] | None = None,
+    keepdims: bool = False,
+) -> jax.Array:
+    """Mean over all entries or active masked entries with zero-safe division.
+
+    Broadcasts ``mask`` to ``values.shape`` via :func:`as_bool_mask` before summing numerator
+    and denominator (matching :func:`numpy.mean` ``where=...`` broadcasting semantics), excludes
+    inactive positions via :func:`jax.numpy.where` so non-finite padding at masked positions
+    cannot contaminate outputs or gradients, and routes division through :func:`safe_divide` so
+    an all-zero mask or empty slice returns ``0.0`` with exact ``0.0`` gradient under
+    ``jax.debug_nans(True)``.
+
+    Args:
+        values: Input array of values to average.
+        mask: Optional boolean or numeric validity mask broadcastable to ``values.shape``
+            (``True`` or strictly positive entries denote active positions).
+        axis: Optional axis or axes over which to reduce. ``None`` reduces over all axes.
+        keepdims: If ``True``, retain reduced axes with size ``1``.
+
+    Returns:
+        Mean over active entries with the floating dtype of ``values``.
+    """
+    vals = _as_floating(values)
+    zero = jnp.zeros((), dtype=vals.dtype)
+    if mask is None:
+        if vals.size == 0 and axis is None:
+            return zero
+        count = jnp.sum(jnp.ones(vals.shape, dtype=vals.dtype), axis=axis, keepdims=keepdims)
+        return safe_divide(jnp.sum(vals, axis=axis, keepdims=keepdims), count)
+    active = jnp.broadcast_to(as_bool_mask(mask), vals.shape)
+    clean_vals = jnp.where(active, vals, zero)
+    count = jnp.sum(active.astype(vals.dtype), axis=axis, keepdims=keepdims)
+    return safe_divide(jnp.sum(clean_vals, axis=axis, keepdims=keepdims), count)
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(1,))
