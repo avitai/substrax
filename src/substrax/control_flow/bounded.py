@@ -20,9 +20,10 @@ from jax import lax
 
 from substrax.control_flow.common import common_rewrite, fixed_asarray
 from substrax.typing import PyTree
+from substrax.validation import validate_non_negative_int
 
 
-def bounded_while_loop[T](
+def bounded_while_loop[T](  # noqa: DOC502  # TypeError/ValueError raised via validate_non_negative_int
     cond_fun: Callable[[T], Any],
     body_fun: Callable[[T], T],
     init_val: T,
@@ -49,10 +50,10 @@ def bounded_while_loop[T](
         The final value, as ``lax.while_loop``.
 
     Raises:
-        ValueError: If ``max_steps`` is not a non-negative integer.
+        TypeError: If ``max_steps`` is a ``bool``, non-integer, or tracer.
+        ValueError: If ``max_steps`` is negative.
     """
-    if not isinstance(max_steps, int) or max_steps < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise ValueError("max_steps must be a non-negative integer")
+    max_steps = validate_non_negative_int(max_steps, "max_steps")
     init_val = jtu.tree_map(fixed_asarray, init_val)
     if max_steps == 0:
         return init_val

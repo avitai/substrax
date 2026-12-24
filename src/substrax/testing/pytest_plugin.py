@@ -31,6 +31,7 @@ import pytest
 
 from substrax.artifacts import OUTPUT_DIR_ENV
 from substrax.testing.jax_config import restored_jax_config
+from substrax.validation import validate_positive_int
 
 
 # jax, flax and substrax.devices load when a test runs, not when the plugin is imported
@@ -235,16 +236,16 @@ def _missing_accelerator(info: DeviceInfo, kind: DeviceKind | None) -> str | Non
 
 def _device_requirement(marker: pytest.Mark) -> tuple[int, DeviceKind | None]:
     """Read ``devices(count, kind=None)``, refusing anything else."""
-    count = marker.args[0] if len(marker.args) == 1 else None
-    if (
-        set(marker.kwargs) - {"kind"}
-        or isinstance(count, bool)
-        or not isinstance(count, int)
-        or count < 1
-    ):
+    if len(marker.args) != 1 or set(marker.kwargs) - {"kind"}:
         raise pytest.UsageError(
             f"use @pytest.mark.devices(count, kind=None) with count >= 1, got {marker}"
         )
+    try:
+        count = validate_positive_int(marker.args[0], "count")
+    except (TypeError, ValueError) as exc:
+        raise pytest.UsageError(
+            f"use @pytest.mark.devices(count, kind=None) with count >= 1, got {marker}"
+        ) from exc
     return count, _device_kind(marker.kwargs.get("kind"), marker)
 
 

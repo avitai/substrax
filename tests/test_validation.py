@@ -87,3 +87,11 @@ def test_shared_int_validators_reject_jax_tracers_inside_jit() -> None:
         bad_pos(jnp.int32(3))
     with pytest.raises(TypeError):
         bad_nonneg(jnp.int32(0))
+
+
+def test_shared_int_validators_require_name_argument() -> None:
+    """``name`` is a required argument on both validators."""
+    with pytest.raises(TypeError):
+        validate_positive_int(3)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        validate_non_negative_int(0)  # type: ignore[call-arg]

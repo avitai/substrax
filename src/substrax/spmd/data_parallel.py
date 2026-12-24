@@ -16,20 +16,15 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 from substrax.mesh import create_named_sharding
 from substrax.nnx_typing import NnxState, PathEntry
 from substrax.typing import PyTree
+from substrax.validation import validate_positive_int
 
 
 logger = logging.getLogger(__name__)
 
 
-def _require_positive_int(name: str, value: object) -> int:
-    """Validate that ``value`` is a positive, non-bool ``int``."""
-    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        msg = f"{name} must be a positive int, got {value!r}"
-        raise ValueError(msg)
-    return value
-
-
-def split_batch_evenly(global_batch_size: int, shards: int) -> int:
+def split_batch_evenly(  # noqa: DOC503  # TypeError raised via validate_positive_int
+    global_batch_size: int, shards: int
+) -> int:
     """Divide a global batch across ``shards``, refusing an uneven split.
 
     Args:
@@ -40,10 +35,11 @@ def split_batch_evenly(global_batch_size: int, shards: int) -> int:
         Per-shard batch size ``global_batch_size // shards``.
 
     Raises:
-        ValueError: If either argument is not a positive integer or the split is uneven.
+        TypeError: If either argument is a ``bool``, non-integer, or tracer.
+        ValueError: If either argument is less than ``1`` or the split is uneven.
     """
-    batch_int = _require_positive_int("global_batch_size", global_batch_size)
-    shards_int = _require_positive_int("shards", shards)
+    batch_int = validate_positive_int(global_batch_size, "global_batch_size")
+    shards_int = validate_positive_int(shards, "shards")
     if batch_int % shards_int:
         msg = f"global_batch_size {batch_int} does not divide evenly across {shards_int} shard(s)"
         raise ValueError(msg)

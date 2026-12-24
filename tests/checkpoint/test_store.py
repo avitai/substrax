@@ -312,9 +312,28 @@ class TestWriteRules:
         assert caught.value.reason == "rejected"
         assert caught.value.latest_step == 1
 
-    def test_a_boolean_step_is_refused(self, tmp_path: Path, model: SimpleModel) -> None:
-        with pytest.raises(ValueError, match="non-negative"):
-            OrbaxCheckpointStore(tmp_path / "ckpt").save(True, {"model": nnx.state(model)})
+    @pytest.mark.parametrize("bad_step", [True, False, 2.5])
+    def test_a_non_integer_or_boolean_step_is_refused(
+        self, tmp_path: Path, model: SimpleModel, bad_step: Any
+    ) -> None:
+        with pytest.raises(TypeError, match="step"):
+            OrbaxCheckpointStore(tmp_path / "ckpt").save_async(
+                bad_step, {"model": nnx.state(model)}
+            )
+        with pytest.raises(TypeError, match="step"):
+            OrbaxCheckpointStore(tmp_path / "ckpt").save(bad_step, {"model": nnx.state(model)})
+
+    def test_pep357_integer_step_and_max_to_keep_coerce_to_int(
+        self, tmp_path: Path, model: SimpleModel
+    ) -> None:
+        with OrbaxCheckpointStore(
+            tmp_path / "ckpt",
+            max_to_keep=np.int64(2),  # type: ignore[arg-type]
+        ) as store:
+            assert type(store.max_to_keep) is int
+            assert store.max_to_keep == 2
+            store.save(np.int64(0), {"model": nnx.state(model)})  # type: ignore[arg-type]
+            assert store.list_steps() == [0]
 
     def test_a_refusal_names_the_steps(self, tmp_path: Path, model: SimpleModel) -> None:
         store = OrbaxCheckpointStore(tmp_path / "ckpt")

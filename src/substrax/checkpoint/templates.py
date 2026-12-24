@@ -10,6 +10,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike, DTypeLike
 
+from substrax.validation import validate_non_negative_int
+
 
 type StructSpecTree = jax.ShapeDtypeStruct | dict[str, StructSpecTree] | list[StructSpecTree]
 
@@ -25,12 +27,7 @@ def _extract_array_meta(arr: ArrayLike | jax.ShapeDtypeStruct) -> tuple[tuple[in
 
 def _parse_spec_shape(raw_shape: list[Any]) -> tuple[int, ...]:
     """Validate and convert a JSON shape list to a tuple of non-negative ints."""
-    dims: list[int] = []
-    for dim in raw_shape:
-        if not isinstance(dim, int) or isinstance(dim, bool) or dim < 0:
-            raise ValueError(f"Spec shape entries must be non-negative ints, got {raw_shape!r}")
-        dims.append(dim)
-    return tuple(dims)
+    return tuple(validate_non_negative_int(dim, "shape entry") for dim in raw_shape)
 
 
 def _parse_spec_dtype(raw_dtype: object, fallback_dtype: DTypeLike) -> np.dtype[Any]:
@@ -81,7 +78,7 @@ def to_shape_dtype_struct(arr: ArrayLike | jax.ShapeDtypeStruct) -> jax.ShapeDty
     return jax.ShapeDtypeStruct(shape, dtype, sharding=sharding)
 
 
-def struct_from_spec(  # noqa: DOC502  # ValueError raised via _parse_spec_shape
+def struct_from_spec(  # noqa: DOC502  # TypeError/ValueError raised via _parse_spec_shape
     spec_obj: object,
     fallback_dtype: DTypeLike = jnp.float32,
 ) -> jax.ShapeDtypeStruct:
@@ -96,7 +93,8 @@ def struct_from_spec(  # noqa: DOC502  # ValueError raised via _parse_spec_shape
         ``jax.ShapeDtypeStruct`` reconstructed from ``spec_obj``.
 
     Raises:
-        ValueError: If ``"shape"`` is a list containing non-integer, boolean, or negative entries.
+        TypeError: If ``"shape"`` is a list containing boolean or non-integer entries.
+        ValueError: If ``"shape"`` is a list containing negative entries.
     """
     if isinstance(spec_obj, Mapping):
         raw_shape = spec_obj.get("shape", [])

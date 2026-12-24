@@ -75,13 +75,26 @@ def test_nonfinite_ranking_cannot_replace_a_valid_checkpoint(tmp_path: Path, sco
         assert store.best_step("score") == 1
 
 
-@pytest.mark.parametrize("max_to_keep", [-1, True, False])
+@pytest.mark.parametrize("max_to_keep", [-1])
 @pytest.mark.parametrize("best", [None, ("score", "min")])
-def test_invalid_retention_is_refused_before_publication(
+def test_invalid_retention_value_is_refused_before_publication(
     tmp_path: Path, max_to_keep: Any, best: Any
 ) -> None:
     with (
         pytest.raises(ValueError, match="max_to_keep"),
+        OrbaxCheckpointStore(tmp_path, max_to_keep=max_to_keep, best=best) as store,
+    ):
+        store.save(0, {"data_iterator": {"position": 0}}, metrics={"score": 1.0})
+    assert not (tmp_path / "0").exists()
+
+
+@pytest.mark.parametrize("max_to_keep", [True, False, 2.5])
+@pytest.mark.parametrize("best", [None, ("score", "min")])
+def test_invalid_retention_type_is_refused_before_publication(
+    tmp_path: Path, max_to_keep: Any, best: Any
+) -> None:
+    with (
+        pytest.raises(TypeError, match="max_to_keep"),
         OrbaxCheckpointStore(tmp_path, max_to_keep=max_to_keep, best=best) as store,
     ):
         store.save(0, {"data_iterator": {"position": 0}}, metrics={"score": 1.0})

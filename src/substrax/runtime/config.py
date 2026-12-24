@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import get_args, Literal
 
 from substrax.runtime.xla_flags import merge_xla_flags
+from substrax.validation import validate_positive_int
 
 
 # The precision names jax accepts for jax_default_matmul_precision (jax 0.11 jax/_src/config.py);
@@ -57,7 +58,10 @@ class JaxRuntime:
             XlaFlagConflictError: If one requested flag is given two different values.
         """
         _check_platforms(self.platforms)
-        _check_int("cpu_devices", self.cpu_devices)
+        if self.cpu_devices is not None:
+            object.__setattr__(
+                self, "cpu_devices", validate_positive_int(self.cpu_devices, "cpu_devices")
+            )
         _check_bool("enable_x64", self.enable_x64)
         _check_bool("preallocate", self.preallocate)
         _check_matmul_precision(self.matmul_precision)
@@ -74,16 +78,6 @@ def _check_platforms(platforms: tuple[str, ...] | None) -> None:
         raise ValueError(
             f"platforms must name at least one backend, each without commas, got {platforms!r}"
         )
-
-
-def _check_int(field: str, value: object) -> None:
-    """Refuse a count that is not an int (``bool`` included) or is below one."""
-    if value is None:
-        return
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{field} must be an int, got {value!r}")
-    if value < 1:
-        raise ValueError(f"{field} must be at least 1, got {value}")
 
 
 def _check_bool(field: str, value: object) -> None:

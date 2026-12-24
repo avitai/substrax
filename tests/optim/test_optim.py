@@ -421,6 +421,14 @@ class TestOptInNonFiniteGuarding:
         with pytest.raises(ValueError, match="max_consecutive_nonfinite"):
             OptimizerConfig(learning_rate=1e-3, max_consecutive_nonfinite=bad_value)
 
+    def test_pep357_integer_limit_coerces_to_int(self) -> None:
+        cfg = OptimizerConfig(
+            learning_rate=1e-3,
+            max_consecutive_nonfinite=np.int64(5),  # type: ignore[arg-type]
+        )
+        assert type(cfg.max_consecutive_nonfinite) is int
+        assert cfg.max_consecutive_nonfinite == 5
+
     def test_default_none_does_not_wrap_optimizer_or_transformation(self, model: KnobModel) -> None:
         config = OptimizerConfig(learning_rate=1e-3)
         optimizer = create_optimizer(model, config)

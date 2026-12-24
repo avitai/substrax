@@ -240,6 +240,8 @@ def test_a_device_skip_is_reported_at_the_test_not_the_plugin(
         "devices()",
         "devices('two')",
         "devices(0)",
+        "devices(True)",
+        "devices(2.5)",
         "devices(2, kind='quantum')",
         "devices(2, 3)",
         "accelerator(kind='quantum')",
@@ -258,6 +260,25 @@ def test_a_malformed_device_marker_is_a_usage_error(pytester: pytest.Pytester, m
     )
 
     assert _run(pytester).ret == pytest.ExitCode.USAGE_ERROR
+
+
+def test_devices_marker_accepts_pep357_integer(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JAX_PLATFORMS", "cpu")
+    monkeypatch.setenv("JAX_NUM_CPU_DEVICES", "1")
+    pytester.makepyfile(
+        test_np_devices="""
+        import numpy as np
+        import pytest
+
+        @pytest.mark.devices(np.int64(1))
+        def test_marked():
+            pass
+        """
+    )
+
+    _run(pytester).assert_outcomes(passed=1)
 
 
 def test_the_output_dir_fixture_points_the_output_variable_at_a_fresh_directory(

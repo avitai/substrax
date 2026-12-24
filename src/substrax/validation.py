@@ -26,7 +26,7 @@ def _coerce_index(value: object, name: str) -> int:
 
 
 def validate_positive_int(  # noqa: DOC503  # TypeError raised via _coerce_index
-    value: object, name: str = "value"
+    value: object, name: str
 ) -> int:
     """Validate that ``value`` is a positive integer ``>= 1`` and return a Python ``int``.
 
@@ -54,7 +54,7 @@ def validate_positive_int(  # noqa: DOC503  # TypeError raised via _coerce_index
 
 
 def validate_non_negative_int(  # noqa: DOC503  # TypeError raised via _coerce_index
-    value: object, name: str = "value"
+    value: object, name: str
 ) -> int:
     """Validate that ``value`` is a non-negative integer ``>= 0`` and return a Python ``int``.
 
