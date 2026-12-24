@@ -15,6 +15,7 @@ from typing import Any
 
 import jax
 import jax.core
+import jax.numpy as jnp
 import jax.tree_util as jtu
 import numpy as np
 from jax import lax
@@ -136,7 +137,8 @@ def error_if(x: PyTree, pred: PyTree, msg: str) -> PyTree:
 
     Args:
         x: A pytree containing at least one array, returned unchanged.
-        pred: A boolean; under ``vmap``, an error is raised if any batch element is true.
+        pred: A scalar or array boolean predicate; under ``vmap``, an error is raised if any
+            batch element is true. Non-scalar predicates report each failing index.
         msg: The error message.
 
     Returns:
@@ -150,8 +152,8 @@ def branched_error_if(x: PyTree, pred: PyTree, index: PyTree, msgs: Sequence[str
 
     Args:
         x: A pytree containing at least one array, returned unchanged.
-        pred: A boolean.
-        index: An integer selecting the message.
+        pred: A scalar or array boolean predicate.
+        index: An integer scalar or array selecting the message (broadcast to ``pred``'s shape).
         msgs: The messages.
 
     Returns:
@@ -174,5 +176,7 @@ def branched_error_if(x: PyTree, pred: PyTree, index: PyTree, msgs: Sequence[str
     flat = jtu.tree_leaves(dynamic_x)
     if len(flat) == 0:
         raise ValueError("No arrays to thread error on to.")
-    dynamic_x = _error(dynamic_x, pred, index, msgs=msgs)
+    pred_arr = jnp.asarray(pred)
+    index_arr = jnp.broadcast_to(jnp.asarray(index), jnp.shape(pred_arr))
+    dynamic_x = _error(dynamic_x, pred_arr, index_arr, msgs=msgs)
     return combine(dynamic_x, static_x)

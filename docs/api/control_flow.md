@@ -79,11 +79,22 @@ perturbs.
 
 ## Runtime checks
 
-`error_if(x, pred, msg)` and `branched_error_if(x, pred, index, msgs)` raise a `RuntimeError`
-(surfaced as `jax.errors.JaxRuntimeError` or `ValueError` from the XLA host callback inside
-`jax.jit` / `jax.vmap`) when a traced boolean predicate `pred` evaluates to `True` at run time,
-while passing `x` and its derivatives through unchanged when `pred` is `False`. Checks whose
-predicate is statically `False` at trace time are elided from the compiled program.
+`error_if(x, pred, msg)` and `branched_error_if(x, pred, index, msgs)` check a scalar or array
+boolean predicate `pred` at run time while passing `x` and its derivatives through unchanged when
+every entry of `pred` is `False`. Checks whose predicate is statically `False` at trace time are
+elided from the compiled program.
+
+- **Trace-time error:** `ValueError` is raised at trace time only when `x` contains no JAX array
+  to attach the check to (`"No arrays to thread error on to."`).
+- **CPU and GPU run-time error:** A failed check raises `_RunTimeCheckError` inside the host
+  callback, which JAX surfaces as `jax.errors.JaxRuntimeError` on eager calls and first (cold)
+  `jax.jit` calls, or as `ValueError` (`CpuCallback error calling callback`) on cached `jax.jit`
+  executable calls (verified on JAX 0.12.1). Non-scalar predicates report each failing index
+  alongside its selected message.
+- **TPU run-time behaviour:** Because the TPU runtime does not support raising Python exceptions
+  from host callbacks, a failed check displays the message via `input()`, waits for interactive
+  confirmation (or blocks indefinitely when non-interactive), and returns dummy values (`NaN` for
+  floating-point arrays, the integer maximum for integer arrays, and `True` for boolean arrays).
 
 The loop family is ported from `patrick-kidger/equinox` at `b112222` (Apache-2.0); each module's
 docstring names its source lines.
