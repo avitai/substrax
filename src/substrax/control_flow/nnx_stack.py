@@ -17,7 +17,8 @@ from typing import Any
 import jax
 from flax import nnx
 
-from substrax.control_flow.loop import RematConfig, scan, validate_positive_int
+from substrax.control_flow.loop import RematConfig, scan
+from substrax.validation import validate_positive_int
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,12 +85,13 @@ def create_nnx_stack[LayerT: nnx.Module](  # noqa: DOC502  # ValueError raised v
         Single NNX module whose state leaves have leading layer axis of size ``count``.
 
     Raises:
-        ValueError: If ``count`` is not a positive integer ``>= 1``.
+        TypeError: If ``count`` is a ``bool``, non-integer, or tracer.
+        ValueError: If ``count`` is less than ``1``.
     """
-    validate_positive_int("count", count)
+    n_layers = validate_positive_int(count, "count")
 
-    @nnx.split_rngs(splits=count)
-    @nnx.vmap(axis_size=count)
+    @nnx.split_rngs(splits=n_layers)
+    @nnx.vmap(axis_size=n_layers)
     def _build(layer_rngs: nnx.Rngs) -> LayerT:
         return factory(layer_rngs)
 
@@ -99,7 +101,7 @@ def create_nnx_stack[LayerT: nnx.Module](  # noqa: DOC502  # ValueError raised v
 def _validate_scan_nnx_args(length: int | None, static_args: object, remat: object) -> None:
     """Validate static configuration arguments to :func:`scan_nnx_stack`."""
     if length is not None:
-        validate_positive_int("length", length)
+        validate_positive_int(length, "length")
     if not isinstance(static_args, tuple):
         raise TypeError(f"static_args must be a tuple, got {type(static_args).__name__}")
     if remat is not None and not isinstance(remat, RematConfig):

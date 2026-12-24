@@ -195,11 +195,12 @@ forbidden_modules =
     substrax.tracking
 
 [importlinter:contract:records]
-name = the type aliases and record reading load neither jax nor Orbax nor another subpackage
+name = the type aliases, validation helpers, and record reading load neither jax nor Orbax nor another subpackage
 type = forbidden
 source_modules =
     substrax.records
     substrax.typing
+    substrax.validation
 forbidden_modules =
     flax
     jax

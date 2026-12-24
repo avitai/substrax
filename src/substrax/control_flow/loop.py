@@ -21,6 +21,7 @@ from substrax.control_flow.bounded import bounded_while_loop
 from substrax.control_flow.checkpointed import checkpointed_while_loop
 from substrax.control_flow.common import common_rewrite
 from substrax.typing import PyTree
+from substrax.validation import validate_positive_int
 
 
 def _validate_remat_fields(
@@ -256,24 +257,19 @@ def scan[Carry, X, Y](  # noqa: DOC502  # raised by _scan_length
     return carry, ys
 
 
-def validate_positive_int(name: str, value: object) -> int:
-    """Validate that ``value`` is a positive, non-bool ``int``."""
-    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        raise ValueError(f"{name} must be a positive int >= 1, got {value!r}")
-    return value
-
-
-def _resolve_segmented_scan_length(xs: PyTree | None, length: int | None, num_segments: int) -> int:
+def _resolve_segmented_scan_length(
+    xs: PyTree | None, length: int | None, num_segments: int
+) -> tuple[int, int]:
     """Validate ``num_segments`` and resolve the positive scan length for segmented scan."""
-    validate_positive_int("num_segments", num_segments)
+    n_seg = validate_positive_int(num_segments, "num_segments")
     if xs is None:
-        return validate_positive_int("length", length)
+        return validate_positive_int(length, "length"), n_seg
     if length is not None:
-        validate_positive_int("length", length)
+        length = validate_positive_int(length, "length")
     total_steps = _scan_length(xs, length)
     if total_steps < 1:
         raise ValueError(f"segmented_remat_scan requires length >= 1, got {total_steps}")
-    return total_steps
+    return total_steps, n_seg
 
 
 def segmented_remat_scan[Carry, X, Y](  # noqa: DOC502  # ValueError raised via _resolve_segmented_scan_length
@@ -314,16 +310,17 @@ def segmented_remat_scan[Carry, X, Y](  # noqa: DOC502  # ValueError raised via 
         Tuple ``(final_carry, ys)`` matching ``jax.lax.scan(f, init, xs, length=length)``.
 
     Raises:
+        TypeError: If ``num_segments`` or ``length`` is a ``bool``, non-integer, or tracer.
         ValueError: If ``num_segments < 1``, ``length`` is missing or non-positive, or ``xs``
             leading axes disagree with ``length``.
     """
-    total_steps = _resolve_segmented_scan_length(xs, length, num_segments)
+    total_steps, n_seg = _resolve_segmented_scan_length(xs, length, num_segments)
 
     init_arr = jtu.tree_map(jnp.asarray, init)
     xs_arr = None if xs is None else jtu.tree_map(jnp.asarray, xs)
     remat_policy = jax.checkpoint_policies.nothing_saveable if policy is None else policy
 
-    nseg = min(num_segments, total_steps)
+    nseg = min(n_seg, total_steps)
     seg_len = (total_steps + nseg - 1) // nseg
     padded_total = nseg * seg_len
     has_padding = padded_total > total_steps
