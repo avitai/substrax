@@ -95,6 +95,40 @@ def _dec_matmul(a: list[list[Decimal]], b: list[list[Decimal]]) -> list[list[Dec
     ]
 
 
+def _closed_form_first_order(
+    q_np: np.ndarray,
+    eigs: tuple[float, ...],
+    pert_np: np.ndarray,
+    eps: float,
+    kind: str,
+) -> np.ndarray:
+    """Closed-form first directional derivative ``D g(A)[E]`` at 60-digit precision."""
+    dim = len(eigs)
+    zero = Decimal(0)
+    with decimal.localcontext(prec=60):
+        q_dec = [[Decimal(float(q_np[i, j])) for j in range(dim)] for i in range(dim)]
+        qt_dec = [[q_dec[j][i] for j in range(dim)] for i in range(dim)]
+        p_dec = [[Decimal(float(pert_np[i, j])) for j in range(dim)] for i in range(dim)]
+        eigs_dec = [Decimal(float(v)) for v in eigs]
+        eps_dec = Decimal(float(eps))
+
+        def g0(x: Decimal) -> Decimal:
+            return _dec_scalar(x if x > eps_dec else eps_dec, kind)[0]
+
+        def g1(x: Decimal) -> Decimal:
+            return zero if x <= eps_dec else _dec_scalar(x, kind)[1]
+
+        e_tilde = _dec_matmul(_dec_matmul(qt_dec, p_dec), q_dec)
+        mid = [[zero] * dim for _ in range(dim)]
+        for i in range(dim):
+            for j in range(dim):
+                li, lj = eigs_dec[i], eigs_dec[j]
+                dd = g1(li) if li == lj else (g0(li) - g0(lj)) / (li - lj)
+                mid[i][j] = dd * e_tilde[i][j]
+        out_dec = _dec_matmul(_dec_matmul(q_dec, mid), qt_dec)
+        return np.array([[float(out_dec[i][j]) for j in range(dim)] for i in range(dim)])
+
+
 def _closed_form_second_order(
     q_np: np.ndarray,
     eigs: tuple[float, ...],
@@ -207,6 +241,9 @@ def test_spd_third_order_taylor_jets_at_4i(
         ((-0.05, -0.02, 1.2, 2.5), 17),
         ((-0.05, -0.02, 0.7, 1.3, 2.2), 73),
         ((0.02, 0.02, 2.5), 19),
+        ((-0.3, 0.004, 0.9, 3.1), 5),
+        ((-0.1, 1e-3, 0.5, 2.0), 7),
+        ((-0.2, 0.02, 0.03, 1.0), 9),
     ],
 )
 @pytest.mark.parametrize("eps", [0.1, 1e-8])
@@ -217,7 +254,7 @@ def test_spd_second_order_closed_form_jvp_jvp_and_jvp_grad(
     seed: int,
     eps: float,
 ) -> None:
-    """Both ``jvp(jvp)`` and ``jvp(grad)`` match a 60-digit exact Daleckii-Krein reference."""
+    """First-order ``jvp`` and second-order ``jvp(jvp)`` / ``jvp(grad)`` match 60-digit refs."""
     dim = len(eigs)
     with jax.enable_x64(True):
         q_np = np.asarray(_rot_matrix(dim, seed=seed), dtype=np.float64)
@@ -228,8 +265,24 @@ def test_spd_second_order_closed_form_jvp_jvp_and_jvp_grad(
         def sym_op(x: jax.Array) -> jax.Array:
             return op(0.5 * (x + x.T), eps=eps)
 
+        ref1 = _closed_form_first_order(q_np, eigs, pert_np, eps, kind)
         ref = _closed_form_second_order(q_np, eigs, pert_np, eps, kind)
 
+        @jax.jit
+        def first_jvp(pair: tuple[jax.Array, jax.Array]) -> jax.Array:
+            x, v = pair
+            return jax.jvp(sym_op, (x,), (v,))[1]
+
+        ad_jvp1 = first_jvp((mat, pert))
+        kappa_jvp1 = mixed_condition_number(first_jvp, (mat, pert))
+        assert_forward_error(
+            ad_jvp1,
+            ref1,
+            condition=max(float(kappa_jvp1), 1.0),
+            what=f"{kind} jvp eigs={eigs} eps={eps}",
+        )
+
+        @jax.jit
         def second_jvp(pair: tuple[jax.Array, jax.Array]) -> jax.Array:
             x, v = pair
             return jax.jvp(lambda y: jax.jvp(sym_op, (y,), (v,))[1], (x,), (v,))[1]
@@ -249,6 +302,7 @@ def test_spd_second_order_closed_form_jvp_jvp_and_jvp_grad(
         w_nonsym = jnp.asarray(rng_w.standard_normal((dim, dim)), dtype=jnp.float64)
         w_sym = 0.5 * (w_nonsym + w_nonsym.T)
 
+        @jax.jit
         def hvp_nonsym_scalar(inputs: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
             x, v, w = inputs
 
@@ -297,10 +351,10 @@ def test_spd_hessian_invariance_to_nonsymmetric_cotangent(
         def loss_sym(x: jax.Array) -> jax.Array:
             return jnp.sum(op(0.5 * (x + x.T), eps=eps) * w_sym)
 
-        hess_sym_fn = jax.hessian(loss_sym)
-        hess_nonsym = jax.hessian(loss_nonsym)(mat)
+        hess_sym_fn = jax.jit(jax.hessian(loss_sym))
+        hess_nonsym = jax.jit(jax.hessian(loss_nonsym))(mat)
         hess_sym = hess_sym_fn(mat)
-        hess_fwd = jax.jacfwd(jax.jacfwd(loss_nonsym))(mat)
+        hess_fwd = jax.jit(jax.jacfwd(jax.jacfwd(loss_nonsym)))(mat)
         kappa_hess = max(float(mixed_condition_number(hess_sym_fn, mat)), 1.0)
         assert_forward_error(
             hess_nonsym,
@@ -475,8 +529,60 @@ def test_spd_first_order_grad_matches_daleckii_krein_matmul_budget(
     ca = compiled.cost_analysis()
     entry = ca if isinstance(ca, dict) else (ca[0] if ca else {})
     flops = float(entry["flops"])
-    # 4 Daleckii-Krein matmuls (8 d^3) + at most 3 conditional floored-branch matmuls (6 d^3)
-    # = 14 d^3 plus O(d^2) elementwise overhead (strictly <= 16 d^3 vs 48+ d^3 previously).
-    assert flops <= 16.0 * (dim**3), (
-        f"{name} grad compiled to {flops:.3e} flops ({flops / dim**3:.2f} d^3 > 16 d^3)"
+    # 4 Daleckii-Krein matmuls (8 d^3) plus O(d^2) elementwise overhead (strictly <= 10 d^3).
+    assert flops <= 10.0 * (dim**3), (
+        f"{name} grad compiled to {flops:.3e} flops ({flops / dim**3:.2f} d^3 > 10 d^3)"
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "op"),
+    [
+        ("sqrtm", matrix_sqrtm),
+        ("inv_sqrtm", matrix_inv_sqrtm),
+        ("log_spd", matrix_log_spd),
+    ],
+)
+def test_spd_vmap_mixed_active_floored_higher_order_strict(
+    name: str,
+    op: Callable[..., jax.Array],
+) -> None:
+    """``vmap`` higher-order AD and ``jacrev(jacrev)`` pass on mixed active/floored batches."""
+    eps = 1e-8
+    with (
+        jax.enable_x64(True),
+        jax.debug_nans(True),
+        jax.debug_infs(True),
+        jax.numpy_dtype_promotion("strict"),
+    ):
+        a_spd = _spd_from_eigs((0.2, 0.5, 1.2, 3.0), seed=5)
+        a_flr = _spd_from_eigs((-0.2, 0.02, 0.03, 1.0), seed=9)
+        batch = jnp.stack([a_spd, a_flr])
+        pert = jnp.asarray(_sym_perturbation(4, seed=109), dtype=jnp.float64)
+        rng_w = np.random.default_rng(209)
+        w_mat = jnp.asarray(rng_w.standard_normal((4, 4)), dtype=jnp.float64)
+
+        def loss(x: jax.Array) -> jax.Array:
+            return jnp.sum(op(0.5 * (x + jnp.swapaxes(x, -1, -2)), eps=eps) * w_mat)
+
+        vg = jax.jit(jax.vmap(jax.grad(loss)))(batch)
+        vj = jax.jit(jax.vmap(lambda x: jax.jvp(jax.grad(loss), (x,), (pert,))[1]))(batch)
+        vh = jax.jit(jax.vmap(jax.hessian(loss)))(batch)
+        jr = jax.jit(jax.jacrev(jax.jacrev(loss)))(a_flr)
+
+        assert vg.shape == (2, 4, 4)
+        assert vj.shape == (2, 4, 4)
+        assert vh.shape == (2, 4, 4, 4, 4)
+        assert jr.shape == (4, 4, 4, 4)
+        assert bool(jnp.all(jnp.isfinite(vg)))
+        assert bool(jnp.all(jnp.isfinite(vj)))
+        assert bool(jnp.all(jnp.isfinite(vh)))
+        assert bool(jnp.all(jnp.isfinite(jr)))
+        # Vmapped Hessian on each slice matches single-item jacrev(jacrev).
+        kappa_h = max(float(mixed_condition_number(jax.jit(jax.hessian(loss)), a_flr)), 1.0)
+        assert_forward_error(
+            vh[1],
+            jr,
+            condition=kappa_h,
+            what=f"{name} vmap(hessian) vs jacrev(jacrev) floored slice",
+        )
