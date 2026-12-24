@@ -51,6 +51,9 @@ and uses semantic versioning while the public API stabilizes.
     (previously `TypeError`) and coerces to plain `int`, keeping the signed `int32` upper bound.
   - `@pytest.mark.devices`: accepts PEP 357 integer scalars for `count` (previously
     `pytest.UsageError`), converting `TypeError` and `ValueError` to `pytest.UsageError`.
+  - `materialize_linear_map` and `block_jacobian` (`check_batch_size`): raise `TypeError`
+    (previously `ValueError`) for `bool` and non-integer `batch_size` or `size`, and accept
+    PEP 357 integer scalars (previously `ValueError`).
 - `substrax.checkpoint`: completed checkpoint steps are now strictly immutable. Removed the
   `overwrite` keyword argument from `CheckpointStore` and `OrbaxCheckpointStore` (`save` and
   `save_async`) to eliminate data loss when a replacement write fails after deleting the

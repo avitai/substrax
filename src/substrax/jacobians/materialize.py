@@ -9,9 +9,10 @@ import jax.numpy as jnp
 from jax.typing import DTypeLike
 
 from substrax.jacobians.chunks import check_batch_size, map_in_chunks
+from substrax.validation import validate_positive_int
 
 
-def materialize_linear_map(
+def materialize_linear_map(  # noqa: DOC503  # TypeError raised via validate_positive_int/check_batch_size
     linear_fn: Callable[[jax.Array], jax.Array],
     size: int,
     dtype: DTypeLike,
@@ -38,13 +39,13 @@ def materialize_linear_map(
         Array of shape ``(output length, size)``.
 
     Raises:
-        ValueError: If ``size`` is not a positive int, ``batch_size`` is invalid, or the map's
-            output is not one-dimensional.
+        TypeError: If ``size`` or non-``None`` ``batch_size`` is a ``bool``, non-integer, or
+            tracer.
+        ValueError: If ``size`` or ``batch_size`` is less than ``1``, or the map's output is
+            not one-dimensional.
     """
-    if type(size) is not int or size < 1:
-        msg = f"size must be a positive int, got {size!r}"
-        raise ValueError(msg)
-    check_batch_size(batch_size)
+    size = validate_positive_int(size, "size")
+    checked_batch_size = check_batch_size(batch_size)
     out = jax.eval_shape(linear_fn, jax.ShapeDtypeStruct((size,), dtype))
     if len(out.shape) != 1:
         msg = f"linear_fn must return a one-dimensional vector, got shape {out.shape}"
@@ -53,4 +54,4 @@ def materialize_linear_map(
     def column(index: jax.Array) -> jax.Array:
         return linear_fn(jax.nn.one_hot(index, size, dtype=dtype))
 
-    return map_in_chunks(column, jnp.arange(size), batch_size).T
+    return map_in_chunks(column, jnp.arange(size), checked_batch_size).T
