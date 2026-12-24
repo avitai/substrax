@@ -20,11 +20,15 @@ These are LAPACK's test ratios (``TESTING/LIN`` in Reference-LAPACK):
 
 Both ratios are compared with :data:`THRESHOLD`, LAPACK's ``THRESH``. As in LAPACK, ``u`` is half
 the machine epsilon (``INSTALL/dlamch.f``: ``EPS = EPSILON(ZERO) * 0.5``). On CUDA under XLA,
-``float32`` division is not IEEE-754 correctly rounded (measured on an RTX 4090 with JAX 0.12.1:
-``163,982`` of ``1,000,000`` ``x / x`` calls return a value other than ``1.0``, and ``297,736`` of
-``1,000,000`` ``a / b`` calls differ from the correctly rounded ``float64`` quotient rounded to
-``float32`` by up to 1 ULP, i.e., ``<= 2 u``). :func:`division_roundoff` returns this backend-aware
-division rounding bound (``2 u`` for ``float32`` on GPU, ``u`` otherwise).
+``float32`` division is lowered with ``-nvptx-prec-divf32=1``
+(``openxla/xla`` ``xla/backends/gpu/target_lowering/nvptx_backend.cc:209-211``), emitting the PTX
+instruction ``div.full.f32`` whose NVIDIA PTX ISA specification states a maximum error of 2 ULP
+across the full range of inputs (since ``ulp(q) <= 2 u |q|`` for a normal quotient, 2 ULP yields a
+relative error bound of ``4 u``; as an illustration on an RTX 4090 with JAX 0.12.1 over
+``2,999,686`` random normal ``float32`` pairs, the measured maximum relative error was
+``2.47 u``, ``2.05`` ULP). :func:`division_roundoff` returns this backend-aware division rounding
+bound (``4 u`` for ``float32`` on CUDA, ``u`` for IEEE-754 ``cpu`` and CUDA
+``float16``/``bfloat16``/``float64``), raising ``ValueError`` for unverified backends.
 
 :func:`assert_ulp_against_reference` compares a result with a wider reference in units in the last
 place of the result. ``chex.assert_trees_all_close_ulp`` alone does not: it compares in the common
@@ -94,30 +98,85 @@ def unit_roundoff(dtype: DTypeLike) -> float:
     return float(jnp.finfo(resolved).eps) / 2.0
 
 
+def _detect_division_backend() -> str:
+    """Detect the active JAX backend for :func:`division_roundoff`, separating CUDA from ROCm."""
+    devices = jax.devices()
+    if not devices:
+        raise ValueError("no JAX devices available to determine a verified division backend")
+    device = devices[0]
+    platform = device.platform.lower()
+    if platform == "cpu":
+        return "cpu"
+    if platform == "gpu":
+        platform_version = str(getattr(device.client, "platform_version", "")).lower()
+        if "cuda" in platform_version:
+            return "cuda"
+        return f"gpu ({platform_version or 'unknown'})"
+    return platform
+
+
+_VERIFIED_CUDA_DTYPES: Final = frozenset(
+    {
+        jnp.dtype(jnp.float16),
+        jnp.dtype(jnp.bfloat16),
+        jnp.dtype(jnp.float32),
+        jnp.dtype(jnp.float64),
+    }
+)
+
+
 def division_roundoff(dtype: DTypeLike, *, backend: str | None = None) -> float:
     """Return the relative rounding bound for floating-point division on ``backend``.
 
-    On CPU and for ``float64`` on CUDA, floating-point division is IEEE-754 correctly rounded
-    (relative error ``<= u = finfo(dtype).eps / 2``). On CUDA under XLA, ``float32`` division
-    can differ by up to 1 ULP from the correctly rounded quotient (``<= 2 u = finfo(float32).eps``;
-    measured on an RTX 4090 with JAX 0.12.1: ``163,982`` of ``1,000,000`` ``x / x != 1.0`` and
-    ``297,736`` of ``1,000,000`` ``a / b`` differing from ``float64`` rounded to ``float32``).
+    On CPU (IEEE 754-2019 §4.3), floating-point division is correctly rounded
+    (relative error ``<= u = finfo(dtype).eps / 2``). On CUDA under XLA, ``float32`` division is
+    lowered with ``-nvptx-prec-divf32=1`` (``openxla/xla``
+    ``xla/backends/gpu/target_lowering/nvptx_backend.cc:209-211``, "Use div.full"), emitting PTX
+    ``div.full.f32``. The NVIDIA PTX ISA documents ``div.full.f32`` as having a maximum error of
+    2 ULP across the full range of inputs; since ``ulp(q) <= 2 u |q|`` for any normal quotient
+    ``q``, 2 ULP gives a relative error bound of ``4 u``. For ``float64`` (PTX ``div.rn.f64``),
+    ``float16``, and ``bfloat16`` on CUDA, division is bounded by ``u`` (measured on an RTX 4090
+    with JAX 0.12.1: 0 of ``2,999,926`` random normal ``float64`` pairs differed from IEEE-754
+    host division; maximum relative error over ``4,000,000`` uniform ``(1e-2, 1e2)`` pairs was
+    ``0.999 u`` for ``float16`` and ``0.992 u`` for ``bfloat16``; over ``2,999,686`` random normal
+    ``float32`` pairs the measured maximum was ``2.47 u`` / ``2.05`` ULP).
+
+    Backends whose division lowering has neither been cited nor measured (for example TPU or ROCm,
+    or the ambiguous string ``"gpu"``) are rejected with ``ValueError`` rather than returning an
+    unverified bound.
 
     Args:
-        dtype: A floating-point dtype, including ``jax.numpy.bfloat16``.
-        backend: Optional JAX backend name (``"cpu"``, ``"gpu"``, ``"tpu"``). Defaults to
-            :func:`jax.default_backend`.
+        dtype: A floating-point dtype, including ``jax.numpy.bfloat16`` (non-floating dtypes raise
+            ``TypeError`` via :func:`unit_roundoff`).
+        backend: Optional verified backend name (``"cpu"`` or ``"cuda"``). When ``None``,
+            inspected from ``jax.devices()[0].platform`` and its client ``platform_version``.
 
     Returns:
-        ``2 * unit_roundoff(dtype)`` for ``float32`` on GPU, and ``unit_roundoff(dtype)``
-        otherwise.
+        ``4 * unit_roundoff(dtype)`` for ``float32`` on CUDA, and ``unit_roundoff(dtype)`` for
+        ``cpu`` and CUDA ``float16`` / ``bfloat16`` / ``float64``.
+
+    Raises:
+        ValueError: If ``backend`` (or the detected active backend) is not a verified backend
+            (``"cpu"`` or ``"cuda"``), or if ``dtype`` is not verified on CUDA.
     """
     u = unit_roundoff(dtype)
     resolved = jnp.dtype(dtype)
-    target_backend = jax.default_backend() if backend is None else backend.lower()
-    if target_backend in {"gpu", "cuda"} and resolved == jnp.float32:
-        return 2.0 * u
-    return u
+    target_backend = _detect_division_backend() if backend is None else backend.lower()
+    if target_backend == "cpu":
+        return u
+    if target_backend == "cuda":
+        if resolved not in _VERIFIED_CUDA_DTYPES:
+            raise ValueError(
+                f"CUDA division rounding bound is only verified for float16, bfloat16, "
+                f"float32, and float64, got {resolved}"
+            )
+        if resolved == jnp.float32:
+            return 4.0 * u
+        return u
+    raise ValueError(
+        f"division_roundoff has no verified error model for backend {target_backend!r}; "
+        "supported verified backends are 'cpu' and 'cuda'"
+    )
 
 
 def _host_leaves(tree: PyTree) -> list[np.ndarray]:
