@@ -21,7 +21,8 @@ These are LAPACK's test ratios (``TESTING/LIN`` in Reference-LAPACK):
 Both ratios are compared with :data:`THRESHOLD`, LAPACK's ``THRESH``. As in LAPACK, ``u`` is half
 the machine epsilon (``INSTALL/dlamch.f``: ``EPS = EPSILON(ZERO) * 0.5``). On CUDA under XLA,
 ``float32`` division is lowered with ``-nvptx-prec-divf32=1``
-(``openxla/xla`` ``xla/backends/gpu/target_lowering/nvptx_backend.cc:209-211``), emitting the PTX
+(``openxla/xla@97b8433b3ed8``, ``xla/service/gpu/llvm_gpu_backend/nvptx_backend.cc:265-267``,
+pinned by ``jax-v0.12.1``), emitting the PTX
 instruction ``div.full.f32`` whose NVIDIA PTX ISA specification states a maximum error of 2 ULP
 across the full range of inputs (since ``ulp(q) <= 2 u |q|`` for a normal quotient, 2 ULP yields a
 relative error bound of ``4 u``; as an illustration on an RTX 4090 with JAX 0.12.1 over
@@ -126,29 +127,34 @@ _VERIFIED_CUDA_DTYPES: Final = frozenset(
 
 
 def division_roundoff(dtype: DTypeLike, *, backend: str | None = None) -> float:
-    """Return the relative rounding bound for floating-point division on ``backend``.
+    """Return the relative rounding bound for real floating-point division on ``backend``.
 
-    On CPU (IEEE 754-2019 §4.3), floating-point division is correctly rounded
-    (relative error ``<= u = finfo(dtype).eps / 2``). On CUDA under XLA:
+    On CPU (IEEE 754-2019 §4.3), real floating-point division is correctly rounded
+    (relative error ``<= u = finfo(dtype).eps / 2``). On CUDA under XLA (``openxla/xla`` commit
+    ``97b8433b3ed8`` and its pinned ``llvm/llvm-project`` commit ``c03c4571b1b0`` in
+    ``third_party/llvm/workspace.bzl`` for ``jax-v0.12.1``):
 
-    * ``float32``: XLA passes ``-nvptx-prec-divf32=1`` (``openxla/xla``
-      ``xla/backends/gpu/target_lowering/nvptx_backend.cc:209-211``, "Use div.full"),
-      selecting PTX ``div.full.f32`` (``llvm/lib/Target/NVPTX/NVPTXInstrInfo.td:1320-1335``).
+    * ``float32``: XLA passes ``-nvptx-prec-divf32=1``
+      (``xla/service/gpu/llvm_gpu_backend/nvptx_backend.cc:265-267``, "Use div.full"),
+      selecting PTX ``div.full.f32``
+      (``llvm/lib/Target/NVPTX/NVPTXInstrInfo.td:1318-1333`` at ``c03c4571b1b0``).
       The NVIDIA PTX ISA specifies ``div.full.f32`` as at most 2 ULP across the full range;
       since ``ulp(q) <= 2 u |q|`` for any normal quotient ``q``, 2 ULP gives a relative error
       bound of ``4 u = 2^-22`` (illustration on RTX 4090, JAX 0.12.1: over ``2,999,686`` random
       normal ``float32`` pairs, measured maximum was ``2.47 u`` / ``2.05`` ULP).
     * ``float64``: LLVM NVPTX lowers ``fdiv double`` to PTX ``div.rn.f64``
-      (``NVPTXInstrInfo.td:1283-1285``), which is IEEE 754 correctly rounded (``<= u``).
+      (``NVPTXInstrInfo.td:1281-1283`` at ``c03c4571b1b0``), which is IEEE 754 correctly rounded
+      (``<= u``).
     * ``bfloat16``: XLA emits LLVM ``fdiv bfloat`` and LLVM NVPTX promotes ``ISD::FDIV`` on
-      ``bf16`` to ``f32`` (``llvm/lib/Target/NVPTX/NVPTXISelLowering.cpp:1061-1071``),
+      ``bf16`` to ``f32`` (``llvm/lib/Target/NVPTX/NVPTXISelLowering.cpp:1015-1025`` at
+      ``c03c4571b1b0``),
       evaluating ``cvt.f32.bf16`` -> ``div.full.f32`` -> ``cvt.rn.bf16.f32``. Across all
       ``16,384`` ``bfloat16`` significand pairs (``p = 8``), the smallest relative distance from
       an exact quotient to a ``bfloat16`` rounding midpoint is ``8.4e-6`` (``2^-16.9``), with
       ``0`` pairs closer than ``4 u32 = 2^-22``, so rounding the ``div.full.f32`` quotient to
       ``bfloat16`` is provably correctly rounded (``<= u``) for every normal pair.
     * ``float16``: XLA emits LLVM ``fdiv half`` and LLVM NVPTX likewise promotes ``ISD::FDIV``
-      on ``f16`` to ``f32`` (``NVPTXISelLowering.cpp:1061-1071``), evaluating
+      on ``f16`` to ``f32`` (``NVPTXISelLowering.cpp:1015-1025`` at ``c03c4571b1b0``), evaluating
       ``cvt.f32.f16`` -> ``div.full.f32`` -> ``cvt.rn.f16.f32``. Across all ``1,048,576``
       ``float16`` significand pairs (``p = 11``), ``292`` pairs lie within ``2^-22`` of a
       ``float16`` midpoint (minimum gap ``1.2e-7 = 2^-22.95``). Exhaustive verification of all
@@ -159,11 +165,11 @@ def division_roundoff(dtype: DTypeLike, *, backend: str | None = None) -> float:
 
     Backends whose division lowering has neither been cited nor measured (for example TPU or ROCm,
     or the ambiguous string ``"gpu"``) are rejected with ``ValueError`` rather than returning an
-    unverified bound.
+    unverified bound. Complex dtypes are rejected with ``TypeError`` because complex division
+    incurs compound real/imaginary rounding beyond single real division.
 
     Args:
-        dtype: A floating-point dtype, including ``jax.numpy.bfloat16`` (non-floating dtypes raise
-            ``TypeError`` via :func:`unit_roundoff`).
+        dtype: A real floating-point dtype, including ``jax.numpy.bfloat16``.
         backend: Optional verified backend name (``"cpu"`` or ``"cuda"``). When ``None``,
             inspected from ``jax.devices()[0].platform`` and its client ``platform_version``.
 
@@ -172,11 +178,17 @@ def division_roundoff(dtype: DTypeLike, *, backend: str | None = None) -> float:
         ``cpu`` and CUDA ``float16`` / ``bfloat16`` / ``float64``.
 
     Raises:
+        TypeError: If ``dtype`` is not a real floating-point type (including integers and complex
+            dtypes).
         ValueError: If ``backend`` (or the detected active backend) is not a verified backend
             (``"cpu"`` or ``"cuda"``), or if ``dtype`` is not verified on CUDA.
     """
-    u = unit_roundoff(dtype)
     resolved = jnp.dtype(dtype)
+    if not jnp.issubdtype(resolved, jnp.floating):
+        raise TypeError(
+            f"division_roundoff is defined for real floating-point dtypes, got {resolved}"
+        )
+    u = unit_roundoff(resolved)
     target_backend = _detect_division_backend() if backend is None else backend.lower()
     if target_backend == "cpu":
         return u

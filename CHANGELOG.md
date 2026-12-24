@@ -25,9 +25,11 @@ and uses semantic versioning while the public API stabilizes.
   matching `jax.numpy.frexp`) that matches `numpy.frexp` bit-for-bit across `float16`,
   `bfloat16`, `float32`, and `float64` (including subnormals) on all backends.
 - `substrax.testing.accuracy`: documented the CUDA `float32` division rounding model under XLA
-  (PTX `div.full.f32`, maximum 2 ULP -> `4 u` relative bound) and added
+  (PTX `div.full.f32`, maximum 2 ULP -> `4 u` relative bound, pinned to `openxla/xla@97b8433b3ed8`
+  and `llvm/llvm-project@c03c4571b1b0` for `jax-v0.12.1`) and added
   `division_roundoff(dtype, *, backend=None)` supporting verified `'cpu'` and `'cuda'` backends
-  and rejecting unverified backends with `ValueError` (#172).
+  for real floating-point dtypes, rejecting complex/non-floating dtypes with `TypeError` and
+  unverified backends with `ValueError` (#172).
 
 ### Changed
 
