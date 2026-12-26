@@ -18,6 +18,7 @@ from substrax.rng.keys import (
     key_from,
     legacy_key_shape,
     MissingRngStreamError,
+    NOISE_STREAM,
     PARAMS_STREAM,
     require_key,
     rngs_from_seed,
@@ -25,15 +26,18 @@ from substrax.rng.keys import (
     split_key,
     STANDARD_STREAMS,
     stream_key,
+    TIMESTEP_STREAM,
 )
 
 
 __all__ = [
     "DEFAULT_STREAM",
     "DROPOUT_STREAM",
+    "NOISE_STREAM",
     "PARAMS_STREAM",
     "SAMPLE_STREAM",
     "STANDARD_STREAMS",
+    "TIMESTEP_STREAM",
     "MissingRngStreamError",
     "fold_in_name",
     "is_legacy_key",

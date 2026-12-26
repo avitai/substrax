@@ -25,6 +25,12 @@ DROPOUT_STREAM: Final = "dropout"
 SAMPLE_STREAM: Final = "sample"
 """The stream a module's sampling methods draw from."""
 
+NOISE_STREAM: Final = "noise"
+"""The stream stochastic noise draws use (for example diffusion and energy models)."""
+
+TIMESTEP_STREAM: Final = "timestep"
+"""The stream random timestep draws use during training."""
+
 STANDARD_STREAMS: Final = (DEFAULT_STREAM, PARAMS_STREAM, DROPOUT_STREAM, SAMPLE_STREAM)
 """The stack's stream names, defined once: fixtures and conformance cases build these."""
 

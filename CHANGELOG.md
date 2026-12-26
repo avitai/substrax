@@ -9,6 +9,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.rng`: exported `NOISE_STREAM` (`"noise"`) and `TIMESTEP_STREAM` (`"timestep"`) stream
+  name constants alongside `STANDARD_STREAMS` for call-time `stream_key` draws (#179).
 - `substrax.control_flow`: exported `map_in_chunks` and `check_batch_size` from the package root
   (`substrax.control_flow.chunks`) with documentation in `docs/api/control_flow.md` and direct
   tests under `jax.jit`, `jax.vmap`, `jax.grad`, `jax.jvp`, and the `batch_size=None` `vmap` path.
