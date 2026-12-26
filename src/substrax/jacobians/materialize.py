@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
 
-from substrax.jacobians.chunks import check_batch_size, map_in_chunks
+from substrax.control_flow import check_batch_size, map_in_chunks
 from substrax.validation import validate_positive_int
 
 

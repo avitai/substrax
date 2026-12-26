@@ -52,7 +52,7 @@ import numpy as np
 from jax.flatten_util import ravel_pytree
 from numpy.typing import DTypeLike
 
-from substrax.jacobians.chunks import check_batch_size, map_in_chunks
+from substrax.control_flow import check_batch_size, map_in_chunks
 from substrax.math.safe import frexp
 from substrax.typing import PyTree
 
@@ -572,7 +572,7 @@ def mixed_condition_number(  # noqa: DOC503  # TypeError raised by _validate_flo
     formula as well as a wrong one.
 
     Differentiates across every leaf of ``inputs`` inside a scoped ``jax.enable_x64(True)``
-    context using :func:`jax.vjp` and :func:`~substrax.jacobians.chunks.map_in_chunks` (refusing
+    context using :func:`jax.vjp` and :func:`~substrax.control_flow.map_in_chunks` (refusing
     reverse-mode dead-branch ``NaN`` Jacobians consistently regardless of output dimension, and
     refusing functions that downcast outputs below ``float64``), reducing each row's
     overflow-safe ``frexp``-scaled ``∑_j |J_ij| |x_j|`` inside XLA without materializing the dense

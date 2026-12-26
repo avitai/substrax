@@ -77,6 +77,15 @@ transform. The checkpointed loop's backward pass respects `nondifferentiable` an
 `nondifferentiable_backward` inside the body, and does not differentiate a carry entry no input
 perturbs.
 
+## Chunked mapping
+
+`map_in_chunks(fn, xs, batch_size)` maps `fn` along the leading axis of a pytree `xs`. When
+`batch_size` is `None`, it runs a single `jax.vmap`. When `batch_size` is a positive integer, it
+runs `jax.lax.map(jax.checkpoint(fn), xs, batch_size=batch_size)` so reverse-mode differentiation
+stores each chunk's inputs rather than all chunks' intermediates, and trailing partial chunks run
+without padding. `check_batch_size(batch_size)` validates `None` or a positive PEP 357 integer
+via `substrax.validation.validate_positive_int`, returning `None` or a plain Python `int`.
+
 ## Runtime checks
 
 `error_if(x, pred, msg)` and `branched_error_if(x, pred, index, msgs)` check a scalar or array

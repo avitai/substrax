@@ -8,7 +8,7 @@ from typing import Literal
 import jax
 import numpy as np
 
-from substrax.jacobians.chunks import check_batch_size, map_in_chunks
+from substrax.control_flow import check_batch_size, map_in_chunks
 from substrax.typing import PyTree
 
 
