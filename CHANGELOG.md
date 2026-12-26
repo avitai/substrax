@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.55] - 2026-12-26
+
 ### Added
 
 - `substrax.rng`: exported `NOISE_STREAM` (`"noise"`) and `TIMESTEP_STREAM` (`"timestep"`) stream
@@ -2050,7 +2052,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.54...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.55...HEAD
+[0.1.55]: https://github.com/avitai/substrax/compare/v0.1.54...v0.1.55
 [0.1.54]: https://github.com/avitai/substrax/compare/v0.1.53...v0.1.54
 [0.1.53]: https://github.com/avitai/substrax/compare/v0.1.52...v0.1.53
 [0.1.52]: https://github.com/avitai/substrax/compare/v0.1.51...v0.1.52
