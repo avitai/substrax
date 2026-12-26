@@ -7,6 +7,19 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.control_flow`: exported `map_in_chunks` and `check_batch_size` from the package root
+  (`substrax.control_flow.chunks`) with documentation in `docs/api/control_flow.md` and direct
+  tests under `jax.jit`, `jax.vmap`, `jax.grad`, `jax.jvp`, and the `batch_size=None` `vmap` path.
+
+### Breaking
+
+- `substrax.jacobians`: deleted internal module `substrax.jacobians.chunks` (moved to
+  `substrax.control_flow.chunks` and exported from `substrax.control_flow`), updating
+  `substrax.jacobians.blocks`, `substrax.jacobians.materialize`, and `substrax.testing.accuracy`
+  to import `map_in_chunks` and `check_batch_size` from `substrax.control_flow`.
+
 ## [0.1.54] - 2026-12-24
 
 ### Added

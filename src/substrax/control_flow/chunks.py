@@ -35,9 +35,8 @@ def map_in_chunks(fn: Callable[[PyTree], PyTree], xs: PyTree, batch_size: int | 
 
     With a ``batch_size`` the chunks run in ``jax.lax.map``'s loop and ``fn`` is wrapped in
     ``jax.checkpoint``. Under ``vmap`` that is one rematerialized call per chunk, so a reverse
-    pass stores each chunk's inputs instead of every chunk's intermediates. The checkpoint per
-    chunk follows DiffBio's ``map_in_chunks`` (``src/diffbio/core/soft_ops/_utils.py:204``);
-    ``jax.lax.map`` handles a last, shorter chunk without padding.
+    pass stores each chunk's inputs instead of every chunk's intermediates. ``jax.lax.map``
+    handles a last, shorter chunk without padding.
 
     Args:
         fn: Function of one element of ``xs``.
