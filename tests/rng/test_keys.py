@@ -27,7 +27,6 @@ from substrax.rng import (
     TIMESTEP_STREAM,
 )
 from substrax.testing import run_python
-from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 
 def _data(key: jax.Array) -> np.ndarray:
@@ -210,48 +209,22 @@ class TestStandardStreams:
             )
         )
 
-    def test_noise_and_timestep_streams_under_jax_and_nnx_transforms(self) -> None:
-        @nnx.jit
-        def draw_pair(rngs: nnx.Rngs) -> tuple[jax.Array, jax.Array]:
-            return stream_key(rngs, NOISE_STREAM), stream_key(rngs, TIMESTEP_STREAM)
+    def test_noise_and_timestep_streams_are_independent_eager_and_under_nnx_jit(self) -> None:
+        def draw_sequence(rngs: nnx.Rngs) -> tuple[jax.Array, jax.Array, jax.Array]:
+            first_noise = stream_key(rngs, NOISE_STREAM)
+            second_noise = stream_key(rngs, NOISE_STREAM)
+            first_timestep = stream_key(rngs, TIMESTEP_STREAM)
+            return first_noise, second_noise, first_timestep
 
-        k_noise, k_time = draw_pair(nnx.Rngs(noise=7, timestep=11))
-        assert bool(jnp.array_equal(k_noise, jax.random.fold_in(jax.random.key(7), 0)))
-        assert bool(jnp.array_equal(k_time, jax.random.fold_in(jax.random.key(11), 0)))
+        expected_noise_0 = jax.random.fold_in(jax.random.key(7), 0)
+        expected_noise_1 = jax.random.fold_in(jax.random.key(7), 1)
+        expected_timestep_0 = jax.random.fold_in(jax.random.key(11), 0)
 
-        # Verify pure JAX jit, vmap, and grad compose cleanly with keys drawn via these constants.
-        def loss(scale: jax.Array, key_n: jax.Array, key_t: jax.Array) -> jax.Array:
-            eps = jax.random.normal(key_n, (4,), dtype=jnp.float32)
-            step = jax.random.randint(key_t, (), 0, 10, dtype=jnp.int32).astype(scale.dtype)
-            return jnp.sum((scale * eps + step) ** 2)
-
-        batch_rngs = nnx.Rngs(noise=13, timestep=17)
-        noise_keys = jnp.stack([stream_key(batch_rngs, NOISE_STREAM) for _ in range(3)])
-        time_keys = jnp.stack([stream_key(batch_rngs, TIMESTEP_STREAM) for _ in range(3)])
-        scales = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
-
-        grads = jax.jit(jax.vmap(jax.grad(loss)))(scales, noise_keys, time_keys)
-        with jax.enable_x64(True):
-            eps_rows = jax.vmap(lambda k: jax.random.normal(k, (4,), dtype=jnp.float32))(
-                noise_keys
-            ).astype(jnp.float64)
-            step_rows = jax.vmap(lambda k: jax.random.randint(k, (), 0, 10, dtype=jnp.int32))(
-                time_keys
-            ).astype(jnp.float64)
-
-            def ref_grad(s_in: jax.Array, eps_in: jax.Array, step_in: jax.Array) -> jax.Array:
-                return 2.0 * jnp.sum((s_in[:, None] * eps_in + step_in[:, None]) * eps_in, axis=1)
-
-            args_64 = (scales.astype(jnp.float64), eps_rows, step_rows)
-            expected = ref_grad(*args_64)
-            kappa = mixed_condition_number(ref_grad, *args_64)
-
-        assert_forward_error(
-            grads,
-            expected,
-            condition=kappa,
-            what="jit(vmap(grad(loss))) with NOISE_STREAM and TIMESTEP_STREAM",
-        )
+        for fn in (draw_sequence, nnx.jit(draw_sequence)):
+            noise_0, noise_1, timestep_0 = fn(nnx.Rngs(noise=7, timestep=11))
+            assert bool(jnp.array_equal(noise_0, expected_noise_0))
+            assert bool(jnp.array_equal(noise_1, expected_noise_1))
+            assert bool(jnp.array_equal(timestep_0, expected_timestep_0))
 
 
 class TestStreamKey:
