@@ -51,7 +51,9 @@ recorded run stopped reproducing when a model gained a `dropout` stream.
 ## Stream names and the call-time contract
 
 The stack's stream names are defined once: `DEFAULT_STREAM`, `PARAMS_STREAM`, `DROPOUT_STREAM`
-and `SAMPLE_STREAM`, together `STANDARD_STREAMS`. A module that draws keeps its stream's *name*,
+and `SAMPLE_STREAM`, together `STANDARD_STREAMS`, plus the domain stream constants `NOISE_STREAM`
+(`"noise"`) and `TIMESTEP_STREAM` (`"timestep"`) for models that draw stochastic noise and
+training timesteps from separate `nnx.Rngs` streams. A module that draws keeps its stream's *name*,
 never a key or a stream, as flax's `nnx.Dropout(rng_collection="dropout")` does, and takes the
 `nnx.Rngs` on each call:
 
