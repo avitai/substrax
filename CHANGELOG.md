@@ -47,6 +47,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `substrax.testing.accuracy`: unified input validation across `forward_error_ratio`,
+  `backward_error_ratio`, `assert_error_against_baseline`, and `assert_ulp_against_reference`
+  behind one shared pair validator so mismatched pytree structures, mismatched or broadcastable
+  leaf shapes, empty pytrees, zero-size leaves (`ValueError`), non-real-floating result leaves, and
+  non-real-floating/non-integer reference leaves including complex values (`TypeError`) are refused
+  consistently while keeping `x` and `b` structures independent in `backward_error_ratio`, and
+  enforced zero-size input leaf refusal in `backward_error_ratio` and `mixed_condition_number`
+  through one shared result-leaf validator (#198).
 - `substrax.testing.accuracy`: fixed `assert_ulp_against_reference` on scalar `bfloat16` leaves
   (`google-deepmind/chex#475`), enforced per-leaf shape equality and refused empty pytrees and
   zero-size leaves before invoking `chex` (including `()` vs `(1,)` and broadcastable `bfloat16`

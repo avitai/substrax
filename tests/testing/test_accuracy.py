@@ -1152,3 +1152,191 @@ def test_ulp_against_reference_refuses_empty_pytrees_and_zero_size_leaves() -> N
             empty_ref = np.zeros((0,), dtype=np.float64)
             with pytest.raises(ValueError, match="zero-size leaf"):
                 assert_ulp_against_reference(empty_leaf, empty_ref, max_ulp=0, what="zero-size")
+
+
+_ACCURACY_CHECKS: tuple[tuple[str, Callable[[Any, Any], object]], ...] = (
+    ("forward", lambda x, ref: forward_error_ratio(x, ref, condition=1.0)),
+    ("backward", lambda x, ref: backward_error_ratio(lambda v: v, x, ref, norm_a=1.0)),
+    (
+        "baseline",
+        lambda x, ref: assert_error_against_baseline(x, x, ref, factor=2.0, what="contract"),
+    ),
+    ("ulp", lambda x, ref: assert_ulp_against_reference(x, ref, max_ulp=0, what="contract")),
+)
+
+_INVALID_INPUT_PAIRS: tuple[tuple[str, Any, Any, type[Exception]], ...] = (
+    (
+        "complex_reference",
+        np.array([1.0], dtype=np.float32),
+        np.array([1.0 + 5.0j], dtype=np.complex128),
+        TypeError,
+    ),
+    (
+        "boolean_reference",
+        np.array([1.0], dtype=np.float32),
+        np.array([True]),
+        TypeError,
+    ),
+    (
+        "complex_result",
+        np.array([1.0 + 0.0j], dtype=np.complex64),
+        np.array([1.0], dtype=np.float64),
+        TypeError,
+    ),
+    (
+        "integer_result",
+        np.array([100], dtype=np.int32),
+        np.array([100.7], dtype=np.float64),
+        TypeError,
+    ),
+    (
+        "boolean_result",
+        np.array([True]),
+        np.array([1.0], dtype=np.float64),
+        TypeError,
+    ),
+    (
+        "shape_1_vs_3",
+        np.array([1.0], dtype=np.float32),
+        np.array([1.0, 1.0, 1.0], dtype=np.float64),
+        ValueError,
+    ),
+    (
+        "shape_3x1_vs_3",
+        np.ones((3, 1), dtype=np.float32),
+        np.ones((3,), dtype=np.float64),
+        ValueError,
+    ),
+    (
+        "scalar_vs_1d",
+        np.float32(1.0),
+        np.array([1.0], dtype=np.float64),
+        ValueError,
+    ),
+    (
+        "tuple_vs_list",
+        (np.array([1.0], dtype=np.float32),),
+        [np.array([1.0], dtype=np.float64)],
+        ValueError,
+    ),
+    (
+        "different_dict_keys",
+        {"a": np.array([1.0], dtype=np.float32), "b": np.array([2.0], dtype=np.float32)},
+        {"c": np.array([1.0], dtype=np.float64), "d": np.array([2.0], dtype=np.float64)},
+        ValueError,
+    ),
+    (
+        "empty_tree",
+        {},
+        {},
+        ValueError,
+    ),
+    (
+        "zero_size_alone",
+        np.zeros((0,), dtype=np.float32),
+        np.zeros((0,), dtype=np.float64),
+        ValueError,
+    ),
+    (
+        "zero_size_beside_real",
+        {"a": np.array([1.0], dtype=np.float32), "b": np.zeros((0,), dtype=np.float32)},
+        {"a": np.array([1.0], dtype=np.float64), "b": np.zeros((0,), dtype=np.float64)},
+        ValueError,
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("check_name", "check_fn"),
+    _ACCURACY_CHECKS,
+    ids=[name for name, _ in _ACCURACY_CHECKS],
+)
+@pytest.mark.parametrize(
+    ("case_name", "x", "reference", "expected_error"),
+    _INVALID_INPUT_PAIRS,
+    ids=[case[0] for case in _INVALID_INPUT_PAIRS],
+)
+def test_all_accuracy_checks_share_invalid_input_contract(
+    check_name: str,
+    check_fn: Callable[[Any, Any], object],
+    case_name: str,
+    x: Any,
+    reference: Any,
+    expected_error: type[Exception],
+) -> None:
+    """Every accuracy check refuses mismatched structures, shapes, empty trees, and bad dtypes."""
+    del check_name, case_name
+    with pytest.raises(expected_error):
+        check_fn(x, reference)
+
+
+@pytest.mark.parametrize(
+    ("check_name", "check_fn"),
+    _ACCURACY_CHECKS,
+    ids=[name for name, _ in _ACCURACY_CHECKS],
+)
+@pytest.mark.parametrize(
+    ("x", "reference"),
+    [
+        (np.array([1.0, 2.0], dtype=np.float32), np.array([1.0, 2.0], dtype=np.float64)),
+        (np.array([1.0, 2.0], dtype=np.float32), np.array([1, 2], dtype=np.int64)),
+    ],
+    ids=["matching_float_pair", "integer_reference_for_float_result"],
+)
+def test_all_accuracy_checks_accept_matching_and_integer_reference_pairs(
+    check_name: str,
+    check_fn: Callable[[Any, Any], object],
+    x: Any,
+    reference: Any,
+) -> None:
+    """Every accuracy check accepts a matching float pair and an integer reference."""
+    result = check_fn(x, reference)
+    if check_name in ("forward", "backward"):
+        assert result == 0.0
+
+
+def test_backward_error_allows_different_solution_and_rhs_pytree_structures() -> None:
+    """backward_error_ratio compares apply_a(x) against b, so x and b may differ in structure."""
+    solution = {"u": np.array([1.0, 2.0], dtype=np.float32), "v": np.array([3.0], dtype=np.float32)}
+    rhs = (np.array([4.0], dtype=np.float64), np.array([5.0], dtype=np.float64))
+
+    def apply_a(sol: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        return (sol["u"][:1] + sol["v"], sol["u"][1:] + sol["v"])
+
+    assert backward_error_ratio(apply_a, solution, rhs, norm_a=2.0) == 0.0
+    assert_backward_error(apply_a, solution, rhs, norm_a=2.0, what="cross-structure operator")
+
+    # Negative control: apply_a(x) is a tuple, so a list RHS with identical values is refused.
+    with pytest.raises(ValueError, match="pytree structure"):
+        backward_error_ratio(apply_a, solution, list(rhs), norm_a=2.0)
+
+
+def test_baseline_argument_uses_shared_input_contract() -> None:
+    """assert_error_against_baseline refuses an invalid baseline with valid x and reference."""
+    x = np.array([1.0, 2.0], dtype=np.float32)
+    ref = np.array([1.0, 2.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="differ in shape"):
+        assert_error_against_baseline(
+            x, np.array([1.0], dtype=np.float32), ref, factor=2.0, what="bad baseline shape"
+        )
+    with pytest.raises(TypeError):
+        assert_error_against_baseline(
+            x, np.array([1, 2], dtype=np.int32), ref, factor=2.0, what="bad baseline dtype"
+        )
+
+
+def test_zero_size_input_leaves_are_refused_in_backward_and_mixed_condition() -> None:
+    """Zero-size leaves in x or mixed_condition_number inputs raise ValueError even when unused."""
+    x_with_empty = {
+        "u": np.array([1.0], dtype=np.float32),
+        "v": np.zeros((0,), dtype=np.float32),
+    }
+    with pytest.raises(ValueError, match="zero-size leaf"):
+        backward_error_ratio(lambda s: s["u"], x_with_empty, np.array([1.0]), norm_a=1.0)
+
+    with pytest.raises(ValueError, match="zero-size leaf"):
+        mixed_condition_number(
+            lambda x, y: jnp.sum(x) + jnp.sum(y),
+            np.array([1.0], dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+        )

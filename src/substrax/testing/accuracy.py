@@ -224,25 +224,66 @@ def _host_leaves(tree: PyTree) -> list[np.ndarray]:
     return leaves
 
 
-def _flat(tree: PyTree) -> np.ndarray:
-    """Flatten a pytree of arrays to one host vector, keeping every leaf's dtype.
+def _ravel_float64(leaves: list[np.ndarray]) -> np.ndarray:
+    """Flatten validated host leaves into one ``float64`` vector without JAX x64 truncation."""
+    return np.concatenate([np.ravel(leaf) for leaf in leaves]).astype(np.float64)
 
-    NumPy, not ``jax.flatten_util.ravel_pytree``: jax canonicalises dtypes to its x64 setting, so
-    with x64 off it would round a float64 reference to float32 before the ratio is taken.
-    """
-    return np.concatenate([np.ravel(leaf) for leaf in _host_leaves(tree)])
+
+def _check_result_leaf(leaf: np.ndarray) -> None:
+    """Verify one result leaf is a non-empty real floating-point array."""
+    if not jnp.issubdtype(leaf.dtype, jnp.floating):
+        raise TypeError(f"an accuracy ratio needs floating-point leaves, got {leaf.dtype}")
+    if leaf.size == 0:
+        raise ValueError("an accuracy ratio needs non-empty array leaves, got a zero-size leaf")
 
 
 def _working_dtype(tree: PyTree) -> np.dtype:
-    """The floating-point dtype a result was computed in, verifying every leaf is floating-point.
+    """The floating-point dtype a result was computed in, verifying every leaf is non-empty float.
 
-    ``np.result_type``, not ``jnp.result_type``, for the same reason as :func:`_flat`.
+    ``np.result_type``, not ``jnp.result_type``: jax canonicalises dtypes to its x64 setting, so
+    with x64 off it would round a float64 array to float32 before the ratio is taken.
     """
     leaves = _host_leaves(tree)
     for leaf in leaves:
-        if not jnp.issubdtype(leaf.dtype, jnp.floating):
-            raise TypeError(f"an accuracy ratio needs floating-point leaves, got {leaf.dtype}")
+        _check_result_leaf(leaf)
     return np.result_type(*[leaf.dtype for leaf in leaves])
+
+
+def _check_paired_leaf(lx: np.ndarray, lref: np.ndarray) -> None:
+    """Verify one ``(result, reference)`` leaf pair's dtypes, matching shape, and non-zero size."""
+    _check_result_leaf(lx)
+    if not (jnp.issubdtype(lref.dtype, jnp.floating) or jnp.issubdtype(lref.dtype, jnp.integer)):
+        raise TypeError(
+            "an accuracy check needs real floating-point or integer reference leaves, "
+            f"got {lref.dtype}"
+        )
+    if lx.shape != lref.shape:
+        raise ValueError(f"result and reference differ in shape: {lx.shape} and {lref.shape}")
+
+
+def _paired_leaves(
+    x: PyTree,
+    reference: PyTree,
+) -> tuple[object, list[np.ndarray], list[np.ndarray]]:
+    """Validate a ``(result, reference)`` pytree pair and return its treedef and host leaves.
+
+    Refuses empty pytrees, mismatched container structures, mismatched leaf shapes, and zero-size
+    leaves with ``ValueError``, and refuses non-floating result leaves or reference leaves that are
+    neither real floating-point nor integer with ``TypeError``.
+    """
+    x_leaves, x_treedef = jax.tree.flatten(x)
+    ref_leaves, ref_treedef = jax.tree.flatten(reference)
+    if not x_leaves or not ref_leaves:
+        raise ValueError("an accuracy ratio needs at least one array, got an empty pytree")
+    if x_treedef != ref_treedef:
+        raise ValueError(
+            f"result and reference differ in pytree structure: {x_treedef} and {ref_treedef}"
+        )
+    host_x = [np.asarray(leaf) for leaf in x_leaves]
+    host_ref = [np.asarray(leaf) for leaf in ref_leaves]
+    for lx, lref in zip(host_x, host_ref, strict=True):
+        _check_paired_leaf(lx, lref)
+    return x_treedef, host_x, host_ref
 
 
 def _scaled_l1_norm(vector: np.ndarray) -> tuple[float, int]:
@@ -254,7 +295,7 @@ def _scaled_l1_norm(vector: np.ndarray) -> tuple[float, int]:
     return float(np.sum(np.abs(np.ldexp(vector, -exp)))), exp
 
 
-def backward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
+def backward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype and _paired_leaves
     apply_a: Callable[[PyTree], PyTree],
     x: PyTree,
     b: PyTree,
@@ -265,8 +306,9 @@ def backward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
 
     Args:
         apply_a: The operator, applied to ``x``'s structure and returning ``b``'s.
-        x: The computed solution, a pytree of floating-point arrays.
-        b: The right-hand side, with the structure ``apply_a`` returns.
+        x: The computed solution, a pytree of real floating-point arrays.
+        b: The right-hand side, with the same pytree structure and leaf shapes ``apply_a``
+            returns (real floating-point or integer leaves).
         norm_a: ``‖A‖₁``, from the test problem's construction or a dense norm. A matrix-free
             operator has no cheap norm, so the caller supplies it.
 
@@ -276,19 +318,23 @@ def backward_error_ratio(  # noqa: DOC503  # TypeError raised by _working_dtype
         one.
 
     Raises:
-        ValueError: If ``norm_a`` is not finite and positive, ``b`` is not finite, or ``x`` is zero.
-        TypeError: If any leaf of ``x`` is not floating-point.
+        ValueError: If ``norm_a`` is not finite and positive, ``x``, ``apply_a(x)``, or ``b`` is
+            empty or contains a zero-size leaf, ``apply_a(x)`` and ``b`` differ in pytree
+            structure or leaf shapes, ``b`` is not finite, or ``x`` is zero.
+        TypeError: If any leaf of ``x`` or ``apply_a(x)`` is not real floating-point, or any leaf
+            of ``b`` is neither real floating-point nor integer.
     """
     if not math.isfinite(norm_a) or not norm_a > 0.0:
         raise ValueError(f"norm_a must be finite and positive, got {norm_a}")
     unit = unit_roundoff(_working_dtype(x))
-    x_vector = _flat(x).astype(np.float64)
-    b_vector = _flat(b).astype(np.float64)
+    x_vector = _ravel_float64(_host_leaves(x))
+    _, host_ax, host_b = _paired_leaves(apply_a(x), b)
+    b_vector = _ravel_float64(host_b)
     if not np.all(np.isfinite(b_vector)):
         raise ValueError("the backward error requires a finite right-hand side")
     if not np.all(np.isfinite(x_vector)):
         return float("nan")
-    ax_vector = _flat(apply_a(x)).astype(np.float64)
+    ax_vector = _ravel_float64(host_ax)
     if not np.all(np.isfinite(ax_vector)):
         return float("nan")
     x_mant_l1, exp_x = _scaled_l1_norm(x_vector)
@@ -344,41 +390,21 @@ def _resolve_leaf_conditions(
     return [_validate_condition_scalar(leaf) for leaf in cond_leaves]
 
 
-def _check_leaf_shape(lx: np.ndarray, lref: np.ndarray) -> None:
-    """Verify one ``(result, reference)`` leaf pair shares an identical non-empty array shape."""
-    if lx.shape != lref.shape:
-        raise ValueError(f"result and reference differ in shape: {lx.shape} and {lref.shape}")
-    if lref.size == 0:
-        raise ValueError("an accuracy ratio needs non-empty array leaves, got a zero-size leaf")
-
-
-def _validate_forward_leaf_pair(lx: np.ndarray, lref: np.ndarray) -> np.ndarray:
-    """Validate one ``(result, reference)`` leaf pair and return ``lref`` cast to ``float64``."""
-    if not jnp.issubdtype(lx.dtype, jnp.floating):
-        raise TypeError(f"an accuracy ratio needs floating-point leaves, got {lx.dtype}")
-    _check_leaf_shape(lx, lref)
-    lref_64 = lref.astype(np.float64)
-    if not np.all(np.isfinite(lref_64)):
-        raise ValueError("the forward error requires a finite reference")
-    return lref_64
-
-
 def _validate_forward_leaves(
-    x_leaves: list[object],
-    ref_leaves: list[object],
-) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """Validate per-leaf dtypes, shapes, finiteness, and non-zero total reference norm."""
-    host_x = [np.asarray(leaf) for leaf in x_leaves]
-    host_ref = [np.asarray(leaf) for leaf in ref_leaves]
-    ref_64_leaves = [
-        _validate_forward_leaf_pair(lx, lref) for lx, lref in zip(host_x, host_ref, strict=True)
-    ]
+    x: PyTree,
+    reference: PyTree,
+) -> tuple[object, list[np.ndarray], list[np.ndarray]]:
+    """Validate a ``(result, reference)`` pair and return host arrays with ``float64`` reference."""
+    treedef, host_x, host_ref = _paired_leaves(x, reference)
+    ref_64_leaves = [lref.astype(np.float64) for lref in host_ref]
+    if any(not np.all(np.isfinite(lref_64)) for lref_64 in ref_64_leaves):
+        raise ValueError("the forward error requires a finite reference")
     if not any(float(np.max(np.abs(lref_64))) > 0.0 for lref_64 in ref_64_leaves):
         raise ValueError(
             "the relative forward error is undefined when every reference leaf is zero; bound "
             "the absolute error by the problem's scale instead"
         )
-    return host_x, ref_64_leaves
+    return treedef, host_x, ref_64_leaves
 
 
 def _leaf_forward_ratio(lx: np.ndarray, lref_64: np.ndarray, cond: float) -> float:
@@ -403,7 +429,7 @@ def _leaf_forward_ratio(lx: np.ndarray, lref_64: np.ndarray, cond: float) -> flo
         return float("inf")
 
 
-def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _validate_forward_leaves
+def forward_error_ratio(  # noqa: DOC502  # raised by _validate_forward_leaves and _resolve_leaf_conditions
     x: PyTree, x_ref: PyTree, *, condition: float | PyTree
 ) -> float:
     """Return ``max_l ‖x_l - x_ref_l‖_∞ / (κ_l ‖x_ref_l‖_∞ u_l)``, LAPACK ``dget04``'s ratio.
@@ -447,21 +473,14 @@ def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _validate_forwar
         exact inputs) or :func:`assert_error_against_baseline` to catch smaller defects.
 
     Raises:
-        ValueError: If any ``condition`` is not finite or ``< 1``, pytree container structures or
-            leaf shapes differ, any leaf is empty, any reference leaf is not finite, or every
-            reference leaf is zero.
-        TypeError: If any leaf of ``x`` is not floating-point or ``condition`` is not numeric.
+        ValueError: If any ``condition`` is not finite or ``< 1``, either pytree is empty, pytree
+            container structures or leaf shapes differ, any leaf is zero-size, any reference leaf
+            is not finite, or every reference leaf is zero.
+        TypeError: If any leaf of ``x`` is not real floating-point, any leaf of ``x_ref`` is
+            neither real floating-point nor integer, or ``condition`` is not numeric.
     """
-    x_leaves, x_treedef = jax.tree.flatten(x)
-    ref_leaves, ref_treedef = jax.tree.flatten(x_ref)
-    if not x_leaves or not ref_leaves:
-        raise ValueError("an accuracy ratio needs at least one array, got an empty pytree")
-    if x_treedef != ref_treedef:
-        raise ValueError(
-            f"result and reference differ in pytree structure: {x_treedef} and {ref_treedef}"
-        )
-    conds = _resolve_leaf_conditions(condition, x_treedef, len(x_leaves))
-    host_x, ref_64_leaves = _validate_forward_leaves(x_leaves, ref_leaves)
+    x_treedef, host_x, ref_64_leaves = _validate_forward_leaves(x, x_ref)
+    conds = _resolve_leaf_conditions(condition, x_treedef, len(host_x))
     for lx in host_x:
         if not np.all(np.isfinite(lx)):
             return float("nan")
@@ -492,15 +511,12 @@ def _validate_float64_outputs(out_eager: PyTree) -> tuple[list[np.ndarray], obje
     has_nonzero_out = False
     for raw in raw_leaves:
         arr = np.asarray(raw)
-        if not jnp.issubdtype(arr.dtype, jnp.floating):
-            raise TypeError(f"an accuracy ratio needs floating-point leaves, got {arr.dtype}")
+        _check_result_leaf(arr)
         if arr.dtype != np.float64:
             raise TypeError(
                 "mixed_condition_number requires fn to preserve float64 precision under "
                 f"jax.enable_x64(True), got output leaf dtype {arr.dtype}"
             )
-        if arr.size == 0:
-            raise ValueError("an accuracy ratio needs non-empty array leaves, got a zero-size leaf")
         if not np.all(np.isfinite(arr)):
             raise ValueError("the mixed condition number requires finite inputs and values")
         if float(np.max(np.abs(arr))) > 0.0:
@@ -797,7 +813,7 @@ def _check_baseline_leaf(
         )
 
 
-def assert_error_against_baseline(  # noqa: DOC503  # TypeError raised by validators
+def assert_error_against_baseline(  # noqa: DOC502  # raised by validators and _check_baseline_leaf
     x: PyTree,
     baseline: PyTree,
     reference: PyTree,
@@ -837,53 +853,23 @@ def assert_error_against_baseline(  # noqa: DOC503  # TypeError raised by valida
         what: Name of the checked result, for the message.
 
     Raises:
-        TypeError: If ``factor`` is not numeric, any leaf is not floating-point, or a leaf of
-            ``x`` and ``baseline`` differ in dtype.
-        ValueError: If ``factor`` is non-finite or non-positive, pytree structures or leaf shapes
-            differ, any leaf is empty, or ``reference`` is non-finite or all zero.
+        TypeError: If ``factor`` is not numeric, any leaf of ``x`` or ``baseline`` is not real
+            floating-point, any leaf of ``reference`` is neither real floating-point nor integer,
+            or a leaf of ``x`` and ``baseline`` differ in dtype.
+        ValueError: If ``factor`` is non-finite or non-positive, any pytree is empty, pytree
+            structures or leaf shapes differ, any leaf is zero-size, or ``reference`` is non-finite
+            or all zero.
         AssertionError: If any leaf of ``x`` or ``baseline`` is non-finite or exceeds the baseline
             bound.
     """
     mult = _validate_baseline_factor(factor)
-    x_leaves, x_treedef = jax.tree.flatten(x)
-    base_leaves, base_treedef = jax.tree.flatten(baseline)
-    ref_leaves, ref_treedef = jax.tree.flatten(reference)
-    if not x_leaves or not base_leaves or not ref_leaves:
-        raise ValueError("an accuracy ratio needs at least one array, got an empty pytree")
-    if x_treedef != ref_treedef or base_treedef != ref_treedef:
-        raise ValueError(
-            f"result, baseline, and reference differ in pytree structure: "
-            f"{x_treedef}, {base_treedef}, and {ref_treedef}"
-        )
-    host_x, ref_64_leaves = _validate_forward_leaves(x_leaves, ref_leaves)
-    host_base, _ = _validate_forward_leaves(base_leaves, ref_leaves)
+    _, host_x, ref_64_leaves = _validate_forward_leaves(x, reference)
+    _, host_base, _ = _validate_forward_leaves(baseline, reference)
     for idx, (lx, lb, lref_64) in enumerate(zip(host_x, host_base, ref_64_leaves, strict=True)):
         _check_baseline_leaf(idx, lx, lb, lref_64, mult, what)
 
 
-def _validate_ulp_leaves(
-    x: PyTree,
-    reference: PyTree,
-    what: str,
-) -> tuple[object, list[np.ndarray], list[np.ndarray]]:
-    """Validate structure, non-empty leaves, shapes, and NaN absence for ULP comparisons."""
-    x_treedef = jax.tree.structure(x)
-    ref_treedef = jax.tree.structure(reference)
-    if x_treedef != ref_treedef:
-        raise ValueError(
-            f"result and reference differ in pytree structure: {x_treedef} and {ref_treedef}"
-        )
-    host_x, host_ref = _host_leaves(x), _host_leaves(reference)
-    for lx, lref in zip(host_x, host_ref, strict=True):
-        _check_leaf_shape(lx, lref)
-    if any(bool(np.any(np.isnan(leaf))) for leaf in host_ref):
-        raise ValueError("the ULP comparison requires a non-NaN reference")
-    if any(bool(np.any(np.isnan(leaf))) for leaf in host_x):
-        raise AssertionError(f"{what}: result contains NaN values")
-    return x_treedef, host_x, host_ref
-
-
-def assert_ulp_against_reference(  # noqa: DOC503  # ValueError raised by _validate_ulp_leaves
+def assert_ulp_against_reference(  # noqa: DOC503  # TypeError raised by _paired_leaves
     x: PyTree, reference: PyTree, *, max_ulp: int, what: str
 ) -> None:
     """Assert ``x`` is within ``max_ulp`` units in its last place of a wider ``reference``.
@@ -895,18 +881,25 @@ def assert_ulp_against_reference(  # noqa: DOC503  # ValueError raised by _valid
     ULP, matching ``numpy.testing.assert_array_max_ulp``.
 
     Args:
-        x: The computed result, a pytree of floating-point arrays.
-        reference: An exact or higher-precision value with the same structure.
+        x: The computed result, a pytree of real floating-point arrays.
+        reference: An exact or higher-precision value with the same structure and shapes (real
+            floating-point or integer leaves).
         max_ulp: The largest distance allowed, in units in the last place of ``x``.
         what: Name of the checked result, for the message.
 
     Raises:
+        TypeError: If any leaf of ``x`` is not real floating-point, or any leaf of ``reference`` is
+            neither real floating-point nor integer.
         ValueError: If either pytree is empty, pytree structures or per-leaf shapes differ, any
             leaf is zero-size, or ``reference`` contains ``NaN`` values.
         AssertionError: If ``x`` contains ``NaN`` values or any element is farther than
             ``max_ulp`` (including non-matching infinities).
     """
-    x_treedef, host_x, host_ref = _validate_ulp_leaves(x, reference, what)
+    x_treedef, host_x, host_ref = _paired_leaves(x, reference)
+    if any(bool(np.any(np.isnan(leaf))) for leaf in host_ref):
+        raise ValueError("the ULP comparison requires a non-NaN reference")
+    if any(bool(np.any(np.isnan(leaf))) for leaf in host_x):
+        raise AssertionError(f"{what}: result contains NaN values")
     # Pass at least 1-D arrays to chex: chex views widened bfloat16 leaves as int16, which NumPy
     # refuses on 0-D scalars (google-deepmind/chex#475).
     x_1d = jax.tree.unflatten(x_treedef, [np.atleast_1d(lx) for lx in host_x])
