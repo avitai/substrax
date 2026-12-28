@@ -9,6 +9,10 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.testing.accuracy`: added `assert_error_against_baseline(x, baseline, reference, *, factor, what)`
+  for narrow-precision checks against an independent same-precision baseline and documented the
+  `0.117 * κ` (`bfloat16`) and `0.0146 * κ` (`float16`) limits of `THRESHOLD` in docstrings and
+  `docs/api/testing.md` (#188).
 - `.github/workflows/python-gates.yml`: extended the `build` job with an unlocked fresh-wheel
   install (`--no-config --refresh`, no constraints file) running on `release`, `schedule`,
   `workflow_dispatch`, and `only-build: true` runs (never ordinary pull requests), checked by the
@@ -40,6 +44,14 @@ and uses semantic versioning while the public API stabilizes.
   `jax[cuda12]>=0.12.1,<0.12.2` until a `flax` release ships commit `b3243f77` for
   `google/flax#5709`, relocked `uv.lock`, and pinned the cap in `tests/ci/test_flax_jax_pair.py`
   (#186).
+
+### Fixed
+
+- `substrax.testing.accuracy`: fixed `assert_ulp_against_reference` on scalar `bfloat16` leaves
+  (`google-deepmind/chex#475`), enforced per-leaf shape equality and refused empty pytrees and
+  zero-size leaves before invoking `chex` (including `()` vs `(1,)` and broadcastable `bfloat16`
+  pairs), and checked NaNs leaf-by-leaf so pytrees mixing `bfloat16` and `float16` leaves do not
+  raise `DTypePromotionError` (#188).
 
 ## [0.1.55] - 2026-12-26
 

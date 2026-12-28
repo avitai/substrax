@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from fractions import Fraction
+from typing import Any
 
 import chex
 import jax
@@ -20,6 +21,7 @@ import pytest
 from substrax.testing import run_python
 from substrax.testing.accuracy import (
     assert_backward_error,
+    assert_error_against_baseline,
     assert_forward_error,
     assert_ulp_against_reference,
     backward_error_ratio,
@@ -924,3 +926,229 @@ def test_mixed_condition_number_preserves_subnormal_sensitivity() -> None:
         if jax.default_backend() == "cpu":
             ref_cpu = float(sub_sum_exact + Fraction(1.0))
             assert abs(k_add - ref_cpu) <= rel_4 * ref_cpu
+
+
+@pytest.mark.parametrize("scalar_dtype", [jnp.bfloat16, jnp.float16, jnp.float32, jnp.float64])
+def test_ulp_against_reference_handles_zero_dim_scalars_for_every_dtype(
+    scalar_dtype: Any,
+) -> None:
+    """Scalar leaves (including bfloat16, google-deepmind/chex#475) work in ULP checks."""
+    with jax.enable_x64(scalar_dtype == jnp.float64):
+        exact = jnp.asarray(100.0, dtype=scalar_dtype)
+        ref = np.float64(100.0)
+        assert_ulp_against_reference(exact, ref, max_ulp=0, what=f"scalar {scalar_dtype} exact")
+
+        # 2 ULPs above 100.0 is refused at max_ulp=1 and accepted at max_ulp=2.
+        one_ulp = float(np.spacing(np.asarray(exact)))
+        two_ulps = jnp.asarray(100.0 + 2.0 * one_ulp, dtype=scalar_dtype)
+        with pytest.raises(AssertionError, match="scalar"):
+            assert_ulp_against_reference(two_ulps, ref, max_ulp=1, what=f"scalar {scalar_dtype}")
+        assert_ulp_against_reference(two_ulps, ref, max_ulp=2, what=f"scalar {scalar_dtype} 2ulp")
+
+
+def test_bfloat16_accumulation_defect_and_90_vs_100_caught_by_ulp_and_baseline() -> None:
+    """Low-precision accumulation drift that passes THRESHOLD=30 fails ULP and baseline checks."""
+    # 90 vs 100 in bfloat16: forward_error_ratio = 25.6 < 30, refused by ULP=0 and baseline.
+    bad_90 = jnp.asarray(90.0, dtype=jnp.bfloat16)
+    good_100 = jnp.asarray(100.0, dtype=jnp.bfloat16)
+    ref_100 = np.float64(100.0)
+    assert forward_error_ratio(bad_90, ref_100, condition=1.0) < THRESHOLD
+    assert_forward_error(bad_90, ref_100, condition=1.0, what="90 vs 100 under THRESHOLD")
+    with pytest.raises(AssertionError, match="90 vs 100"):
+        assert_ulp_against_reference(bad_90, ref_100, max_ulp=0, what="90 vs 100 ULP")
+    with pytest.raises(AssertionError, match="90 vs 100"):
+        assert_error_against_baseline(
+            bad_90, good_100, ref_100, factor=2.0, what="90 vs 100 baseline"
+        )
+    assert_ulp_against_reference(good_100, ref_100, max_ulp=0, what="100 exact ULP")
+    assert_error_against_baseline(good_100, good_100, ref_100, factor=2.0, what="100 baseline")
+
+    # Summing n copies of 0.3 in a narrow bfloat16 lax.scan carry vs float32 carry rounded once.
+    step_val = jnp.asarray(0.3, dtype=jnp.bfloat16)
+    for n, expected_ratio_below_thresh in ((128, True), (256, True), (512, False)):
+        xs = jnp.full((n,), step_val, dtype=jnp.bfloat16)
+        narrow_sum, _ = jax.lax.scan(
+            lambda c, v: (c + v, None), jnp.asarray(0.0, dtype=jnp.bfloat16), xs
+        )
+        wide_sum_f32, _ = jax.lax.scan(
+            lambda c, v: (c + v.astype(jnp.float32), None), jnp.float32(0.0), xs
+        )
+        wide_sum = wide_sum_f32.astype(jnp.bfloat16)
+        exact_ref = np.float64(n) * np.float64(np.asarray(step_val, dtype=np.float64))
+
+        ratio = forward_error_ratio(narrow_sum, exact_ref, condition=1.0)
+        assert (ratio < THRESHOLD) is expected_ratio_below_thresh
+        with pytest.raises(AssertionError):
+            assert_ulp_against_reference(narrow_sum, exact_ref, max_ulp=0, what=f"bf16 scan n={n}")
+        with pytest.raises(AssertionError):
+            assert_error_against_baseline(
+                narrow_sum, wide_sum, exact_ref, factor=2.0, what=f"bf16 scan n={n}"
+            )
+        assert_ulp_against_reference(wide_sum, exact_ref, max_ulp=0, what=f"f32 carry n={n}")
+        assert_error_against_baseline(
+            wide_sum, wide_sum, exact_ref, factor=2.0, what=f"f32 carry n={n}"
+        )
+
+
+def test_assert_error_against_baseline_validation_nonfinite_and_transforms() -> None:
+    """assert_error_against_baseline rejects non-finite inputs and agrees across transforms."""
+    good = jnp.array([1.0, 2.0, 4.0], dtype=jnp.bfloat16)
+    ref = np.array([1.0, 2.0, 4.0], dtype=np.float64)
+
+    for bad_val in (jnp.nan, jnp.inf, -jnp.inf):
+        bad_arr = jnp.array([bad_val, 2.0, 4.0], dtype=jnp.bfloat16)
+        with pytest.raises(AssertionError, match="non-finite"):
+            assert_error_against_baseline(bad_arr, good, ref, factor=2.0, what="bad result")
+        with pytest.raises(AssertionError, match="non-finite"):
+            assert_error_against_baseline(good, bad_arr, ref, factor=2.0, what="bad baseline")
+
+    # Identical verdicts across jit, grad, vmap, and scan outputs.
+    xs = jnp.full((128, 4), jnp.asarray(0.3, dtype=jnp.bfloat16))
+    w = jnp.ones(4, dtype=jnp.bfloat16)
+    exact_g = np.full(4, 128.0 * float(np.asarray(xs[0, 0], dtype=np.float64)), dtype=np.float64)
+    good_g = jnp.asarray(exact_g, dtype=jnp.bfloat16)
+
+    def _narrow_grad(weight: jax.Array, inp: jax.Array) -> jax.Array:
+        def _loss(wt: jax.Array) -> jax.Array:
+            acc, _ = jax.lax.scan(
+                lambda c, row: (c + row * wt, None), jnp.zeros(4, dtype=jnp.bfloat16), inp
+            )
+            return jnp.sum(acc.astype(jnp.float32))
+
+        return jax.grad(_loss)(weight)
+
+    def _wide_grad(weight: jax.Array, inp: jax.Array) -> jax.Array:
+        def _loss(wt: jax.Array) -> jax.Array:
+            wt32 = wt.astype(jnp.float32)
+            acc, _ = jax.lax.scan(
+                lambda c, row: (c + (row * wt32.astype(jnp.bfloat16)).astype(jnp.float32), None),
+                jnp.zeros(4, dtype=jnp.float32),
+                inp,
+            )
+            return jnp.sum(acc)
+
+        return jax.grad(_loss)(weight)
+
+    g_bad_jit = jax.jit(_narrow_grad)(w, xs)
+    g_good_jit = jax.jit(_wide_grad)(w, xs)
+    with pytest.raises(AssertionError):
+        assert_error_against_baseline(g_bad_jit, good_g, exact_g, factor=2.0, what="jit grad")
+    assert_error_against_baseline(g_good_jit, good_g, exact_g, factor=2.0, what="jit grad")
+
+    batch_xs = jnp.stack([xs, xs], axis=0)
+    g_bad_vmap = jax.vmap(lambda b: _narrow_grad(w, b))(batch_xs)
+    g_good_vmap = jax.vmap(lambda b: _wide_grad(w, b))(batch_xs)
+    exact_batch = np.stack([exact_g, exact_g], axis=0)
+    good_batch = jnp.stack([good_g, good_g], axis=0)
+    with pytest.raises(AssertionError):
+        assert_error_against_baseline(g_bad_vmap, good_batch, exact_batch, factor=2.0, what="vmap")
+    assert_error_against_baseline(g_good_vmap, good_batch, exact_batch, factor=2.0, what="vmap")
+
+    _, g_bad_scan = jax.lax.scan(lambda c, b: (c, _narrow_grad(w, b)), None, batch_xs)
+    _, g_good_scan = jax.lax.scan(lambda c, b: (c, _wide_grad(w, b)), None, batch_xs)
+    with pytest.raises(AssertionError):
+        assert_error_against_baseline(g_bad_scan, good_batch, exact_batch, factor=2.0, what="scan")
+    assert_error_against_baseline(g_good_scan, good_batch, exact_batch, factor=2.0, what="scan")
+
+
+@pytest.mark.parametrize("leaf_dtype", [jnp.bfloat16, jnp.float16, jnp.float32, jnp.float64])
+def test_ulp_against_reference_refuses_shape_mismatch_and_handles_mixed_narrow_pytree(
+    leaf_dtype: Any,
+) -> None:
+    """ULP checks reject shape mismatches (including broadcastable bf16) and accept mixed trees."""
+    with jax.enable_x64(leaf_dtype == jnp.float64):
+        scalar = jnp.asarray(1.0, dtype=leaf_dtype)
+        vec1 = jnp.ones((1,), dtype=leaf_dtype)
+        vec3 = jnp.ones((3,), dtype=leaf_dtype)
+        mat23 = jnp.ones((2, 3), dtype=leaf_dtype)
+        ref_scalar = np.float64(1.0)
+        ref_vec1 = np.ones((1,), dtype=np.float64)
+        ref_vec3 = np.ones((3,), dtype=np.float64)
+        ref_mat23 = np.ones((2, 3), dtype=np.float64)
+
+        for x_bad, ref_bad in (
+            (scalar, ref_vec1),
+            (vec1, ref_scalar),
+            (vec3, ref_mat23),
+            (mat23, ref_vec3),
+        ):
+            with pytest.raises(ValueError, match="differ in shape"):
+                assert_ulp_against_reference(x_bad, ref_bad, max_ulp=0, what="shape mismatch")
+
+    # Mixed bfloat16 and float16 pytree must not trigger NumPy DTypePromotionError.
+    mixed_x = {
+        "bf16": jnp.array([1.0, 2.0], dtype=jnp.bfloat16),
+        "f16": jnp.array([3.0, 4.0], dtype=jnp.float16),
+    }
+    mixed_ref = {
+        "bf16": np.array([1.0, 2.0], dtype=np.float64),
+        "f16": np.array([3.0, 4.0], dtype=np.float64),
+    }
+    assert_ulp_against_reference(mixed_x, mixed_ref, max_ulp=0, what="mixed narrow exact")
+    mixed_nan = {
+        "bf16": jnp.array([jnp.nan, 2.0], dtype=jnp.bfloat16),
+        "f16": jnp.array([3.0, 4.0], dtype=jnp.float16),
+    }
+    with pytest.raises(AssertionError, match="NaN"):
+        assert_ulp_against_reference(mixed_nan, mixed_ref, max_ulp=0, what="mixed narrow nan")
+
+
+def test_assert_error_against_baseline_boundary_and_mutation_cases() -> None:
+    """Every clause of the baseline bound (floor, factor, scaling, leaf loop, validators) holds."""
+    ref_100 = np.float64(100.0)
+    bf_100 = jnp.asarray(100.0, dtype=jnp.bfloat16)
+    bf_100_5 = jnp.asarray(100.5, dtype=jnp.bfloat16)
+    bf_99 = jnp.asarray(99.0, dtype=jnp.bfloat16)
+    bf_98 = jnp.asarray(98.0, dtype=jnp.bfloat16)
+    bf_97_5 = jnp.asarray(97.5, dtype=jnp.bfloat16)
+
+    # Floor of 1 u: 100.5 vs exact 100 has ratio 1.28 -> accepted at factor=2, refused at factor=1.
+    assert_error_against_baseline(bf_100_5, bf_100, ref_100, factor=2.0, what="floor accepted")
+    with pytest.raises(AssertionError, match="floor refused"):
+        assert_error_against_baseline(bf_100_5, bf_100, ref_100, factor=1.0, what="floor refused")
+
+    # Scaling with non-exact baseline (99 vs 100): 98 is 2x baseline error (accepted), 97.5 refused.
+    assert_error_against_baseline(bf_98, bf_99, ref_100, factor=2.0, what="2x baseline accepted")
+    with pytest.raises(AssertionError, match="2x baseline refused"):
+        assert_error_against_baseline(
+            bf_97_5, bf_99, ref_100, factor=2.0, what="2x baseline refused"
+        )
+
+    # Multi-leaf pytree: failure on the second leaf is caught.
+    bf_1 = jnp.asarray(1.0, dtype=jnp.bfloat16)
+    bf_90 = jnp.asarray(90.0, dtype=jnp.bfloat16)
+    with pytest.raises(AssertionError, match="leaf 1"):
+        assert_error_against_baseline(
+            (bf_1, bf_90),
+            (bf_1, bf_100),
+            (np.float64(1.0), ref_100),
+            factor=2.0,
+            what="second leaf refused",
+        )
+
+    # Dtype mismatch between result and baseline raises TypeError.
+    with pytest.raises(TypeError, match="must match result dtype"):
+        assert_error_against_baseline(
+            bf_1, jnp.asarray(1.0, dtype=jnp.float32), np.float64(1.0), factor=2.0, what="dtype"
+        )
+
+    # Non-positive or non-finite factor raises ValueError.
+    for bad_factor in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="finite and positive"):
+            assert_error_against_baseline(
+                bf_1, bf_1, np.float64(1.0), factor=bad_factor, what="bad factor"
+            )
+
+
+def test_ulp_against_reference_refuses_empty_pytrees_and_zero_size_leaves() -> None:
+    """Empty pytrees and zero-size array leaves raise ValueError in ULP comparisons."""
+    for empty in ({}, (), None):
+        with pytest.raises(ValueError, match="empty pytree"):
+            assert_ulp_against_reference(empty, empty, max_ulp=0, what="empty pytree")
+
+    for leaf_dtype in (jnp.bfloat16, jnp.float16, jnp.float32, jnp.float64):
+        with jax.enable_x64(leaf_dtype == jnp.float64):
+            empty_leaf = jnp.zeros((0,), dtype=leaf_dtype)
+            empty_ref = np.zeros((0,), dtype=np.float64)
+            with pytest.raises(ValueError, match="zero-size leaf"):
+                assert_ulp_against_reference(empty_leaf, empty_ref, max_ulp=0, what="zero-size")
