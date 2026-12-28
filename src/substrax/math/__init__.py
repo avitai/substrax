@@ -37,6 +37,7 @@ from substrax.math.safe import (
     safe_sqrt,
     scaled_norm,
     scaled_norm_pair,
+    scaled_norm_ratio,
 )
 from substrax.math.spd import matrix_inv_sqrtm, matrix_log_spd, matrix_sqrtm
 
@@ -65,5 +66,6 @@ __all__ = [
     "sanitize_masked_nonfinite",
     "scaled_norm",
     "scaled_norm_pair",
+    "scaled_norm_ratio",
     "working_float_dtype",
 ]

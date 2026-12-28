@@ -9,6 +9,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.math`: added `scaled_norm_ratio(x, y, *, axis=None, keepdims=False)` composing
+  `scaled_norm_pair`, `safe_divide(..., fill_value=jnp.nan)`, `frexp`, and `jax.numpy.ldexp` in
+  `working_float_dtype` with an analytic `custom_jvp` so Euclidean norm ratios and their
+  derivatives stay finite across wide scale separations (returning `NaN` with zero gradients at a
+  zero denominator) (#192).
 - `substrax.control_flow`: added optional keyword-only `shared=None` operand to `map_in_chunks`
   (invoking `fn(x, shared)` when supplied) that promotes narrow floating leaves (`bfloat16` or
   `float16`) with `substrax.math.working_float_dtype` outside the chunk loop and casts back inside
