@@ -292,7 +292,11 @@ smaller than those limits, prefer checks in this order:
    baseline check; construct inputs designed to expose it.
 
 The ratios are taken in NumPy on the host, after the computation, so a float64 reference keeps its
-precision whatever jax's x64 setting is.
+precision whatever jax's x64 setting is. All four checks share one input contract: paired pytrees
+must be non-empty with identical container structures, matching non-zero leaf shapes, real
+floating-point result leaves, and real floating-point or integer reference leaves (`backward_error_ratio`
+pairs `apply_a(x)` with `b`, so `x` and `b` may differ in structure), raising `ValueError` on
+structure, shape, or empty violations and `TypeError` on invalid dtypes.
 
 ## Example tests
 
