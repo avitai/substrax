@@ -220,6 +220,7 @@ property of the problem, as LAPACK's test suite does (`TESTING/LIN`):
 ```python
 from substrax.testing.accuracy import (
     assert_backward_error,
+    assert_error_against_baseline,
     assert_forward_error,
     assert_ulp_against_reference,
     mixed_condition_number,
@@ -230,6 +231,7 @@ assert_forward_error(x32, x64_reference, condition=1e3, what="float32 solve")
 kappa = mixed_condition_number(closed_form, *inputs_64)
 assert_forward_error(y32, y64_reference, condition=kappa, what="closed-form evaluation")
 assert_ulp_against_reference(y32, y_exact, max_ulp=1, what="kernel value")
+assert_error_against_baseline(y16, baseline16, y64_reference, factor=2.0, what="bf16 kernel")
 ```
 
 `backward_error_ratio` is LAPACK `dget02`'s `‖b − A x‖₁ / (‖A‖₁ ‖x‖₁ u)` and needs no exact
@@ -271,8 +273,23 @@ across every normal exponent pair (`196,516` quotients on RTX 4090, JAX 0.12.1) 
 bounds.
 
 `assert_ulp_against_reference` rounds the reference once to the result's dtype before counting
-units in the last place with `chex.assert_trees_all_close_ulp`. Without that rounding the count is
-in the wider type's units: a float32 value one unit from a float64 reference reads as about 5e8.
+units in the last place with `chex.assert_trees_all_close_ulp` (promoting 0-D leaves to 1-D so
+scalar `bfloat16` checks work despite `google-deepmind/chex#475`). Without that rounding the count
+is in the wider type's units: a float32 value one unit from a float64 reference reads as about 5e8.
+
+In narrow formats, `THRESHOLD * u` is itself large: `30 * 2^-8 ≈ 0.117` (`0.117 * κ` relative
+error) in `bfloat16` and `30 * 2^-11 ≈ 0.0146` (`0.0146 * κ` relative error) in `float16`. No
+per-dtype threshold is added because no derivation supports one. To catch low-precision defects
+smaller than those limits, prefer checks in this order:
+
+1. Inputs whose exact result is representable, checked with `assert_ulp_against_reference(..., max_ulp=0)`.
+2. `assert_error_against_baseline(x, baseline, reference, *, factor=..., what=...)`, which checks
+   per leaf `forward_error_ratio(x, ref, condition=1.0) <= factor * max(forward_error_ratio(baseline, ref, condition=1.0), 1.0)`
+   against an independent formula in the same working dtype (never the code under test). `factor`
+   is required with no default (FlashAttention uses `2`; PyTorch Dynamo's `same` uses `3` for
+   `float16` and `bfloat16`), and the floor of `1` rounding unit adapts PyTorch's fixed `1e-5`
+   floor to scale-invariant units. Random inputs can hide an accumulation defect even under a
+   baseline check; construct inputs designed to expose it.
 
 The ratios are taken in NumPy on the host, after the computation, so a float64 reference keeps its
 precision whatever jax's x64 setting is.

@@ -60,6 +60,7 @@ from substrax.typing import PyTree
 __all__ = [
     "THRESHOLD",
     "assert_backward_error",
+    "assert_error_against_baseline",
     "assert_forward_error",
     "assert_ulp_against_reference",
     "backward_error_ratio",
@@ -74,7 +75,15 @@ THRESHOLD: Final = 30.0
 """LAPACK's ``THRESH`` for its linear-equation test ratios (``TESTING/dtest.in``).
 
 No derivation of the value is published; LAPACK Working Note 41 says only that the scaled ratios
-are O(1), typically below 10 or 100. One value serves every ratio here, so no test picks its own.
+are O(1), typically below 10 or 100. One value serves every ratio here, so no test picks its own
+and no per-dtype threshold is added.
+
+In narrow floating-point formats, ``THRESHOLD * u`` is itself large: ``30 * 2^-8 ≈ 0.117``
+(``0.117 * κ`` relative error) in ``bfloat16`` and ``30 * 2^-11 ≈ 0.0146`` (``0.0146 * κ``
+relative error) in ``float16``. When a test must detect low-precision defects smaller than those
+limits, prefer (1) inputs whose exact result is representable checked with
+:func:`assert_ulp_against_reference` at ``max_ulp=0``, or (2) :func:`assert_error_against_baseline`
+against an independent same-precision formula.
 """
 
 
@@ -335,14 +344,19 @@ def _resolve_leaf_conditions(
     return [_validate_condition_scalar(leaf) for leaf in cond_leaves]
 
 
-def _validate_forward_leaf_pair(lx: np.ndarray, lref: np.ndarray) -> np.ndarray:
-    """Validate one ``(result, reference)`` leaf pair and return ``lref`` cast to ``float64``."""
-    if not jnp.issubdtype(lx.dtype, jnp.floating):
-        raise TypeError(f"an accuracy ratio needs floating-point leaves, got {lx.dtype}")
+def _check_leaf_shape(lx: np.ndarray, lref: np.ndarray) -> None:
+    """Verify one ``(result, reference)`` leaf pair shares an identical non-empty array shape."""
     if lx.shape != lref.shape:
         raise ValueError(f"result and reference differ in shape: {lx.shape} and {lref.shape}")
     if lref.size == 0:
         raise ValueError("an accuracy ratio needs non-empty array leaves, got a zero-size leaf")
+
+
+def _validate_forward_leaf_pair(lx: np.ndarray, lref: np.ndarray) -> np.ndarray:
+    """Validate one ``(result, reference)`` leaf pair and return ``lref`` cast to ``float64``."""
+    if not jnp.issubdtype(lx.dtype, jnp.floating):
+        raise TypeError(f"an accuracy ratio needs floating-point leaves, got {lx.dtype}")
+    _check_leaf_shape(lx, lref)
     lref_64 = lref.astype(np.float64)
     if not np.all(np.isfinite(lref_64)):
         raise ValueError("the forward error requires a finite reference")
@@ -427,7 +441,10 @@ def forward_error_ratio(  # noqa: DOC503  # TypeError raised by _validate_forwar
     Returns:
         The maximum per-leaf ratio (``nan`` if any leaf of ``x`` contains non-finite values, or
         ``inf`` if a finite error ratio overflows ``float64``). A result at the dtype's limit for
-        the problem gives a value of order one.
+        the problem gives a value of order one. In narrow formats, comparing this ratio against
+        :data:`THRESHOLD` accepts up to ``0.117 * κ`` relative error in ``bfloat16`` and
+        ``0.0146 * κ`` in ``float16``; use :func:`assert_ulp_against_reference` (``max_ulp=0`` on
+        exact inputs) or :func:`assert_error_against_baseline` to catch smaller defects.
 
     Raises:
         ValueError: If any ``condition`` is not finite or ``< 1``, pytree container structures or
@@ -719,6 +736,11 @@ def assert_forward_error(
 ) -> None:
     """Assert :func:`forward_error_ratio` is below ``threshold``.
 
+    In narrow formats, :data:`THRESHOLD` (``30``) permits up to ``0.117 * κ`` relative error in
+    ``bfloat16`` and ``0.0146 * κ`` in ``float16``. Prefer :func:`assert_ulp_against_reference`
+    with ``max_ulp=0`` on exact representable inputs, or :func:`assert_error_against_baseline`
+    when no exact input is available.
+
     Args:
         x: The computed result.
         x_ref: The exact or higher-precision solution.
@@ -739,7 +761,131 @@ def assert_forward_error(
         raise AssertionError(_refusal("forward error", what, ratio, threshold, unit_text, extra))
 
 
-def assert_ulp_against_reference(x: PyTree, reference: PyTree, *, max_ulp: int, what: str) -> None:
+def _validate_baseline_factor(factor: object) -> float:
+    """Validate the required positive finite baseline error multiplier."""
+    if isinstance(factor, bool) or not isinstance(factor, int | float | np.number):
+        raise TypeError(f"factor must be a positive finite real number, got {type(factor)}")
+    val = float(factor)
+    if not math.isfinite(val) or not val > 0.0:
+        raise ValueError(f"factor must be finite and positive, got {val}")
+    return val
+
+
+def _check_baseline_leaf(
+    idx: int,
+    lx: np.ndarray,
+    lb: np.ndarray,
+    lref_64: np.ndarray,
+    mult: float,
+    what: str,
+) -> None:
+    """Validate one ``(result, baseline, reference)`` leaf triple against the baseline bound."""
+    if lx.dtype != lb.dtype:
+        raise TypeError(f"baseline leaf {idx} must match result dtype {lx.dtype}, got {lb.dtype}")
+    if not np.all(np.isfinite(lx)):
+        raise AssertionError(f"{what}: result leaf {idx} contains non-finite values")
+    if not np.all(np.isfinite(lb)):
+        raise AssertionError(f"{what}: baseline leaf {idx} contains non-finite values")
+    rx = _leaf_forward_ratio(lx, lref_64, 1.0)
+    rb = _leaf_forward_ratio(lb, lref_64, 1.0)
+    limit = mult * max(rb, 1.0)
+    if not rx <= limit:
+        unit_text = f"{unit_roundoff(lx.dtype):.3g}"
+        raise AssertionError(
+            f"{what}: leaf {idx} forward error ratio {rx:.3g} exceeds "
+            f"{mult:g} * max(baseline {rb:.3g}, 1) = {limit:.3g} (u = {unit_text})."
+        )
+
+
+def assert_error_against_baseline(  # noqa: DOC503  # TypeError raised by validators
+    x: PyTree,
+    baseline: PyTree,
+    reference: PyTree,
+    *,
+    factor: float,
+    what: str,
+) -> None:
+    """Assert each leaf's error against ``reference`` stays within ``factor`` of ``baseline``'s.
+
+    Checks per leaf in :func:`forward_error_ratio` units (``condition=1.0``, i.e. multiples of
+    that leaf's unit roundoff ``u``):
+
+    ``forward_error_ratio(x_l, ref_l, condition=1.0) <= factor * max(base_ratio_l, 1.0)``
+    where ``base_ratio_l = forward_error_ratio(baseline_l, ref_l, condition=1.0)``.
+
+    This adapts PyTorch's ``_check_equal`` (``max(1e-5, fudge * reference_error)``) to
+    scale-invariant roundoff units by replacing the fixed ``1e-5`` floor with ``1.0`` (one
+    rounding unit ``u``), so a baseline that happens to round exactly does not demand an exact
+    result. ``factor`` is required with no default because published test suites choose different
+    un-derived factors (FlashAttention uses ``2``; PyTorch Dynamo's ``same`` uses ``3`` for
+    ``float16`` and ``bfloat16``).
+
+    Supply ``baseline`` from an independent formula evaluated in the same working dtype as ``x``,
+    never from the implementation under test. A baseline that carries the same defect makes the
+    check pass (for example, summing ``1024`` copies of ``0.3`` in a ``bfloat16`` carry stops at
+    ``128`` instead of about ``308``, and that result is accepted when the baseline was accumulated
+    the same way). Prefer exact representable inputs with :func:`assert_ulp_against_reference`
+    (``max_ulp=0``) when available; random inputs can hide an accumulation defect even under a
+    baseline check, so choose inputs built to expose it.
+
+    Args:
+        x: Computed result, a pytree of floating-point arrays.
+        baseline: Independent same-precision baseline with the same pytree structure, shapes, and
+            per-leaf dtypes as ``x``.
+        reference: Exact or higher-precision reference with the same pytree structure and shapes.
+        factor: Required positive finite multiplier on ``max(baseline_ratio, 1.0)``.
+        what: Name of the checked result, for the message.
+
+    Raises:
+        TypeError: If ``factor`` is not numeric, any leaf is not floating-point, or a leaf of
+            ``x`` and ``baseline`` differ in dtype.
+        ValueError: If ``factor`` is non-finite or non-positive, pytree structures or leaf shapes
+            differ, any leaf is empty, or ``reference`` is non-finite or all zero.
+        AssertionError: If any leaf of ``x`` or ``baseline`` is non-finite or exceeds the baseline
+            bound.
+    """
+    mult = _validate_baseline_factor(factor)
+    x_leaves, x_treedef = jax.tree.flatten(x)
+    base_leaves, base_treedef = jax.tree.flatten(baseline)
+    ref_leaves, ref_treedef = jax.tree.flatten(reference)
+    if not x_leaves or not base_leaves or not ref_leaves:
+        raise ValueError("an accuracy ratio needs at least one array, got an empty pytree")
+    if x_treedef != ref_treedef or base_treedef != ref_treedef:
+        raise ValueError(
+            f"result, baseline, and reference differ in pytree structure: "
+            f"{x_treedef}, {base_treedef}, and {ref_treedef}"
+        )
+    host_x, ref_64_leaves = _validate_forward_leaves(x_leaves, ref_leaves)
+    host_base, _ = _validate_forward_leaves(base_leaves, ref_leaves)
+    for idx, (lx, lb, lref_64) in enumerate(zip(host_x, host_base, ref_64_leaves, strict=True)):
+        _check_baseline_leaf(idx, lx, lb, lref_64, mult, what)
+
+
+def _validate_ulp_leaves(
+    x: PyTree,
+    reference: PyTree,
+    what: str,
+) -> tuple[object, list[np.ndarray], list[np.ndarray]]:
+    """Validate structure, non-empty leaves, shapes, and NaN absence for ULP comparisons."""
+    x_treedef = jax.tree.structure(x)
+    ref_treedef = jax.tree.structure(reference)
+    if x_treedef != ref_treedef:
+        raise ValueError(
+            f"result and reference differ in pytree structure: {x_treedef} and {ref_treedef}"
+        )
+    host_x, host_ref = _host_leaves(x), _host_leaves(reference)
+    for lx, lref in zip(host_x, host_ref, strict=True):
+        _check_leaf_shape(lx, lref)
+    if any(bool(np.any(np.isnan(leaf))) for leaf in host_ref):
+        raise ValueError("the ULP comparison requires a non-NaN reference")
+    if any(bool(np.any(np.isnan(leaf))) for leaf in host_x):
+        raise AssertionError(f"{what}: result contains NaN values")
+    return x_treedef, host_x, host_ref
+
+
+def assert_ulp_against_reference(  # noqa: DOC503  # ValueError raised by _validate_ulp_leaves
+    x: PyTree, reference: PyTree, *, max_ulp: int, what: str
+) -> None:
     """Assert ``x`` is within ``max_ulp`` units in its last place of a wider ``reference``.
 
     The reference is rounded once to each leaf's dtype, an error of at most half a unit, before
@@ -755,19 +901,24 @@ def assert_ulp_against_reference(x: PyTree, reference: PyTree, *, max_ulp: int, 
         what: Name of the checked result, for the message.
 
     Raises:
-        ValueError: If ``reference`` contains ``NaN`` values.
+        ValueError: If either pytree is empty, pytree structures or per-leaf shapes differ, any
+            leaf is zero-size, or ``reference`` contains ``NaN`` values.
         AssertionError: If ``x`` contains ``NaN`` values or any element is farther than
             ``max_ulp`` (including non-matching infinities).
     """
-    if np.any(np.isnan(_flat(reference))):
-        raise ValueError("the ULP comparison requires a non-NaN reference")
-    if np.any(np.isnan(_flat(x))):
-        raise AssertionError(f"{what}: result contains NaN values")
+    x_treedef, host_x, host_ref = _validate_ulp_leaves(x, reference, what)
+    # Pass at least 1-D arrays to chex: chex views widened bfloat16 leaves as int16, which NumPy
+    # refuses on 0-D scalars (google-deepmind/chex#475).
+    x_1d = jax.tree.unflatten(x_treedef, [np.atleast_1d(lx) for lx in host_x])
     with np.errstate(over="ignore"):
-        rounded = jax.tree.map(
-            lambda leaf, ref: np.asarray(ref, dtype=np.asarray(leaf).dtype), x, reference
+        rounded_1d = jax.tree.unflatten(
+            x_treedef,
+            [
+                np.atleast_1d(np.asarray(lref, dtype=lx.dtype))
+                for lx, lref in zip(host_x, host_ref, strict=True)
+            ],
         )
     try:
-        chex.assert_trees_all_close_ulp(x, rounded, maxulp=max_ulp)
+        chex.assert_trees_all_close_ulp(x_1d, rounded_1d, maxulp=max_ulp)
     except AssertionError as error:
         raise AssertionError(f"{what}: {error}") from error
