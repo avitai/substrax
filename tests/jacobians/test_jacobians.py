@@ -10,7 +10,7 @@ of blocks or columns the build maps over.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from typing import Any, cast
+from typing import Any, cast, Literal
 
 import jax
 import jax.core
@@ -359,3 +359,35 @@ def test_chunked_materialize_holds_one_chunk_of_columns() -> None:
     assert _largest_intermediate(dense, theta) > bound  # the control fails it
     assert _largest_intermediate(chunked, theta) <= bound
     assert _largest_intermediate(jax.grad(lambda t: jnp.sum(chunked(t) ** 2)), theta) <= bound
+
+
+@pytest.mark.parametrize(
+    ("low_dtype", "n_blocks"),
+    [
+        (jnp.bfloat16, 2048),
+        (jnp.float16, 16384),
+    ],
+)
+@pytest.mark.parametrize("mode", ["forward", "reverse"])
+def test_chunked_block_jacobian_accumulates_narrow_param_grad_in_float32(
+    low_dtype: Any, n_blocks: int, mode: Literal["forward", "reverse"]
+) -> None:
+    """Chunked block_jacobian passes params through shared= so narrow gradients do not stagnate."""
+    params = jnp.ones(4, dtype=low_dtype)
+    blocks = jnp.ones((n_blocks, 4), dtype=low_dtype)
+    half = jnp.asarray(0.5, dtype=low_dtype)
+
+    def _residual(p: jax.Array, b: jax.Array) -> jax.Array:
+        return half * (p * p) * b
+
+    def _loss(p: jax.Array, *, batch_size: int | None) -> jax.Array:
+        jac = block_jacobian(_residual, p, blocks, mode=mode, batch_size=batch_size)
+        return jnp.sum(jac.astype(jnp.float32))
+
+    expected = np.full(4, float(n_blocks), dtype=np.float32)
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        grad_chunked = jax.jit(jax.grad(lambda p: _loss(p, batch_size=4)))(params)
+        grad_unchunked = jax.jit(jax.grad(lambda p: _loss(p, batch_size=None)))(params)
+    assert grad_chunked.dtype == low_dtype
+    np.testing.assert_array_equal(np.asarray(grad_unchunked, dtype=np.float32), expected)
+    np.testing.assert_array_equal(np.asarray(grad_chunked, dtype=np.float32), expected)

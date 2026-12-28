@@ -26,7 +26,10 @@ def materialize_linear_map(  # noqa: DOC503  # TypeError raised via validate_pos
     ``linear_fn`` is a linearized residual, every intermediate of that one call is ``size``
     times the intermediate of a single application; ``batch_size`` caps the factor at
     ``batch_size``. The basis vectors are built per chunk, so the identity matrix is never
-    formed.
+    formed. Because ``materialize_linear_map`` cannot inspect arrays closed over by
+    ``linear_fn``, any narrow floating-point array (``bfloat16`` or ``float16``) closed over by
+    ``linear_fn`` still accumulates reverse-mode scan cotangents in its own dtype when
+    ``batch_size`` is set.
 
     Args:
         linear_fn: Linear map from a vector of length ``size`` to a one-dimensional vector.
