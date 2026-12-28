@@ -405,7 +405,11 @@ def scaled_norm_pair(
     by keeping the radix-2 scale factor separate from the norm of ``x / divisor``. Both parts stay
     finite even when the product ``divisor * scaled == scaled_norm(x)`` would overflow the floating
     maximum, allowing callers to form norm ratios (combining exponents via :func:`frexp` and
-    :func:`jax.numpy.ldexp`) or unit directions without premature overflow.
+    :func:`jax.numpy.ldexp`) or unit directions without premature overflow. Note that in JAX
+    ``0.12.1``, :func:`jax.numpy.ldexp` flushes subnormal inputs and underflowing outputs to signed
+    zero, so a composed ratio strictly below ``finfo(dtype).tiny`` (about ``1.18e-38`` in
+    ``float32``) returns ``0.0`` (absolute error at most ``finfo(dtype).tiny``, relative error
+    ``1``).
 
     ``divisor`` is wrapped in :func:`jax.lax.stop_gradient` and maps zero or non-finite inputs to
     ``1.0``. ``scaled`` is ``0.0`` with exact ``0.0`` first and second derivatives at the zero
