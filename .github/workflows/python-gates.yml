@@ -70,6 +70,10 @@ on:
         description: Run only the dependency audit, for a caller's daily schedule.
         type: boolean
         default: false
+      only-build:
+        description: Run only the build and wheel verification job, for release or canary callers.
+        type: boolean
+        default: false
       uv-version:
         description: The uv every job installs, one version across the stack.
         type: string
@@ -133,7 +137,7 @@ jobs:
     # Never stood down at the job level for an already-tested tree: a merge must ensure main holds
     # a warm pre-commit cache. When already-tested is 'true', probe the cache first and skip the
     # sync, pyright, and pre-commit steps whenever main's pre-commit cache is already warm.
-    if: ${{ !inputs.only-security }}
+    if: ${{ !inputs.only-security && !inputs.only-build }}
     runs-on: ubuntu-latest
     env:
       # A caller's tracked .python-version is the interpreter request of every uv project
@@ -207,7 +211,7 @@ jobs:
 
   test:
     name: Test (Python ${{ matrix.python-version }}, ${{ inputs.os }}, shard ${{ matrix.group }})
-    if: ${{ !inputs.only-security && inputs.already-tested != 'true' }}
+    if: ${{ !inputs.only-security && !inputs.only-build && inputs.already-tested != 'true' }}
     runs-on: ${{ inputs.os }}
     strategy:
       fail-fast: false
@@ -366,7 +370,7 @@ jobs:
   # with the whole collection for the run's seed. A caller that runs the suite whole has none.
   shards:
     name: Test shards partition the suite
-    if: ${{ !inputs.only-security && inputs.already-tested != 'true' && fromJSON(inputs.test-shards)[1] != null }}
+    if: ${{ !inputs.only-security && !inputs.only-build && inputs.already-tested != 'true' && fromJSON(inputs.test-shards)[1] != null }}
     runs-on: ubuntu-latest
     env:
       # UV_PYTHON holds the first listed version through every uv command, as in the lint job.
@@ -438,7 +442,7 @@ jobs:
   coverage:
     name: Coverage (Python ${{ matrix.python-version }})
     needs: test
-    if: ${{ !inputs.only-security && inputs.already-tested != 'true' && fromJSON(inputs.test-shards)[1] != null }}
+    if: ${{ !inputs.only-security && !inputs.only-build && inputs.already-tested != 'true' && fromJSON(inputs.test-shards)[1] != null }}
     runs-on: ${{ inputs.slim-os }}
     strategy:
       fail-fast: false
@@ -485,7 +489,7 @@ jobs:
 
   security:
     name: Security
-    if: ${{ inputs.already-tested != 'true' }}
+    if: ${{ !inputs.only-build && inputs.already-tested != 'true' }}
     runs-on: ${{ inputs.slim-os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -560,17 +564,30 @@ jobs:
             VIRTUAL_ENV="$RUNNER_TEMP/clean" uv pip install dist/*.whl
           fi
 
+      # Unlocked fresh install against current PyPI (bypassing [tool.uv] exclude-newer via
+      # --no-config and passing no lock constraints) for releases, schedules, manual dispatches,
+      # and only-build runs, never ordinary pull requests.
+      - name: Install the wheel unlocked from PyPI
+        if: ${{ inputs.only-build || github.event_name == 'release' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        env:
+          PYTHON: ${{ matrix.python-version }}
+        run: |
+          uv venv --no-config --python "$PYTHON" "$RUNNER_TEMP/fresh"
+          VIRTUAL_ENV="$RUNNER_TEMP/fresh" uv pip install --no-config --refresh dist/*.whl
+
       # Isolated (-I), so the repository's root, where a flat-layout package sits, is not on the
       # path and the wheel is what imports. The distribution is named in pyproject.toml, which may
-      # differ from the import name.
+      # differ from the import name. Checks both clean and (when installed above) fresh.
       - name: Import the wheel and check its version
         env:
           PACKAGE: ${{ inputs.package }}
           MODULES: ${{ inputs.import-modules }}
         run: |
-          # MODULES is a list of module names, split on purpose.
-          # shellcheck disable=SC2086
-          "$RUNNER_TEMP/clean/bin/python" -I - "$PACKAGE" $MODULES <<'PY'
+          for environment in "$RUNNER_TEMP"/clean "$RUNNER_TEMP"/fresh; do
+            [ -d "$environment" ] || continue
+            # MODULES is a list of module names, split on purpose.
+            # shellcheck disable=SC2086
+            "$environment/bin/python" -I - "$PACKAGE" $MODULES <<'PY'
           import importlib
           import importlib.metadata
           import sys
@@ -586,6 +603,7 @@ jobs:
           if declared is not None and declared != installed:
               sys.exit(f"{package}.__version__ is {declared}, but {distribution} {installed} is installed")
           PY
+          done
 
       # publish.yml releases these, the distributions every check above passed.
       - name: Upload the distributions
@@ -598,7 +616,7 @@ jobs:
 
   docs:
     name: Docs
-    if: ${{ !inputs.only-security && inputs.already-tested != 'true' && inputs.has-docs }}
+    if: ${{ !inputs.only-security && !inputs.only-build && inputs.already-tested != 'true' && inputs.has-docs }}
     runs-on: ${{ inputs.slim-os }}
     env:
       # UV_PYTHON holds the first listed version through every uv command, as in the lint job.

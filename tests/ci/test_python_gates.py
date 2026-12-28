@@ -37,6 +37,7 @@ INPUTS = {
     "slim-os",
     "already-tested",
     "only-security",
+    "only-build",
     "uv-version",
     "bandit-version",
     "coverage-version",
@@ -1410,3 +1411,161 @@ def test_build_installs_wheel_with_locked_constraints_by_default_and_allows_unpi
     assert default_calls[-1].endswith(" dist/demo-0.1.0-py3-none-any.whl")
     assert not any("uv export" in call for call in unpinned_calls), unpinned_calls
     assert unpinned_calls[-1] == "uv pip install dist/demo-0.1.0-py3-none-any.whl"
+
+
+@pytest.mark.parametrize("job", ["lint", "test", "shards", "coverage", "security", "docs"])
+def test_only_build_runs_the_build_job_alone(job: str) -> None:
+    """``only-build: true`` skips every non-build job so release/canary callers run build alone."""
+    declared = _workflow()["on"]["workflow_call"]["inputs"]["only-build"]
+    assert declared["type"] == "boolean"
+    assert declared["default"] == "false"
+    assert "!inputs.only-build" in _jobs()[job]["if"]
+    assert "only-build" not in _jobs()["build"].get("if", "")
+
+
+def _install_fake_wheel(
+    env_dir: Path,
+    *,
+    declared: str | None,
+    installed: str = "1.0",
+) -> None:
+    """Create a minimal venv at ``env_dir`` with ``fakepkg`` installed as ``fake-dist``."""
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(env_dir)
+    purelib = Path(
+        subprocess.run(  # noqa: S603  # nosec B603 - the venv's python with fixed arguments
+            [
+                env_dir / "bin" / "python",
+                "-c",
+                "import sysconfig; print(sysconfig.get_path('purelib'))",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    )
+    (purelib / "fakepkg").mkdir()
+    (purelib / "fakepkg" / "__init__.py").write_text(
+        "" if declared is None else f'__version__ = "{declared}"\n', encoding="utf-8"
+    )
+    metadata = purelib / f"fake_dist-{installed}.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: fake-dist\nVersion: {installed}\n", encoding="utf-8"
+    )
+
+
+def test_build_runs_unlocked_fresh_install_with_no_config_on_release_and_schedule(
+    tmp_path: Path,
+) -> None:
+    """Build runs an unlocked fresh wheel install (``--no-config``, no ``-c``) on releases,
+    schedules, manual dispatches, and ``only-build`` runs (never ordinary pull requests), and
+    checks both ``clean`` and ``fresh`` through the single shared import step."""
+    steps = _steps("build")
+    unlocked = next(
+        (step for step in steps if "--no-config" in str(step.get("run", ""))),
+        None,
+    )
+    assert unlocked is not None, "build has no unlocked --no-config wheel install step"
+    import_steps = [step for step in steps if "importlib.metadata" in str(step.get("run", ""))]
+    assert len(import_steps) == 1, "import and version check must not be duplicated in build"
+    upload_idx = next(
+        i
+        for i, step in enumerate(steps)
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    )
+    assert (
+        steps.index(_wheel_install_step())
+        < steps.index(unlocked)
+        < steps.index(_import_check())
+        < upload_idx
+    )
+
+    cond = str(unlocked.get("if", ""))
+    assert "inputs.only-build" in cond
+    assert "github.event_name == 'release'" in cond
+    assert "github.event_name == 'schedule'" in cond
+    assert "github.event_name == 'workflow_dispatch'" in cond
+    assert "pull_request" not in cond
+    assert "GH_TOKEN" not in _env(unlocked)
+
+    run_script = str(unlocked["run"])
+    assert "--no-config" in run_script
+    assert "--refresh" in run_script
+    assert " -c " not in run_script
+    assert "uv export" not in run_script
+
+    # Shim uv on the unlocked install step to confirm no constraints file is passed.
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    record = tmp_path / "calls"
+    (shim / "uv").write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "uv $*" >> "$RECORD"\n',
+        encoding="utf-8",
+    )
+    (shim / "uv").chmod(0o755)
+    runner_temp = tmp_path / "runner_temp"
+    runner_temp.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "fake-dist"\n', encoding="utf-8")
+    (project / "dist").mkdir()
+    (project / "dist" / "fake_dist-1.0-py3-none-any.whl").write_text("", encoding="utf-8")
+    bash = [shutil.which("bash") or "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"]
+    install_res = subprocess.run(  # noqa: S603  # nosec B603 - workflow step on fixture
+        [*bash, run_script],
+        cwd=project,
+        env={
+            "PATH": os.pathsep.join([str(shim), os.environ.get("PATH", "")]),
+            "RECORD": str(record),
+            "RUNNER_TEMP": str(runner_temp),
+            "PYTHON": "3.12",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert install_res.returncode == 0, install_res.stderr
+    calls = record.read_text(encoding="utf-8").splitlines()
+    assert any(
+        call.startswith("uv pip install ") and "--no-config" in call and " -c " not in call
+        for call in calls
+    ), calls
+
+    # Shared import step: passes when both clean and fresh hold valid installs, and fails when
+    # fresh is broken even though clean is healthy.
+    both_runner = tmp_path / "both_ok"
+    _install_fake_wheel(both_runner / "clean", declared="1.0")
+    _install_fake_wheel(both_runner / "fresh", declared="1.0")
+    passing = subprocess.run(  # noqa: S603  # nosec B603 - workflow step on fixture
+        [*bash, str(_import_check()["run"])],
+        cwd=project,
+        env={
+            **os.environ,
+            "RUNNER_TEMP": str(both_runner),
+            "PACKAGE": "fakepkg",
+            "MODULES": "fakepkg",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert passing.returncode == 0, passing.stderr
+
+    broken_fresh = tmp_path / "broken_fresh"
+    _install_fake_wheel(broken_fresh / "clean", declared="1.0")
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(broken_fresh / "fresh")
+    failing = subprocess.run(  # noqa: S603  # nosec B603 - workflow step on fixture
+        [*bash, str(_import_check()["run"])],
+        cwd=project,
+        env={
+            **os.environ,
+            "RUNNER_TEMP": str(broken_fresh),
+            "PACKAGE": "fakepkg",
+            "MODULES": "fakepkg",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert failing.returncode != 0
+    assert "fakepkg" in failing.stderr

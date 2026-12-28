@@ -84,6 +84,7 @@ def test_the_gates_are_called_with_the_merge_gate_and_the_audit_switch() -> None
 
     assert gates["uses"] == GATES
     assert gates["with"]["package"] == "substrax"
+    assert "flax.nnx" in gates["with"]["import-modules"].split()
     assert gates["with"]["already-tested"] == GATE_SKIP
     assert gates["with"]["only-security"] == "${{ github.event_name == 'schedule' }}"
     assert "if" not in gates, "the called jobs decide what stands down"
@@ -256,9 +257,12 @@ def test_upstream_compat_is_scheduled_only_and_bypasses_cooldown() -> None:
 
     jobs = doc["jobs"]
     assert {"fresh-pypi-install", "latest-jax-stack"} <= set(jobs)
-    for job_id in ("fresh-pypi-install", "latest-jax-stack"):
-        runs = "\n".join(str(step.get("run", "")) for step in jobs[job_id]["steps"])
-        assert "--exclude-newer false" in runs, job_id
+    fresh = jobs["fresh-pypi-install"]
+    assert fresh["uses"] == GATES
+    assert fresh["with"]["only-build"] == "true"
+    assert "flax.nnx" in fresh["with"]["import-modules"]
+    latest_runs = "\n".join(str(step.get("run", "")) for step in jobs["latest-jax-stack"]["steps"])
+    assert "--exclude-newer false" in latest_runs
     checkout = jobs["latest-jax-stack"]["steps"][0]
     assert (checkout.get("with") or {}).get("fetch-depth") == "0"
 

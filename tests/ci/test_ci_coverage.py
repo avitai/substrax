@@ -18,9 +18,11 @@ CAP_OVERRIDES = ("--no-cov", "-o addopts", "--override-ini")
 # The test job in python-gates.yml stands down only for a tree its pull request already proved,
 # or on the daily audit, which runs nothing but the dependency audit. The coverage job adds the
 # multi-shard guard because unsharded runs enforce the same floor inline at the end of `test`.
-GATE_CONDITION = "${{ !inputs.only-security && inputs.already-tested != 'true' }}"
+GATE_CONDITION = (
+    "${{ !inputs.only-security && !inputs.only-build && inputs.already-tested != 'true' }}"
+)
 SHARDED_COVERAGE_CONDITION = (
-    "${{ !inputs.only-security && inputs.already-tested != 'true'"
+    "${{ !inputs.only-security && !inputs.only-build && inputs.already-tested != 'true'"
     " && fromJSON(inputs.test-shards)[1] != null }}"
 )
 

@@ -13,39 +13,12 @@ concurrency:
 
 jobs:
   fresh-pypi-install:
-    name: Fresh PyPI wheel install (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.12", "3.13"]
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
-        with:
-          version: "0.13.4"
-          enable-cache: true
-          prune-cache: true
-
-      - name: Build wheel
-        env:
-          PYTHON: ${{ matrix.python-version }}
-        run: |
-          uv python install "$PYTHON"
-          uv build --wheel --python "$PYTHON"
-
-      - name: Install wheel unpinned from PyPI and import substrax
-        env:
-          PYTHON: ${{ matrix.python-version }}
-        run: |
-          uv venv --python "$PYTHON" "$RUNNER_TEMP/fresh"
-          # Explicitly bypass [tool.uv] exclude-newer so this canary measures what an
-          # external user installing from PyPI today receives.
-          VIRTUAL_ENV="$RUNNER_TEMP/fresh" uv pip install --refresh --exclude-newer false dist/*.whl
-          "$RUNNER_TEMP/fresh/bin/python" -I -c "import substrax, substrax.math, substrax.solver, substrax.devices, substrax.mesh, substrax.spmd, substrax.checkpoint, substrax.callbacks, substrax.tracking"
+    name: Fresh PyPI wheel install
+    uses: ./.github/workflows/python-gates.yml
+    with:
+      package: substrax
+      import-modules: substrax substrax.math substrax.solver substrax.devices substrax.mesh substrax.spmd substrax.checkpoint substrax.callbacks substrax.tracking flax.nnx
+      only-build: true
 
   latest-jax-stack:
     name: Latest jax, flax, optax and orbax-checkpoint (Python 3.12)
