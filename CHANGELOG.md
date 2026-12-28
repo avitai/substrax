@@ -9,6 +9,13 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `.github/workflows/python-gates.yml`: extended the `build` job with an unlocked fresh-wheel
+  install (`--no-config --refresh`, no constraints file) running on `release`, `schedule`,
+  `workflow_dispatch`, and `only-build: true` runs (never ordinary pull requests), checked by the
+  existing isolated import step for both `clean` and `fresh` environments, added `only-build` so
+  release and canary workflows can invoke the build gate alone, added `flax.nnx` to
+  `import-modules`, and replaced the duplicate `fresh-pypi-install` job in
+  `.github/workflows/upstream-compat.yml` with a call to `python-gates.yml` (#189).
 - `substrax.math`: added `scaled_norm_ratio(x, y, *, axis=None, keepdims=False)` composing
   `scaled_norm_pair`, `safe_divide(..., fill_value=jnp.nan)`, `frexp`, and `jax.numpy.ldexp` in
   `working_float_dtype` with an analytic `custom_jvp` so Euclidean norm ratios and their
