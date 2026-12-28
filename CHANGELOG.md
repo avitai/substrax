@@ -7,6 +7,15 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.math`: added `scaled_norm_pair(x, *, axis=None, keepdims=False)` returning the LAPACK
+  `xLASSQ`-style `(divisor, scaled)` pair (exact power-of-two `stop_gradient` divisor and
+  rescaled Euclidean norm with zero value and zero gradient at the zero vector), and implemented
+  `scaled_norm` as `divisor * scaled` without duplicating scaling logic so callers forming norm
+  ratios or unit directions keep both factors finite even when individual norms exceed `finfo.max`
+  (#190).
+
 ## [0.1.55] - 2026-12-26
 
 ### Added

@@ -4,13 +4,13 @@ Provides singularity-safe, ``NaN``-preserving, second-order-differentiable eleme
 that compose cleanly under ``jax.jit``, ``jax.vmap``, forward- and reverse-mode autodiff, and
 Flax NNX tree mode without adding external runtime dependencies beyond JAX.
 
-The rescaled norm family (``pow2_divisor``, ``scaled_norm``, ``safe_hypot``, ``safe_asinh``)
-implements exact radix-2 exponent scaling (Blue 1978, *ACM Trans. Math. Softw.* 4(1), 15-23;
-Higham 2002, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., §27.4) in unsigned
-integer bit space. The custom-JVP angular inverse primitives (``safe_arccos``, ``safe_arcsin``,
-``safe_atan2``) combine exact-primal degenerate-branch predicates with difference-of-squares
-endpoint factorization and power-of-two rescaling for overflow-free float32/float64
-differentiation.
+The rescaled norm family (``pow2_divisor``, ``scaled_norm_pair``, ``scaled_norm``, ``safe_hypot``,
+``safe_asinh``) implements exact radix-2 exponent scaling (Anderson 2017, *ACM Trans. Math. Softw.*
+44(1), doi:10.1145/3061665; Blue 1978, *ACM Trans. Math. Softw.* 4(1), 15-23; Higham 2002,
+*Accuracy and Stability of Numerical Algorithms*, 2nd ed., §27.4) in unsigned integer bit space.
+The custom-JVP angular inverse primitives (``safe_arccos``, ``safe_arcsin``, ``safe_atan2``)
+combine exact-primal degenerate-branch predicates with difference-of-squares endpoint factorization
+and power-of-two rescaling for overflow-free float32/float64 differentiation.
 """
 
 from substrax.math.dtypes import (
@@ -36,6 +36,7 @@ from substrax.math.safe import (
     safe_root,
     safe_sqrt,
     scaled_norm,
+    scaled_norm_pair,
 )
 from substrax.math.spd import matrix_inv_sqrtm, matrix_log_spd, matrix_sqrtm
 
@@ -63,5 +64,6 @@ __all__ = [
     "safe_sqrt",
     "sanitize_masked_nonfinite",
     "scaled_norm",
+    "scaled_norm_pair",
     "working_float_dtype",
 ]

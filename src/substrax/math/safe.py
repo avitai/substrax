@@ -240,13 +240,13 @@ def pow2_divisor(x: ArrayLike) -> jax.Array:  # noqa: DOC502
 
 
 @functools.partial(jax.jit, inline=True, static_argnames=("axis", "keepdims"))
-def _scaled_norm_impl(
+def _scaled_norm_pair_impl(
     x: jax.Array,
     *,
     axis: int | tuple[int, ...] | None = None,
     keepdims: bool = False,
-) -> jax.Array:
-    """Compiled rescaled Euclidean norm body with zero gradient at the zero vector."""
+) -> tuple[jax.Array, jax.Array]:
+    """Compiled rescaled Euclidean norm pair ``(divisor, scaled)`` with zero grad at 0."""
     values = _as_inexact(x)
     if jnp.issubdtype(values.dtype, jnp.complexfloating):
         re = jnp.real(values)
@@ -275,7 +275,20 @@ def _scaled_norm_impl(
         divisor_out = divisor.reshape(())
         is_zero = scale.reshape(()) == zero
     squares_safe = jnp.where(is_zero, jnp.ones_like(squares), squares)
-    return jnp.where(is_zero, jnp.zeros_like(squares), divisor_out * jnp.sqrt(squares_safe))
+    scaled = jnp.where(is_zero, jnp.zeros_like(squares), jnp.sqrt(squares_safe))
+    return divisor_out, scaled
+
+
+@functools.partial(jax.jit, inline=True, static_argnames=("axis", "keepdims"))
+def _scaled_norm_impl(
+    x: jax.Array,
+    *,
+    axis: int | tuple[int, ...] | None = None,
+    keepdims: bool = False,
+) -> jax.Array:
+    """Compiled rescaled Euclidean norm body with zero gradient at the zero vector."""
+    divisor, scaled = _scaled_norm_pair_impl(x, axis=axis, keepdims=keepdims)
+    return divisor * scaled
 
 
 @jax.custom_jvp
@@ -379,6 +392,39 @@ def frexp(x: ArrayLike) -> tuple[jax.Array, jax.Array]:  # noqa: DOC502
     return _frexp_impl(raw)
 
 
+def scaled_norm_pair(
+    x: ArrayLike,
+    *,
+    axis: int | Sequence[int] | None = None,
+    keepdims: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Return the exact power-of-two divisor and rescaled Euclidean norm ``(divisor, scaled)``.
+
+    Follows LAPACK ``xLASSQ`` (Anderson 2017, *Algorithm 978: Safe Scaling in the Level 1 BLAS*,
+    ACM TOMS 44(1), doi:10.1145/3061665; after Blue 1978, *ACM Trans. Math. Softw.* 4(1), 15-23)
+    by keeping the radix-2 scale factor separate from the norm of ``x / divisor``. Both parts stay
+    finite even when the product ``divisor * scaled == scaled_norm(x)`` would overflow the floating
+    maximum, allowing callers to form norm ratios (combining exponents via :func:`frexp` and
+    :func:`jax.numpy.ldexp`) or unit directions without premature overflow.
+
+    ``divisor`` is wrapped in :func:`jax.lax.stop_gradient` and maps zero or non-finite inputs to
+    ``1.0``. ``scaled`` is ``0.0`` with exact ``0.0`` first and second derivatives at the zero
+    vector and compiles to a single ``sqrt`` instruction in forward and backward passes.
+
+    Args:
+        x: Input array (real, complex, or integer).
+        axis: Axis or axes to reduce; ``None`` reduces all elements.
+        keepdims: If ``True``, retain reduced axes with length 1.
+
+    Returns:
+        Tuple ``(divisor, scaled)`` of real floating arrays such that
+        ``divisor * scaled == scaled_norm(x, axis=axis, keepdims=keepdims)``.
+    """
+    arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    axis_key = axis if axis is None or isinstance(axis, int) else tuple(axis)
+    return _scaled_norm_pair_impl(arr, axis=axis_key, keepdims=keepdims)
+
+
 def scaled_norm(
     x: ArrayLike,
     *,
@@ -387,9 +433,11 @@ def scaled_norm(
 ) -> jax.Array:
     """Overflow- and underflow-free Euclidean norm with zero gradient at the zero vector.
 
-    Rescales ``x`` by the exact power of two just below ``max(abs(x))`` before squaring so
-    norms at ``1e30`` or ``1e-30`` remain exact in ``float32`` without overflow or underflow,
-    with a single ``sqrt`` instruction and exact ``x / ||x||`` gradients.
+    Computes ``divisor * scaled`` from :func:`scaled_norm_pair`, rescaling ``x`` by the exact
+    power of two just below ``max(abs(x))`` before squaring so norms at ``1e30`` or ``1e-30``
+    remain exact in ``float32`` without intermediate overflow or underflow, with a single ``sqrt``
+    instruction and exact ``x / ||x||`` gradients. Callers combining two norms into a ratio when
+    either individual norm may exceed ``finfo.max`` should call :func:`scaled_norm_pair` directly.
 
     Args:
         x: Input array.
