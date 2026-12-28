@@ -25,9 +25,10 @@ from substrax.math import (
     safe_root,
     safe_sqrt,
     scaled_norm,
+    scaled_norm_pair,
 )
 from substrax.testing import by_package, counted_calls
-from substrax.testing.accuracy import assert_forward_error
+from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 from substrax.testing.compiles import expect_compiles
 
 
@@ -748,6 +749,7 @@ def test_jit_inline_helpers_dispatch_budgets_and_sequence_axis() -> None:
     safe_root(vec, order=3.0)
     safe_norm(vec, axis=-1)
     scaled_norm(vec, axis=-1)
+    scaled_norm_pair(vec, axis=-1)
     pow2_divisor(vec)
     frexp(vec)
 
@@ -762,6 +764,7 @@ def test_jit_inline_helpers_dispatch_budgets_and_sequence_axis() -> None:
         ("safe_root_general", lambda: safe_root(vec, order=3.0)),
         ("safe_norm", lambda: safe_norm(vec, axis=-1)),
         ("scaled_norm", lambda: scaled_norm(vec, axis=-1)),
+        ("scaled_norm_pair", lambda: scaled_norm_pair(vec, axis=-1)),
         ("pow2_divisor", lambda: pow2_divisor(vec)),
         ("frexp", lambda: frexp(vec)),
     ):
@@ -852,3 +855,224 @@ def test_jit_inline_helpers_special_values_and_bit_parity() -> None:
             _, eager_e = frexp(vals)
             _, jit_e = jax.jit(frexp)(vals)
             np.testing.assert_array_equal(np.asarray(eager_e), np.asarray(jit_e))
+
+
+def test_scaled_norm_pair_matches_float64_at_extreme_scales_and_reconstructs_scaled_norm() -> None:
+    """scaled_norm_pair stays finite at 1e-30, 1e30, and 0.9*max and multiplies to scaled_norm."""
+    fmax = float(np.finfo(np.float32).max)
+    weights = np.array([[0.9, 0.7, -0.5, 0.3, -0.8, 0.2, -0.6, 0.4]], dtype=np.float64)
+
+    for label, scale in (("tiny_1e-30", 1e-30), ("huge_1e30", 1e30), ("top_0.9max", fmax)):
+        x_np = (weights * scale).astype(np.float32)
+        x = jnp.asarray(x_np, dtype=jnp.float32)
+        div, scaled = scaled_norm_pair(x, axis=-1)
+
+        assert div.shape == (1,)
+        assert scaled.shape == (1,)
+        assert bool(jnp.all(jnp.isfinite(div)))
+        assert bool(jnp.all(jnp.isfinite(scaled)))
+
+        expected_div = _expected_pow2_divisor_from_numpy(np.max(np.abs(x_np), axis=-1))
+        np.testing.assert_array_equal(_bits(div), expected_div.view(np.uint32))
+
+        with jax.enable_x64(True):
+            x64 = jnp.asarray(x_np, dtype=jnp.float64)
+            d64 = jnp.asarray(expected_div, dtype=jnp.float64)
+
+            def _scaled_ref64(v: jax.Array, d: jax.Array = d64) -> jax.Array:
+                return jnp.linalg.norm(v / d[:, None], axis=-1)
+
+            ref_scaled = np.asarray(_scaled_ref64(x64), dtype=np.float64)
+            cond = float(mixed_condition_number(_scaled_ref64, x64))
+
+        assert_forward_error(
+            scaled,
+            ref_scaled,
+            condition=cond,
+            what=f"scaled_norm_pair scaled component at {label}",
+        )
+        # Product matches scaled_norm bit-for-bit, including +inf at 0.9*max.
+        np.testing.assert_array_equal(
+            _bits(div * scaled),
+            _bits(scaled_norm(x, axis=-1)),
+        )
+
+    # Uniform 0.9 * max vector of length 8 overflows scaled_norm to +inf while pair stays finite.
+    uniform_huge = jnp.full((1, 8), np.float32(0.9 * fmax), dtype=jnp.float32)
+    u_div, u_scaled = scaled_norm_pair(uniform_huge, axis=-1)
+    assert bool(jnp.all(jnp.isfinite(u_div)))
+    assert bool(jnp.all(jnp.isfinite(u_scaled)))
+    assert bool(jnp.isposinf(scaled_norm(uniform_huge, axis=-1)[0]))
+    np.testing.assert_array_equal(
+        _bits(u_div * u_scaled), _bits(scaled_norm(uniform_huge, axis=-1))
+    )
+
+    # Axis, keepdims, sequence axis, integer promotion, and complex inputs match scaled_norm.
+    mat = jnp.array([[3, 4], [0, 0]], dtype=jnp.int32)
+    m_div, m_scaled = scaled_norm_pair(mat, axis=-1, keepdims=True)
+    assert m_div.shape == (2, 1)
+    assert m_scaled.shape == (2, 1)
+    np.testing.assert_array_equal(
+        _bits(m_div * m_scaled), _bits(scaled_norm(mat, axis=-1, keepdims=True))
+    )
+
+    grid = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4)
+    d_list, s_list = scaled_norm_pair(grid, axis=[0, 1])
+    d_tup, s_tup = scaled_norm_pair(grid, axis=(0, 1))
+    np.testing.assert_array_equal(_bits(d_list), _bits(d_tup))
+    np.testing.assert_array_equal(_bits(s_list), _bits(s_tup))
+
+    z = jnp.array([[3.0 + 4.0j, 0.0 + 0.0j], [0.0 + 0.0j, 0.0 + 0.0j]], dtype=jnp.complex64)
+    z_div, z_scaled = scaled_norm_pair(z, axis=-1)
+    np.testing.assert_array_equal(_bits(z_div * z_scaled), _bits(scaled_norm(z, axis=-1)))
+
+    # Special values: zero, signed zero, inf, NaN.
+    for special in (
+        jnp.array([0.0, -0.0], dtype=jnp.float32),
+        jnp.array([jnp.inf, 1.0], dtype=jnp.float32),
+        jnp.array([-jnp.inf, 1.0], dtype=jnp.float32),
+    ):
+        sd, ss = scaled_norm_pair(special)
+        np.testing.assert_array_equal(_bits(sd * ss), _bits(scaled_norm(special)))
+    nd, ns = scaled_norm_pair(jnp.array([jnp.nan, 1.0], dtype=jnp.float32))
+    assert float(nd) == 1.0
+    assert bool(jnp.isnan(ns))
+
+
+def test_scaled_norm_pair_transforms_zero_vector_stop_gradient_and_hlo() -> None:
+    """scaled_norm_pair composes under jit, vmap, scan, grad, hessian, and nnx.jit."""
+    zero = jnp.zeros(4, dtype=jnp.float32)
+    vec = jnp.array([3.0, -4.0, 12.0, 0.0], dtype=jnp.float32)
+    batch = jnp.stack([vec, jnp.float32(0.5) * vec, zero], axis=0)
+
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        # Zero vector: divisor == 1, scaled == 0, finite zero first and second derivatives.
+        z_div, z_scaled = scaled_norm_pair(zero)
+        assert float(z_div) == 1.0
+        assert float(z_scaled) == 0.0
+        np.testing.assert_array_equal(
+            np.asarray(jax.grad(lambda v: scaled_norm_pair(v)[0])(zero)),
+            np.zeros(4, dtype=jnp.float32),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(jax.grad(lambda v: scaled_norm_pair(v)[1])(zero)),
+            np.zeros(4, dtype=jnp.float32),
+        )
+        assert not bool(jnp.any(jnp.isnan(jax.hessian(lambda v: scaled_norm_pair(v)[1])(zero))))
+
+        # Non-zero vector: divisor grad is identically 0 (stop_gradient); scaled grad matches f64.
+        np.testing.assert_array_equal(
+            np.asarray(jax.grad(lambda v: scaled_norm_pair(v)[0])(vec)),
+            np.zeros(4, dtype=jnp.float32),
+        )
+        g_scaled = jax.grad(lambda v: scaled_norm_pair(v)[1])(vec)
+        div_v, _ = scaled_norm_pair(vec)
+        with jax.enable_x64(True):
+            v64 = jnp.asarray(np.asarray(vec), dtype=jnp.float64)
+            d64 = jnp.asarray(np.asarray(div_v), dtype=jnp.float64)
+
+            def _grad_ref64(v: jax.Array) -> jax.Array:
+                return v / (d64 * jnp.linalg.norm(v))
+
+            expected_g = np.asarray(_grad_ref64(v64), dtype=np.float64)
+            g_cond = float(mixed_condition_number(_grad_ref64, v64))
+        assert_forward_error(g_scaled, expected_g, condition=g_cond, what="scaled_norm_pair grad")
+
+        # jit, vmap, scan, and nnx.jit(..., graph=False) match batched execution bit-for-bit.
+        d_batched, s_batched = scaled_norm_pair(batch, axis=-1)
+        d_jit, s_jit = jax.jit(lambda x: scaled_norm_pair(x, axis=-1))(batch)
+        d_vmap, s_vmap = jax.vmap(scaled_norm_pair)(batch)
+        np.testing.assert_array_equal(_bits(d_jit), _bits(d_batched))
+        np.testing.assert_array_equal(_bits(s_jit), _bits(s_batched))
+        np.testing.assert_array_equal(_bits(d_vmap), _bits(d_batched))
+        np.testing.assert_array_equal(_bits(s_vmap), _bits(s_batched))
+
+        def _scan_body(
+            carry: jax.Array, row: jax.Array
+        ) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+            d_row, s_row = scaled_norm_pair(row)
+            return carry + d_row * s_row, (d_row, s_row)
+
+        scan_total, (d_scan, s_scan) = jax.lax.scan(_scan_body, jnp.float32(0.0), batch)
+        np.testing.assert_array_equal(_bits(d_scan), _bits(d_batched))
+        np.testing.assert_array_equal(_bits(s_scan), _bits(s_batched))
+        assert float(scan_total) == 19.5
+
+        @nnx.jit(graph=False)
+        def _nnx_pair(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+            return scaled_norm_pair(x, axis=-1)
+
+        d_nnx, s_nnx = _nnx_pair(batch)
+        np.testing.assert_array_equal(_bits(d_nnx), _bits(d_batched))
+        np.testing.assert_array_equal(_bits(s_nnx), _bits(s_batched))
+
+    # Single-sqrt compiled HLO invariant for scaled_norm_pair (forward and backward).
+    sample = jnp.ones((64, 3), dtype=jnp.float32)
+    fwd_hlo = jax.jit(lambda a: scaled_norm_pair(a, axis=-1)).lower(sample).compile().as_text()
+    bwd_hlo = (
+        jax.jit(jax.grad(lambda a: jnp.sum(scaled_norm_pair(a, axis=-1)[1])))
+        .lower(sample)
+        .compile()
+        .as_text()
+    )
+    assert fwd_hlo is not None
+    assert bwd_hlo is not None
+    assert fwd_hlo.count("sqrt(") == 1
+    assert bwd_hlo.count("sqrt(") == 1
+
+
+def test_scaled_norm_pair_ratio_stays_finite_on_overflow_and_extreme_exponent_gap() -> None:
+    """Combining scaled_norm_pair exponents via frexp/ldexp keeps representable ratios finite."""
+
+    def _pair_ratio(p: jax.Array, t: jax.Array) -> jax.Array:
+        half = jnp.asarray(0.5, dtype=p.dtype)
+        d_a, n_a = scaled_norm_pair(half * p - half * t, axis=-1)
+        d_t, n_t = scaled_norm_pair(t, axis=-1)
+        q_n = safe_divide(n_a, n_t, fill_value=jnp.nan)
+        _, exp_a = frexp(d_a)
+        _, exp_t = frexp(d_t)
+        delta_exp = jax.lax.stop_gradient((exp_a - exp_t) + jnp.int32(1))
+        return jnp.ldexp(q_n, delta_exp)
+
+    fmax = np.float32(np.finfo(np.float32).max)
+    # Overflowing norms with exact finite ratios: 1 and 2.
+    p_hi = jnp.full((1, 8), np.float32(0.9 * fmax), dtype=jnp.float32)
+    assert float(_pair_ratio(p_hi, jnp.full((1, 8), np.float32(0.45 * fmax)))[0]) == 1.0
+    assert float(_pair_ratio(p_hi, jnp.full((1, 8), np.float32(-0.9 * fmax)))[0]) == 2.0
+
+    # Extreme exponent gap where direct d_a / d_t overflows to inf (2^64 / 2^-64 = 2^128)
+    # while true ratio 2^65 / (256 * 2^-64) = 2^121 is normal in float32.
+    t_small = jnp.full((1, 65536), np.float32(2.0**-64), dtype=jnp.float32)
+    p_spike = jnp.concatenate(
+        [jnp.array([2.0**65], dtype=jnp.float32), jnp.full(65535, np.float32(2.0**-64))]
+    )[None]
+    d_a, _ = scaled_norm_pair(jnp.float32(0.5) * p_spike - jnp.float32(0.5) * t_small, axis=-1)
+    d_t, _ = scaled_norm_pair(t_small, axis=-1)
+    assert bool(jnp.isposinf((d_a / d_t)[0]))
+    assert float(_pair_ratio(p_spike, t_small)[0]) == float(np.float32(2.0**121))
+
+    # Reverse extreme gap where direct d_a / d_t underflows to 0 while true ratio ~2^-120 is normal.
+    t_spike = jnp.concatenate(
+        [jnp.array([2.0**64], dtype=jnp.float32), jnp.zeros(65535, dtype=jnp.float32)]
+    )[None]
+    p_pert = jnp.concatenate(
+        [jnp.array([2.0**64], dtype=jnp.float32), jnp.full(65535, np.float32(2.0**-64))]
+    )[None]
+    d_a2, _ = scaled_norm_pair(jnp.float32(0.5) * p_pert - jnp.float32(0.5) * t_spike, axis=-1)
+    d_t2, _ = scaled_norm_pair(t_spike, axis=-1)
+    assert float((d_a2 / d_t2)[0]) == 0.0
+    with jax.enable_x64(True):
+        p2_64 = jnp.asarray(np.asarray(p_pert), dtype=jnp.float64)
+        t2_64 = jnp.asarray(np.asarray(t_spike), dtype=jnp.float64)
+
+        def _ratio64(p: jax.Array, t: jax.Array) -> jax.Array:
+            return jnp.linalg.norm(p - t, axis=-1) / jnp.linalg.norm(t, axis=-1)
+
+        expected_tiny = np.asarray(_ratio64(p2_64, t2_64)[0], dtype=np.float64)
+        tiny_cond = float(mixed_condition_number(_ratio64, p2_64, t2_64))
+    assert_forward_error(
+        _pair_ratio(p_pert, t_spike)[0],
+        expected_tiny,
+        condition=tiny_cond,
+        what="frexp/ldexp ratio under extreme negative exponent gap",
+    )
