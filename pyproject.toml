@@ -28,8 +28,12 @@ dependencies = [
   # 0.12.10 is the first flax that imports on jax 0.11.2 and later: 0.12.9 subclasses
   # jax.experimental.hijax.HiPrimitive, which jax 0.11.2 removed.
   "flax>=0.12.10",
-  "jax>=0.12.1",
-  "jaxlib>=0.12.1",
+  # Cap below 0.12.2 until a flax release ships commit b3243f77 for google/flax#5709
+  # (jax 0.12.2 removed jax._src.tree_util._registry, imported by flax 0.12.12);
+  # tracked in avitai/substrax#186. When a flax release contains b3243f77, raise the
+  # flax floor to that release and drop this cap in the same change across every repository.
+  "jax>=0.12.1,<0.12.2",
+  "jaxlib>=0.12.1,<0.12.2",
   "numpy>=1.24,<2.6.0",
   # substrax.optim builds optimizers over optax; 0.2.9 tracks jax 0.12+.
   "optax>=0.2.9",
@@ -75,8 +79,10 @@ cuda-dev = [
 cuda12 = [
   # Named for the CUDA major version, as JAX names its own extras. jax[cuda12] resolves
   # jax-cuda12-plugin[with-cuda], which brings the pjrt package and the CUDA wheels in
-  # versions matched to jax.
-  "jax[cuda12]>=0.12.1"
+  # versions matched to jax. Capped below 0.12.2 until a flax release contains b3243f77
+  # for google/flax#5709 (tracked in avitai/substrax#186); when that flax release ships,
+  # raise the flax floor to it and drop this cap in the same change across every repository.
+  "jax[cuda12]>=0.12.1,<0.12.2"
 ]
 dev = [
   "bandit[toml]>=1.8.6",

@@ -16,6 +16,13 @@ and uses semantic versioning while the public API stabilizes.
   ratios or unit directions keep both factors finite even when individual norms exceed `finfo.max`
   (#190).
 
+### Changed
+
+- Dependencies: capped `jax>=0.12.1,<0.12.2`, `jaxlib>=0.12.1,<0.12.2`, and
+  `jax[cuda12]>=0.12.1,<0.12.2` until a `flax` release ships commit `b3243f77` for
+  `google/flax#5709`, relocked `uv.lock`, and pinned the cap in `tests/ci/test_flax_jax_pair.py`
+  (#186).
+
 ## [0.1.55] - 2026-12-26
 
 ### Added

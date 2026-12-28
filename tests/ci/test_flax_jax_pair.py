@@ -50,10 +50,14 @@ def test_the_flax_floor_excludes_the_release_that_breaks_on_newer_jax() -> None:
 
 
 @pytest.mark.parametrize(("name", "count"), [("jax", 2), ("jaxlib", 1)])
-def test_jax_has_no_upper_bound(name: str, count: int) -> None:
-    """The flax floor is what keeps the pair working, so no requirement caps jax."""
+def test_jax_is_capped_below_0_12_2_until_flax_5709_releases(name: str, count: int) -> None:
+    """Cap jax/jaxlib below 0.12.2 until a flax release ships b3243f77 (google/flax#5709, #186)."""
     requirements = _requirements(name)
 
     assert len(requirements) == count
     for requirement in requirements:
-        assert {clause.operator for clause in requirement.specifier} == {">="}, str(requirement)
+        assert {clause.operator for clause in requirement.specifier} == {">=", "<"}, str(
+            requirement
+        )
+        assert Version("0.12.1") in requirement.specifier
+        assert Version("0.12.2") not in requirement.specifier
