@@ -26,6 +26,7 @@ from substrax.math import (
     safe_sqrt,
     scaled_norm,
     scaled_norm_pair,
+    scaled_norm_ratio,
 )
 from substrax.testing import by_package, counted_calls
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
@@ -1094,3 +1095,410 @@ def test_scaled_norm_pair_ratio_stays_finite_on_overflow_and_extreme_exponent_ga
     assert 0.0 < expected_sub < tiny_normal
     assert float(got_sub) == 0.0
     assert abs(float(got_sub) - expected_sub) <= tiny_normal
+
+
+def test_scaled_norm_ratio_extreme_scales_gaps_and_subnormal_flush() -> None:
+    """scaled_norm_ratio stays finite at 0.9*max, extreme exponent gaps, and flushes subnormals."""
+    fmax = np.float32(np.finfo(np.float32).max)
+    half = jnp.float32(0.5)
+    two = jnp.float32(2.0)
+
+    # Overflowing norms with exact finite ratios: 1 and 2 (both direct and halved difference).
+    p_hi = jnp.full((1, 8), np.float32(0.9 * fmax), dtype=jnp.float32)
+    t_half = jnp.full((1, 8), np.float32(0.45 * fmax), dtype=jnp.float32)
+    t_neg = jnp.full((1, 8), np.float32(-0.9 * fmax), dtype=jnp.float32)
+    assert float(scaled_norm_ratio(p_hi, p_hi, axis=-1)[0]) == 1.0
+    assert float(scaled_norm_ratio(p_hi, t_half, axis=-1)[0]) == 2.0
+    assert float((two * scaled_norm_ratio(half * p_hi - half * t_half, t_half, axis=-1))[0]) == 1.0
+    assert float((two * scaled_norm_ratio(half * p_hi - half * t_neg, t_neg, axis=-1))[0]) == 2.0
+
+    # Extreme positive exponent gap where d_x / d_y overflows to inf while ratio is 2^121.
+    t_small = jnp.full((1, 65536), np.float32(2.0**-64), dtype=jnp.float32)
+    p_spike = jnp.concatenate(
+        [jnp.array([2.0**65], dtype=jnp.float32), jnp.full(65535, np.float32(2.0**-64))]
+    )[None]
+    got_pos_gap = (two * scaled_norm_ratio(half * p_spike - half * t_small, t_small, axis=-1))[0]
+    assert float(got_pos_gap) == float(np.float32(2.0**121))
+
+    # Extreme negative exponent gap (~2^-120) stays normal and matches float64 within bound.
+    t_spike = jnp.concatenate(
+        [jnp.array([2.0**64], dtype=jnp.float32), jnp.zeros(65535, dtype=jnp.float32)]
+    )[None]
+    p_pert = jnp.concatenate(
+        [jnp.array([2.0**64], dtype=jnp.float32), jnp.full(65535, np.float32(2.0**-64))]
+    )[None]
+    got_neg_gap = (two * scaled_norm_ratio(half * p_pert - half * t_spike, t_spike, axis=-1))[0]
+    with jax.enable_x64(True):
+        p2_64 = jnp.asarray(np.asarray(p_pert), dtype=jnp.float64)
+        t2_64 = jnp.asarray(np.asarray(t_spike), dtype=jnp.float64)
+
+        def _rel64(p: jax.Array, t: jax.Array) -> jax.Array:
+            return jnp.linalg.norm(p - t, axis=-1) / jnp.linalg.norm(t, axis=-1)
+
+        expected_tiny = np.asarray(_rel64(p2_64, t2_64)[0], dtype=np.float64)
+        tiny_cond = float(mixed_condition_number(_rel64, p2_64, t2_64))
+    assert_forward_error(
+        got_neg_gap,
+        expected_tiny,
+        condition=tiny_cond,
+        what="scaled_norm_ratio under extreme negative exponent gap",
+    )
+
+    # Subnormal output below finfo(float32).tiny flushes to 0.0 via jnp.ldexp.
+    p_sub = jnp.concatenate(
+        [jnp.array([2.0**64], dtype=jnp.float32), jnp.full(65535, np.float32(2.0**-72))]
+    )[None]
+    got_sub = (two * scaled_norm_ratio(half * p_sub - half * t_spike, t_spike, axis=-1))[0]
+    with jax.enable_x64(True):
+        expected_sub = float(
+            _rel64(
+                jnp.asarray(np.asarray(p_sub), dtype=jnp.float64),
+                jnp.asarray(np.asarray(t_spike), dtype=jnp.float64),
+            )[0]
+        )
+    tiny_normal = float(np.finfo(np.float32).tiny)
+    assert 0.0 < expected_sub < tiny_normal
+    assert float(got_sub) == 0.0
+    assert abs(float(got_sub) - expected_sub) <= tiny_normal
+
+
+def test_scaled_norm_ratio_gradients_and_zeros() -> None:
+    """scaled_norm_ratio gradients match float64, zero y gives NaN/0-grad, zero x gives 0."""
+    x = jnp.array([3.0, -4.0, 12.0, 0.5], dtype=jnp.float32)
+    y = jnp.array([1.5, 2.0, -0.5, 4.0], dtype=jnp.float32)
+    zero = jnp.zeros(4, dtype=jnp.float32)
+
+    # Zero denominator returns NaN with exact zero gradients in both arguments.
+    for x_case in (x, zero):
+        val_zy, (gx_zy, gy_zy) = jax.value_and_grad(scaled_norm_ratio, argnums=(0, 1))(x_case, zero)
+        assert bool(jnp.isnan(val_zy))
+        np.testing.assert_array_equal(np.asarray(gx_zy), np.zeros(4, dtype=np.float32))
+        np.testing.assert_array_equal(np.asarray(gy_zy), np.zeros(4, dtype=np.float32))
+
+    # Zero numerator with non-zero denominator returns 0.0 with exact zero gradients.
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        val_zx, (gx_zx, gy_zx) = jax.value_and_grad(scaled_norm_ratio, argnums=(0, 1))(zero, y)
+        assert float(val_zx) == 0.0
+        np.testing.assert_array_equal(np.asarray(gx_zx), np.zeros(4, dtype=np.float32))
+        np.testing.assert_array_equal(np.asarray(gy_zx), np.zeros(4, dtype=np.float32))
+
+        # Both primal and gradients match float64 reference across normal, large, and tiny scales.
+        for label, scale in (("normal", 1.0), ("large_1e20", 1e20), ("tiny_1e-20", 1e-20)):
+            xs = jnp.asarray(np.asarray(x, dtype=np.float64) * scale, dtype=jnp.float32)
+            ys = jnp.asarray(np.asarray(y, dtype=np.float64) * scale, dtype=jnp.float32)
+            val, (gx, gy) = jax.value_and_grad(scaled_norm_ratio, argnums=(0, 1))(xs, ys)
+            with jax.enable_x64(True):
+                x64 = jnp.asarray(np.asarray(xs), dtype=jnp.float64)
+                y64 = jnp.asarray(np.asarray(ys), dtype=jnp.float64)
+
+                def _ratio64(a: jax.Array, b: jax.Array) -> jax.Array:
+                    return jnp.linalg.norm(a) / jnp.linalg.norm(b)
+
+                def _gx64(a: jax.Array, b: jax.Array) -> jax.Array:
+                    return jax.grad(_ratio64, argnums=0)(a, b)
+
+                def _gy64(a: jax.Array, b: jax.Array) -> jax.Array:
+                    return jax.grad(_ratio64, argnums=1)(a, b)
+
+                ref_val = np.asarray(_ratio64(x64, y64), dtype=np.float64)
+                ref_gx = np.asarray(_gx64(x64, y64), dtype=np.float64)
+                ref_gy = np.asarray(_gy64(x64, y64), dtype=np.float64)
+                c_val = float(mixed_condition_number(_ratio64, x64, y64))
+                c_gx = float(mixed_condition_number(_gx64, x64, y64))
+                c_gy = float(mixed_condition_number(_gy64, x64, y64))
+
+            assert_forward_error(val, ref_val, condition=c_val, what=f"scaled_norm_ratio {label}")
+            assert_forward_error(gx, ref_gx, condition=c_gx, what=f"scaled_norm_ratio gx {label}")
+            assert_forward_error(gy, ref_gy, condition=c_gy, what=f"scaled_norm_ratio gy {label}")
+
+
+def test_scaled_norm_ratio_transforms_axis_and_complex() -> None:
+    """scaled_norm_ratio composes under jit, vmap, scan, nnx.jit, keepdims, and complex inputs."""
+    x = jnp.array([3.0, -4.0, 12.0, 0.5], dtype=jnp.float32)
+    y = jnp.array([1.5, 2.0, -0.5, 4.0], dtype=jnp.float32)
+    zero = jnp.zeros(4, dtype=jnp.float32)
+
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        bx = jnp.stack([x, jnp.float32(0.5) * x, zero], axis=0)
+        by = jnp.stack([y, jnp.float32(2.0) * y, y], axis=0)
+        r_batched = scaled_norm_ratio(bx, by, axis=-1)
+        r_keep = scaled_norm_ratio(bx, by, axis=-1, keepdims=True)
+        assert r_keep.shape == (3, 1)
+        np.testing.assert_array_equal(_bits(r_keep[:, 0]), _bits(r_batched))
+        np.testing.assert_array_equal(
+            _bits(jax.jit(lambda a, b: scaled_norm_ratio(a, b, axis=-1))(bx, by)),
+            _bits(r_batched),
+        )
+        np.testing.assert_array_equal(_bits(jax.vmap(scaled_norm_ratio)(bx, by)), _bits(r_batched))
+
+        def _scan_body(
+            carry: jax.Array, pair: tuple[jax.Array, jax.Array]
+        ) -> tuple[jax.Array, jax.Array]:
+            r = scaled_norm_ratio(pair[0], pair[1])
+            return carry + r, r
+
+        _, r_scan = jax.lax.scan(_scan_body, jnp.float32(0.0), (bx, by))
+        np.testing.assert_array_equal(_bits(r_scan), _bits(r_batched))
+
+        class _RatioMod(nnx.Module):
+            def __init__(self) -> None:
+                self.gain = nnx.Param(jnp.ones(4, dtype=jnp.float32))
+
+            def __call__(self, a: jax.Array, b: jax.Array) -> jax.Array:
+                return scaled_norm_ratio(a * self.gain[...], b, axis=-1)
+
+        mod = _RatioMod()
+        r_nnx = nnx.jit(lambda m, a, b: m(a, b), graph=False)(mod, bx, by)
+        np.testing.assert_array_equal(_bits(r_nnx), _bits(r_batched))
+
+        grid_a = jnp.arange(1, 25, dtype=jnp.float32).reshape(2, 3, 4)
+        grid_b = jnp.arange(2, 26, dtype=jnp.float32).reshape(2, 3, 4)
+        np.testing.assert_array_equal(
+            _bits(scaled_norm_ratio(grid_a, grid_b, axis=[0, 1])),
+            _bits(scaled_norm_ratio(grid_a, grid_b, axis=(0, 1))),
+        )
+
+        # Checkpointed scan and nnx.jit + nnx.grad compose cleanly.
+        @jax.checkpoint
+        def _ckpt_step(
+            carry: jax.Array, pair: tuple[jax.Array, jax.Array]
+        ) -> tuple[jax.Array, jax.Array]:
+            r = scaled_norm_ratio(pair[0], pair[1])
+            return carry + r, r
+
+        ckpt_grad_x, ckpt_grad_y = jax.grad(
+            lambda a, b: jax.lax.scan(_ckpt_step, jnp.float32(0.0), (a, b))[0],
+            argnums=(0, 1),
+        )(bx, by)
+        direct_grad_x, direct_grad_y = jax.grad(
+            lambda a, b: jnp.sum(scaled_norm_ratio(a, b, axis=-1)),
+            argnums=(0, 1),
+        )(bx, by)
+        np.testing.assert_array_equal(_bits(ckpt_grad_x), _bits(direct_grad_x))
+        np.testing.assert_array_equal(_bits(ckpt_grad_y), _bits(direct_grad_y))
+
+        @nnx.jit(graph=False)
+        def _nnx_grad_gain(m: _RatioMod, a: jax.Array, b: jax.Array) -> jax.Array:
+            def _loss(mod_inner: _RatioMod) -> jax.Array:
+                return jnp.sum(mod_inner(a, b))
+
+            return nnx.grad(_loss)(m)["gain"][...]
+
+        gain_grad = _nnx_grad_gain(mod, bx, by)
+        with jax.enable_x64(True):
+            bx_nz64 = jnp.asarray(np.asarray(bx[:2]), dtype=jnp.float64)
+            by_nz64 = jnp.asarray(np.asarray(by[:2]), dtype=jnp.float64)
+
+            def _gain_grad_ref64(a: jax.Array, b: jax.Array) -> jax.Array:
+                denom = jnp.linalg.norm(a, axis=-1, keepdims=True) * jnp.linalg.norm(
+                    b, axis=-1, keepdims=True
+                )
+                return jnp.sum(jnp.square(a) / denom, axis=0)
+
+            ref_gain_grad = np.asarray(_gain_grad_ref64(bx_nz64, by_nz64), dtype=np.float64)
+            c_gain_grad = float(mixed_condition_number(_gain_grad_ref64, bx_nz64, by_nz64))
+        assert_forward_error(
+            gain_grad, ref_gain_grad, condition=c_gain_grad, what="scaled_norm_ratio nnx.grad"
+        )
+
+
+def test_scaled_norm_ratio_complex_gradients() -> None:
+    """Complex inputs return real norm ratios with float64-matched Wirtinger gradients."""
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        za = jnp.array([3.0 + 4.0j, 0.0 + 0.0j], dtype=jnp.complex64)
+        zb = jnp.array([0.0 + 0.0j, 1.0 + 0.0j], dtype=jnp.complex64)
+        assert float(scaled_norm_ratio(za, zb)) == 5.0
+        gza, gzb = jax.grad(scaled_norm_ratio, argnums=(0, 1))(za, zb)
+        assert gza.dtype == jnp.complex64
+        assert gzb.dtype == jnp.complex64
+        with jax.enable_x64(True):
+            za64 = jnp.asarray(np.asarray(za), dtype=jnp.complex128)
+            zb64 = jnp.asarray(np.asarray(zb), dtype=jnp.complex128)
+            ref_gza = np.asarray(jax.grad(_ratio_ref64, argnums=0)(za64, zb64), dtype=np.complex128)
+            ref_gzb = np.asarray(jax.grad(_ratio_ref64, argnums=1)(za64, zb64), dtype=np.complex128)
+        assert_forward_error(
+            jnp.stack([jnp.real(gza), jnp.imag(gza)]),
+            np.stack([ref_gza.real, ref_gza.imag]),
+            condition=1.0,
+            what="scaled_norm_ratio complex64 grad x",
+        )
+        assert_forward_error(
+            jnp.stack([jnp.real(gzb), jnp.imag(gzb)]),
+            np.stack([ref_gzb.real, ref_gzb.imag]),
+            condition=1.0,
+            what="scaled_norm_ratio complex64 grad y",
+        )
+
+
+def _ratio_ref64(a: jax.Array, b: jax.Array) -> jax.Array:
+    """Float64 reference for ``||a||_2 / ||b||_2``."""
+    return jnp.linalg.norm(a) / jnp.linalg.norm(b)
+
+
+def test_scaled_norm_ratio_separated_scale_gradients_and_jvp_at_max() -> None:
+    """Gradients across extreme exponent gaps and JVP at 0.9*max stay exact in float32."""
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        # 2**121 gap case without halving: ||x|| = 2**65, ||y|| = 2**-56, gx[0] = 2**56.
+        t_small = jnp.full((65536,), np.float32(2.0**-64), dtype=jnp.float32)
+        x_spike = jnp.concatenate(
+            [jnp.array([2.0**65], dtype=jnp.float32), jnp.zeros(65535, dtype=jnp.float32)]
+        )
+        r_121, gx_121 = jax.value_and_grad(scaled_norm_ratio, argnums=0)(x_spike, t_small)
+        assert float(r_121) == float(np.float32(2.0**121))
+        expected_gx_121 = np.zeros(65536, dtype=np.float64)
+        expected_gx_121[0] = float(2.0**56)
+        assert_forward_error(gx_121, expected_gx_121, condition=1.0, what="2**121 gap grad x")
+
+        # Extreme positive gap: x = [2**64, 0, 0, 0], y = [2**-64] * 4 -> gx = [2**63, 0, 0, 0].
+        x_pos = jnp.array([2.0**64, 0.0, 0.0, 0.0], dtype=jnp.float32)
+        y_neg = jnp.full((4,), np.float32(2.0**-64), dtype=jnp.float32)
+        r_pos, gx_pos = jax.value_and_grad(scaled_norm_ratio, argnums=0)(x_pos, y_neg)
+        assert float(r_pos) == float(np.float32(2.0**127))
+        np.testing.assert_array_equal(
+            np.asarray(gx_pos), np.array([2.0**63, 0.0, 0.0, 0.0], dtype=np.float32)
+        )
+
+        # Extreme negative gap: x = [2**-63] * 4, y = [2**63] * 4 -> gx = [2**-65] * 4.
+        x_tiny = jnp.full((4,), np.float32(2.0**-63), dtype=jnp.float32)
+        y_huge = jnp.full((4,), np.float32(2.0**63), dtype=jnp.float32)
+        r_neg, gx_neg = jax.value_and_grad(scaled_norm_ratio, argnums=0)(x_tiny, y_huge)
+        assert float(r_neg) == float(np.float32(2.0**-126))
+        np.testing.assert_array_equal(
+            np.asarray(gx_neg), np.full(4, np.float32(2.0**-65), dtype=np.float32)
+        )
+
+        # Negative ~2**-120 gap case without halving: gx is representable (~2**-72).
+        x_pert = jnp.concatenate(
+            [jnp.zeros(1, dtype=jnp.float32), jnp.full(65535, np.float32(2.0**-64))]
+        )
+        y_spike = jnp.concatenate(
+            [jnp.array([2.0**64], dtype=jnp.float32), jnp.zeros(65535, dtype=jnp.float32)]
+        )
+        gx_neg120 = jax.grad(scaled_norm_ratio, argnums=0)(x_pert, y_spike)
+        with jax.enable_x64(True):
+            xp64 = jnp.asarray(np.asarray(x_pert), dtype=jnp.float64)
+            ys64 = jnp.asarray(np.asarray(y_spike), dtype=jnp.float64)
+            ref_gx_neg120 = np.asarray(
+                jax.grad(_ratio_ref64, argnums=0)(xp64, ys64), dtype=np.float64
+            )
+            # Closed-form Gohberg-Koltracht mixed kappa for g(x, y) = x / (||x|| ||y||):
+            # (|J_x||x| + |J_y||y|)_i = |g_i| * (1 + 2 * (1 - x_i**2 / ||x||**2)) <= 3 |g_i|.
+            x_norm_sq = float(jnp.sum(jnp.square(xp64)))
+            row_scale = 1.0 + 2.0 * (1.0 - np.square(np.asarray(xp64)) / x_norm_sq)
+            c_gx_neg120 = float(
+                np.max(np.abs(ref_gx_neg120) * row_scale) / np.max(np.abs(ref_gx_neg120))
+            )
+        assert_forward_error(
+            gx_neg120, ref_gx_neg120, condition=c_gx_neg120, what="2**-120 gap grad x"
+        )
+
+        # Separated-scale cases where both gx and gy are representable in float32.
+        gx64_fn = jax.grad(_ratio_ref64, argnums=0)
+        gy64_fn = jax.grad(_ratio_ref64, argnums=1)
+        for label, a_np, b_np in (
+            (
+                "pos_gap_both_grads",
+                np.array([2.0**40, 0.0, 0.0, 0.0], dtype=np.float32),
+                np.full(4, np.float32(2.0**-20), dtype=np.float32),
+            ),
+            (
+                "neg_gap_both_grads",
+                np.full(4, np.float32(2.0**-20), dtype=np.float32),
+                np.full(4, np.float32(2.0**20), dtype=np.float32),
+            ),
+        ):
+            gx_both, gy_both = jax.grad(scaled_norm_ratio, argnums=(0, 1))(
+                jnp.asarray(a_np, dtype=jnp.float32),
+                jnp.asarray(b_np, dtype=jnp.float32),
+            )
+            with jax.enable_x64(True):
+                a64 = jnp.asarray(a_np, dtype=jnp.float64)
+                b64 = jnp.asarray(b_np, dtype=jnp.float64)
+                ref_gx = np.asarray(gx64_fn(a64, b64), dtype=np.float64)
+                ref_gy = np.asarray(gy64_fn(a64, b64), dtype=np.float64)
+                c_gx = float(mixed_condition_number(gx64_fn, a64, b64))
+                c_gy = float(mixed_condition_number(gy64_fn, a64, b64))
+            assert_forward_error(gx_both, ref_gx, condition=c_gx, what=f"{label} gx")
+            assert_forward_error(gy_both, ref_gy, condition=c_gy, what=f"{label} gy")
+
+
+def test_scaled_norm_ratio_narrow_dtypes_jvp_at_max_and_hessian() -> None:
+    """Narrow float16/bfloat16, JVP at 0.9*max, and Hessians match float64."""
+    with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+        # Float16 moderate-scale rows (value and both argument gradients).
+        x_f16_hi = jnp.concatenate(
+            [jnp.array([1024.0], dtype=jnp.float16), jnp.zeros(255, dtype=jnp.float16)]
+        )
+        y_f16_lo = jnp.full((256,), np.float16(2.0**-7), dtype=jnp.float16)
+        r_f16_hi, (gx_f16_hi, gy_f16_hi) = jax.value_and_grad(scaled_norm_ratio, argnums=(0, 1))(
+            x_f16_hi, y_f16_lo
+        )
+        assert r_f16_hi.dtype == jnp.float16
+        assert float(r_f16_hi) == 8192.0
+        expected_gx_f16 = np.zeros(256, dtype=np.float16)
+        expected_gx_f16[0] = np.float16(8.0)
+        np.testing.assert_array_equal(np.asarray(gx_f16_hi), expected_gx_f16)
+        np.testing.assert_array_equal(
+            np.asarray(gy_f16_hi), np.full(256, np.float16(-4096.0), dtype=np.float16)
+        )
+
+        x_f16_lo = jnp.full((4,), np.float16(2.0**-10), dtype=jnp.float16)
+        y_f16_hi = jnp.full((4,), np.float16(32.0), dtype=jnp.float16)
+        r_f16_lo, (gx_f16_lo, gy_f16_lo) = jax.value_and_grad(scaled_norm_ratio, argnums=(0, 1))(
+            x_f16_lo, y_f16_hi
+        )
+        assert r_f16_lo.dtype == jnp.float16
+        assert float(r_f16_lo) == float(np.float16(2.0**-15))
+        np.testing.assert_array_equal(
+            np.asarray(gx_f16_lo), np.full(4, np.float16(2.0**-7), dtype=np.float16)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(gy_f16_lo), np.full(4, np.float16(-(2.0**-22)), dtype=np.float16)
+        )
+
+        x_bf16 = jnp.array([2.0**64, 0.0, 0.0, 0.0], dtype=jnp.bfloat16)
+        y_bf16 = jnp.full((4,), jnp.bfloat16(2.0**-64), dtype=jnp.bfloat16)
+        r_bf16, gx_bf16 = jax.value_and_grad(scaled_norm_ratio, argnums=0)(x_bf16, y_bf16)
+        assert r_bf16.dtype == jnp.bfloat16
+        assert float(r_bf16) == float(jnp.bfloat16(2.0**127))
+        assert float(gx_bf16[0]) == float(jnp.bfloat16(2.0**63))
+        np.testing.assert_array_equal(
+            np.asarray(gx_bf16[1:].astype(jnp.float32)), np.zeros(3, dtype=np.float32)
+        )
+
+        # JVP at 0.9 * finfo(float32).max stays exact (must not collapse via merged divisor).
+        fmax = np.float32(np.finfo(np.float32).max)
+        p_hi = jnp.full((8,), np.float32(0.9 * fmax), dtype=jnp.float32)
+        t_half = jnp.full((8,), np.float32(0.45 * fmax), dtype=jnp.float32)
+        p_val, p_tan = jax.jvp(scaled_norm_ratio, (p_hi, t_half), (p_hi, jnp.zeros_like(t_half)))
+        assert float(p_val) == 2.0
+        assert float(p_tan) == 2.0
+        p_val2, p_tan2 = jax.jvp(scaled_norm_ratio, (p_hi, p_hi), (p_hi, -p_hi))
+        assert float(p_val2) == 1.0
+        assert float(p_tan2) == 2.0
+
+        # Second derivatives (Hessian) match float64 reference across both arguments.
+        hx = jnp.array([3.0, -4.0, 12.0, 0.5], dtype=jnp.float32)
+        hy = jnp.array([1.5, 2.0, -0.5, 4.0], dtype=jnp.float32)
+        (hxx, hxy), (hyx, hyy) = jax.hessian(scaled_norm_ratio, argnums=(0, 1))(hx, hy)
+        hxx64_fn = jax.hessian(_ratio_ref64, argnums=0)
+        hyy64_fn = jax.hessian(_ratio_ref64, argnums=1)
+        with jax.enable_x64(True):
+            hx64 = jnp.asarray(np.asarray(hx), dtype=jnp.float64)
+            hy64 = jnp.asarray(np.asarray(hy), dtype=jnp.float64)
+            (ref_hxx, ref_hxy), (ref_hyx, ref_hyy) = jax.hessian(_ratio_ref64, argnums=(0, 1))(
+                hx64, hy64
+            )
+            c_hxx = float(mixed_condition_number(hxx64_fn, hx64, hy64))
+            c_hxy = float(
+                mixed_condition_number(
+                    lambda a, b: jax.hessian(_ratio_ref64, argnums=(0, 1))(a, b)[0][1],
+                    hx64,
+                    hy64,
+                )
+            )
+            c_hyy = float(mixed_condition_number(hyy64_fn, hx64, hy64))
+        assert_forward_error(hxx, np.asarray(ref_hxx), condition=c_hxx, what="hessian xx")
+        assert_forward_error(hxy, np.asarray(ref_hxy), condition=c_hxy, what="hessian xy")
+        assert_forward_error(hyx, np.asarray(ref_hyx), condition=c_hxy, what="hessian yx")
+        assert_forward_error(hyy, np.asarray(ref_hyy), condition=c_hyy, what="hessian yy")

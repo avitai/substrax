@@ -291,6 +291,127 @@ def _scaled_norm_impl(
     return divisor * scaled
 
 
+def _norm_ratio_from_pairs(
+    d_x: jax.Array,
+    n_x: jax.Array,
+    d_y: jax.Array,
+    n_y: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Combine ``scaled_norm_pair`` outputs into ``(ratio, exp_y)`` via integer exponents."""
+    q_n = safe_divide(n_x, n_y, fill_value=jnp.nan)
+    _, exp_x = _frexp_core(d_x)
+    _, exp_y = _frexp_core(d_y)
+    delta_exp = jax.lax.stop_gradient(exp_x - exp_y)
+    return jnp.ldexp(q_n, delta_exp), exp_y
+
+
+def _scaled_inner_product(
+    v: jax.Array,
+    d: jax.Array,
+    dv: jax.Array,
+    lo: jax.Array,
+    *,
+    axis: int | tuple[int, ...] | None,
+    keepdims: bool,
+) -> jax.Array:
+    """Evaluate ``sum(Re(conj(v / d) * (dv * lo)))`` along ``axis`` under strict promotion."""
+    if jnp.issubdtype(v.dtype, jnp.complexfloating):
+        prod = (jnp.real(v) / d) * (jnp.real(dv) * lo) + (jnp.imag(v) / d) * (jnp.imag(dv) * lo)
+    else:
+        prod = (v / d) * (dv * lo)
+    return jnp.sum(prod, axis=axis, keepdims=keepdims)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2, 3))
+def _scaled_norm_ratio_core(
+    x: jax.Array,
+    y: jax.Array,
+    axis: int | tuple[int, ...] | None,
+    keepdims: bool,
+) -> jax.Array:
+    """Core overflow-safe norm ratio in working precision with analytic ``custom_jvp``."""
+    d_x, n_x = _scaled_norm_pair_impl(x, axis=axis, keepdims=keepdims)
+    d_y, n_y = _scaled_norm_pair_impl(y, axis=axis, keepdims=keepdims)
+    ratio, _ = _norm_ratio_from_pairs(d_x, n_x, d_y, n_y)
+    return ratio
+
+
+def _format_reduced(
+    arr: jax.Array,
+    axis: int | tuple[int, ...] | None,
+    keepdims: bool,
+    out_ndim: int,
+) -> jax.Array:
+    """Apply ``keepdims`` semantics to an intermediate ratio or tangent array."""
+    if axis is not None:
+        return arr if keepdims else jnp.squeeze(arr, axis=axis)
+    return arr.reshape((1,) * out_ndim) if keepdims else arr
+
+
+def _scaled_norm_ratio_jvp(
+    axis: int | tuple[int, ...] | None,
+    keepdims: bool,
+    primals: tuple[jax.Array, jax.Array],
+    tangents: tuple[jax.Array, jax.Array],
+) -> tuple[jax.Array, jax.Array]:
+    """Analytic JVP ``<x, dx> / (||x|| ||y||) - ratio * <y, dy> / ||y||**2`` without ``exp_x``."""
+    x, y = primals
+    dx, dy = tangents
+    kd = axis is not None
+    d_x, n_x = _scaled_norm_pair_impl(x, axis=axis, keepdims=kd)
+    d_y, n_y = _scaled_norm_pair_impl(y, axis=axis, keepdims=kd)
+    ratio_kd, exp_y = _norm_ratio_from_pairs(d_x, n_x, d_y, n_y)
+
+    zero = jnp.zeros((), dtype=n_y.dtype)
+    one = jnp.ones((), dtype=n_y.dtype)
+    is_zero_x = n_x == zero
+    is_zero_y = n_y == zero
+    safe_x = jnp.where(is_zero_x, one, n_x)
+    safe_y = jnp.where(is_zero_y, one, n_y)
+
+    # d_y == 2**(exp_y - 1) == 2**(-shift); split shift into two normal powers of two.
+    shift = jax.lax.stop_gradient(jnp.int32(1) - exp_y)
+    half = shift // jnp.int32(2)
+    lo = jnp.ldexp(jnp.ones_like(d_y), half)
+    hi = jnp.ldexp(jnp.ones_like(d_y), shift - half)
+
+    # Keep / n after the sum so XLA does not merge d * n into an overflowing single divisor.
+    x_inner = _scaled_inner_product(x, d_x, dx, lo, axis=axis, keepdims=kd)
+    y_inner = _scaled_inner_product(y, d_y, dy, lo, axis=axis, keepdims=kd)
+    x_term = jnp.where(is_zero_x, zero, x_inner / safe_x / safe_y * hi)
+    y_term = y_inner / safe_y / safe_y * hi
+    coef = jnp.where(is_zero_y, zero, ratio_kd)
+    tangent_kd = jnp.where(is_zero_y, zero, x_term - coef * y_term)
+
+    out_ndim = max(x.ndim, y.ndim)
+    return (
+        _format_reduced(ratio_kd, axis, keepdims, out_ndim),
+        _format_reduced(tangent_kd, axis, keepdims, out_ndim),
+    )
+
+
+_scaled_norm_ratio_core.defjvp(_scaled_norm_ratio_jvp)
+
+
+@functools.partial(jax.jit, inline=True, static_argnames=("axis", "keepdims"))
+def _scaled_norm_ratio_impl(
+    x: jax.Array,
+    y: jax.Array,
+    *,
+    axis: int | tuple[int, ...] | None = None,
+    keepdims: bool = False,
+) -> jax.Array:
+    """Compiled overflow-safe Euclidean norm ratio ``||x|| / ||y||`` with NaN at ``||y|| = 0``."""
+    x_in = _as_inexact(x)
+    y_in = _as_inexact(y)
+    out_dtype = jnp.finfo(promote_dtypes(x_in, y_in)).dtype
+    work_dtype = working_float_dtype(x_in, y_in)
+    x_work = x_in if x_in.dtype == work_dtype else x_in.astype(work_dtype)
+    y_work = y_in if y_in.dtype == work_dtype else y_in.astype(work_dtype)
+    ratio = _scaled_norm_ratio_core(x_work, y_work, axis, keepdims)
+    return ratio if ratio.dtype == out_dtype else ratio.astype(out_dtype)
+
+
 @jax.custom_jvp
 def _frexp_core(val: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Subnormal-exact IEEE-754 ``frexp`` in unsigned integer bit space."""
@@ -441,7 +562,8 @@ def scaled_norm(
     power of two just below ``max(abs(x))`` before squaring so norms at ``1e30`` or ``1e-30``
     remain exact in ``float32`` without intermediate overflow or underflow, with a single ``sqrt``
     instruction and exact ``x / ||x||`` gradients. Callers combining two norms into a ratio when
-    either individual norm may exceed ``finfo.max`` should call :func:`scaled_norm_pair` directly.
+    either individual norm may exceed ``finfo.max`` should call :func:`scaled_norm_ratio` or
+    :func:`scaled_norm_pair`.
 
     Args:
         x: Input array.
@@ -454,6 +576,48 @@ def scaled_norm(
     arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
     axis_key = axis if axis is None or isinstance(axis, int) else tuple(axis)
     return _scaled_norm_impl(arr, axis=axis_key, keepdims=keepdims)
+
+
+def scaled_norm_ratio(
+    x: ArrayLike,
+    y: ArrayLike,
+    *,
+    axis: int | Sequence[int] | None = None,
+    keepdims: bool = False,
+) -> jax.Array:
+    """Overflow- and underflow-free Euclidean norm ratio ``||x||_2 / ||y||_2``.
+
+    Composes :func:`scaled_norm_pair` on ``x`` and ``y`` (LAPACK ``xLASSQ``, Anderson 2017,
+    doi:10.1145/3061665) by dividing the rescaled norms through :func:`safe_divide` (with
+    ``fill_value=jnp.nan``) and combining the two power-of-two divisors in integer exponent space
+    via :func:`frexp` and :func:`jax.numpy.ldexp`. Narrow inputs (``float16`` and ``bfloat16``)
+    are evaluated in :func:`working_float_dtype` (at least ``float32``) and cast back to the
+    promoted input dtype, and an analytic ``custom_jvp`` evaluates derivatives from the two pairs
+    using only ``d_y``'s exponent so gradients remain finite across wide scale separations even
+    when ``||x||_2``, ``||y||_2``, or ``d_x / d_y`` individually overflow or underflow.
+
+    When ``||y||_2 == 0``, returns ``NaN`` with exact ``0.0`` gradients in both arguments. Note
+    that in JAX ``0.12.1``, :func:`jax.numpy.ldexp` flushes subnormal inputs and underflowing
+    outputs to signed zero, so ratios strictly below ``finfo(work_dtype).tiny`` return ``0.0``
+    (absolute error at most ``finfo(work_dtype).tiny``). Similarly, on backends with flush-to-zero
+    / denormals-are-zero enabled (such as XLA CPU), a nonzero ``y`` whose entries are all
+    subnormal in the working dtype is flushed to zero during rescaling and treated as ``||y||_2 ==
+    0`` (for example, ``x = [1e-40] * 8`` and ``y = [2e-40] * 8`` in ``float32`` returns ``NaN``
+    rather than ``0.5``).
+
+    Args:
+        x: Numerator array (real, complex, or integer).
+        y: Denominator array (real, complex, or integer).
+        axis: Axis or axes to reduce; ``None`` reduces all elements.
+        keepdims: If ``True``, retain reduced axes with length 1.
+
+    Returns:
+        Rescaled Euclidean norm ratio ``||x||_2 / ||y||_2`` reduced over ``axis``.
+    """
+    x_arr = x if isinstance(x, jax.Array) else jnp.asarray(x)
+    y_arr = y if isinstance(y, jax.Array) else jnp.asarray(y)
+    axis_key = axis if axis is None or isinstance(axis, int) else tuple(axis)
+    return _scaled_norm_ratio_impl(x_arr, y_arr, axis=axis_key, keepdims=keepdims)
 
 
 def safe_hypot(p: ArrayLike, q: ArrayLike) -> jax.Array:
