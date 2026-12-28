@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, overload
+from typing import overload
 
 import jax
 import jax.numpy as jnp
@@ -33,31 +33,22 @@ def check_batch_size(  # noqa: DOC502  # TypeError/ValueError raised via validat
     return validate_positive_int(batch_size, "batch_size")
 
 
-def _promote_shared_tree(shared: PyTree) -> tuple[PyTree, list[jnp.dtype | None]]:
-    """Promote narrow floating leaves of ``shared`` via ``working_float_dtype``."""
-    leaves, treedef = jax.tree.flatten(shared)
-    promoted: list[Any] = []
-    orig_dtypes: list[jnp.dtype | None] = []
-    for leaf in leaves:
-        if isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jnp.floating):
-            accum_dtype = working_float_dtype(leaf)
-            if accum_dtype != leaf.dtype:
-                promoted.append(leaf.astype(accum_dtype))
-                orig_dtypes.append(leaf.dtype)
-                continue
-        promoted.append(leaf)
-        orig_dtypes.append(None)
-    return jax.tree.unflatten(treedef, promoted), orig_dtypes
+def _promote_narrow_float(leaf: PyTree) -> PyTree:
+    """Promote narrow floating JAX arrays via ``working_float_dtype``; pass others through."""
+    if isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jnp.floating):
+        return leaf.astype(working_float_dtype(leaf))
+    return leaf
 
 
-def _restore_shared_tree(promoted_shared: PyTree, orig_dtypes: list[jnp.dtype | None]) -> PyTree:
-    """Cast promoted shared leaves back to their compute dtypes inside a chunk."""
-    leaves, treedef = jax.tree.flatten(promoted_shared)
-    restored = [
-        leaf if orig is None else leaf.astype(orig)
-        for leaf, orig in zip(leaves, orig_dtypes, strict=True)
-    ]
-    return jax.tree.unflatten(treedef, restored)
+def _restore_leaf_dtype(promoted: PyTree, original: PyTree) -> PyTree:
+    """Cast a promoted floating leaf back to its original compute dtype."""
+    if (
+        isinstance(promoted, jax.Array)
+        and isinstance(original, jax.Array)
+        and jnp.issubdtype(original.dtype, jnp.floating)
+    ):
+        return promoted.astype(original.dtype)
+    return promoted
 
 
 @overload
@@ -104,6 +95,10 @@ def map_in_chunks(
 
     Args:
         fn: Function of ``(x,)`` when ``shared`` is ``None``, or ``(x, shared)`` when given.
+            Because ``shared=None`` means "not given", passing ``shared=None`` with a
+            two-argument ``fn`` raises ``TypeError``. Callers whose shared operand is optional
+            should pack it in a container such as ``shared=(operand,)``, where ``None`` inside
+            the tuple is passed through unchanged.
         xs: Pytree of arrays sharing a leading axis.
         batch_size: ``None`` for one ``jax.vmap``; otherwise elements per chunk.
         shared: Optional loop-invariant pytree passed as the second argument to ``fn``.
@@ -119,11 +114,9 @@ def map_in_chunks(
     if batch_size is None:
         return jax.vmap(lambda item: fn(item, shared))(xs)
 
-    promoted_shared, orig_dtypes = _promote_shared_tree(shared)
-    if all(orig is None for orig in orig_dtypes):
-        return jax.lax.map(jax.checkpoint(lambda item: fn(item, shared)), xs, batch_size=batch_size)
+    promoted_shared = jax.tree.map(_promote_narrow_float, shared)
 
     def _chunk_body(item: PyTree) -> PyTree:
-        return fn(item, _restore_shared_tree(promoted_shared, orig_dtypes))
+        return fn(item, jax.tree.map(_restore_leaf_dtype, promoted_shared, shared))
 
     return jax.lax.map(jax.checkpoint(_chunk_body), xs, batch_size=batch_size)

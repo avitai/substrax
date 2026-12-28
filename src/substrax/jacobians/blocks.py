@@ -92,7 +92,7 @@ def block_jacobian(
     reverse = mode == "reverse" or (mode == "auto" and k < params.shape[0])
     differentiate = jax.jacrev if reverse else jax.jacfwd
 
-    def one_block(block: PyTree) -> jax.Array:
-        return differentiate(residual_fn)(params, block)
+    def one_block(block: PyTree, shared_params: jax.Array) -> jax.Array:
+        return differentiate(residual_fn)(shared_params, block)
 
-    return map_in_chunks(one_block, blocks, checked_batch_size)
+    return map_in_chunks(one_block, blocks, checked_batch_size, shared=params)
