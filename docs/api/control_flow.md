@@ -79,12 +79,16 @@ perturbs.
 
 ## Chunked mapping
 
-`map_in_chunks(fn, xs, batch_size)` maps `fn` along the leading axis of a pytree `xs`. When
-`batch_size` is `None`, it runs a single `jax.vmap`. When `batch_size` is a positive integer, it
-runs `jax.lax.map(jax.checkpoint(fn), xs, batch_size=batch_size)` so reverse-mode differentiation
-stores each chunk's inputs rather than all chunks' intermediates, and trailing partial chunks run
-without padding. `check_batch_size(batch_size)` validates `None` or a positive PEP 357 integer
-via `substrax.validation.validate_positive_int`, returning `None` or a plain Python `int`.
+`map_in_chunks(fn, xs, batch_size, *, shared=None)` maps `fn` along the leading axis of a pytree
+`xs`. When `batch_size` is `None`, it runs a single `jax.vmap`. When `batch_size` is a positive
+integer, it runs `jax.lax.map(jax.checkpoint(fn), xs, batch_size=batch_size)` so reverse-mode
+differentiation stores each chunk's inputs rather than all chunks' intermediates, and trailing
+partial chunks run without padding. When loop-invariant operands are passed via `shared` (calling
+`fn(x, shared)`), narrow floating leaves (`bfloat16` or `float16`) are promoted with
+`substrax.math.working_float_dtype` outside the loop and cast back inside the checkpointed body so
+reverse-mode scan cotangents accumulate in `float32` rather than stagnating (`jax-ml/jax#27144`).
+`check_batch_size(batch_size)` validates `None` or a positive PEP 357 integer via
+`substrax.validation.validate_positive_int`, returning `None` or a plain Python `int`.
 
 ## Runtime checks
 
