@@ -9,6 +9,11 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.control_flow`: added optional keyword-only `shared=None` operand to `map_in_chunks`
+  (invoking `fn(x, shared)` when supplied) that promotes narrow floating leaves (`bfloat16` or
+  `float16`) with `substrax.math.working_float_dtype` outside the chunk loop and casts back inside
+  the checkpointed chunk body so reverse-mode `lax.scan` cotangents accumulate in `float32` without
+  changing forward outputs or JVP tangents (#187).
 - `substrax.math`: added `scaled_norm_pair(x, *, axis=None, keepdims=False)` returning the LAPACK
   `xLASSQ`-style `(divisor, scaled)` pair (exact power-of-two `stop_gradient` divisor and
   rescaled Euclidean norm with zero value and zero gradient at the zero vector), and implemented

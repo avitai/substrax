@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from flax import nnx
 
 from substrax.control_flow import check_batch_size, map_in_chunks
 
@@ -193,3 +194,195 @@ class TestMapInChunks:
         assert mem_4_stats is not None
         assert mem_4_stats.temp_size_in_bytes > 0
         assert mem_4_stats.temp_size_in_bytes < mem_16_stats.temp_size_in_bytes
+
+    @pytest.mark.parametrize(
+        ("low_dtype", "rows", "stagnated"),
+        [
+            (jnp.bfloat16, 2048, 1024.0),
+            (jnp.float16, 16384, 8192.0),
+        ],
+    )
+    def test_shared_low_precision_operand_grad_matches_exact_row_count(
+        self, low_dtype: Any, rows: int, stagnated: float
+    ) -> None:
+        """Explicit shared narrow-float operands accumulate chunk gradients in float32."""
+        xs = jnp.ones((rows, 8), dtype=low_dtype)
+        w = jnp.ones(8, dtype=low_dtype)
+        expected = np.full(8, float(rows), dtype=np.float32)
+
+        def _closed_loss(weight: jax.Array, inp: jax.Array) -> jax.Array:
+            return jnp.sum(
+                map_in_chunks(
+                    lambda row: (row * weight).astype(low_dtype), inp, batch_size=4
+                ).astype(jnp.float32)
+            )
+
+        def _shared_loss(
+            weight: jax.Array, inp: jax.Array, *, batch_size: int | None = 4
+        ) -> jax.Array:
+            return jnp.sum(
+                map_in_chunks(
+                    lambda row, sh: (row * sh).astype(low_dtype),
+                    inp,
+                    batch_size=batch_size,
+                    shared=weight,
+                ).astype(jnp.float32)
+            )
+
+        # Positive control: closing over w without shared= stagnates in the narrow scan carry.
+        grad_closed = jax.jit(jax.grad(_closed_loss))(w, xs)
+        np.testing.assert_array_equal(
+            np.asarray(grad_closed, dtype=np.float32),
+            np.full(8, stagnated, dtype=np.float32),
+        )
+
+        with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+            for bsize in (None, 4):
+                grad_shared = jax.jit(
+                    jax.grad(lambda wt, inp, bs=bsize: _shared_loss(wt, inp, batch_size=bs))
+                )(w, xs)
+                assert grad_shared.dtype == low_dtype
+                np.testing.assert_array_equal(np.asarray(grad_shared, dtype=np.float32), expected)
+
+    @pytest.mark.parametrize("low_dtype", [jnp.bfloat16, jnp.float16])
+    def test_shared_forward_and_jvp_match_chunked_path_bitwise_across_seeds(
+        self, low_dtype: Any
+    ) -> None:
+        """Forward outputs and JVP tangents match the existing chunked path bit for bit."""
+        for seed in range(10):
+            k1, k2, k3 = jax.random.split(jax.random.key(seed), 3)
+            xs = jax.random.normal(k1, (32, 8), dtype=jnp.float32).astype(low_dtype)
+            w = jax.random.normal(k2, (8, 8), dtype=jnp.float32).astype(low_dtype)
+            tw = jax.random.normal(k3, (8, 8), dtype=jnp.float32).astype(low_dtype)
+
+            def _body(row: jax.Array, sh: jax.Array) -> jax.Array:
+                return jnp.tanh(row @ sh).astype(low_dtype)
+
+            def _chunked_shared(weight: jax.Array, inp: jax.Array = xs) -> jax.Array:
+                return map_in_chunks(_body, inp, batch_size=4, shared=weight)
+
+            def _chunked_closed(weight: jax.Array, inp: jax.Array = xs) -> jax.Array:
+                return map_in_chunks(lambda row: _body(row, weight), inp, batch_size=4)
+
+            p_shared, t_shared = jax.jvp(_chunked_shared, (w,), (tw,))
+            p_closed, t_closed = jax.jvp(_chunked_closed, (w,), (tw,))
+            assert p_shared.dtype == low_dtype
+            assert t_shared.dtype == low_dtype
+            np.testing.assert_array_equal(
+                np.asarray(p_shared).view(np.uint16), np.asarray(p_closed).view(np.uint16)
+            )
+            np.testing.assert_array_equal(
+                np.asarray(t_shared).view(np.uint16), np.asarray(t_closed).view(np.uint16)
+            )
+
+    @pytest.mark.parametrize("low_dtype", [jnp.bfloat16, jnp.float16])
+    def test_shared_reverse_scan_carry_uses_float32_cotangent(self, low_dtype: Any) -> None:
+        """Reverse scan carry for a narrow-float shared operand is float32 in the jaxpr."""
+        xs = jnp.ones((32, 8), dtype=low_dtype)
+        w = jnp.ones(8, dtype=low_dtype)
+
+        def _reverse_scan_carry_dtypes(fn: Any) -> list[tuple[tuple[int, ...], jnp.dtype]]:
+            jaxpr = jax.make_jaxpr(jax.grad(fn))(w, xs).jaxpr
+            out: list[tuple[tuple[int, ...], jnp.dtype]] = []
+            for eqn in jaxpr.eqns:
+                if eqn.primitive.name == "scan" and eqn.params.get("reverse"):
+                    for var in eqn.outvars:
+                        aval: Any = var.aval
+                        out.append((aval.shape, aval.dtype))
+            return out
+
+        def _closed(weight: jax.Array, inp: jax.Array) -> jax.Array:
+            return jnp.sum(
+                map_in_chunks(lambda row: row * weight, inp, batch_size=4).astype(jnp.float32)
+            )
+
+        def _shared(weight: jax.Array, inp: jax.Array) -> jax.Array:
+            return jnp.sum(
+                map_in_chunks(lambda row, sh: row * sh, inp, batch_size=4, shared=weight).astype(
+                    jnp.float32
+                )
+            )
+
+        # Positive control: closing over w carries the narrow dtype.
+        assert ((8,), jnp.dtype(low_dtype)) in _reverse_scan_carry_dtypes(_closed)
+        assert ((8,), jnp.dtype(jnp.float32)) not in _reverse_scan_carry_dtypes(_closed)
+        # With shared=, the reverse scan carry promotes to float32.
+        assert ((8,), jnp.dtype(jnp.float32)) in _reverse_scan_carry_dtypes(_shared)
+        assert ((8,), jnp.dtype(low_dtype)) not in _reverse_scan_carry_dtypes(_shared)
+
+    def test_shared_operand_transforms_and_nnx_state_under_strict_promotion(self) -> None:
+        """shared composes under jit, vmap(grad), outer scan, and nnx.jit with NNX state."""
+        xs = jnp.ones((2048, 4), dtype=jnp.bfloat16)
+        weight = jnp.ones(4, dtype=jnp.bfloat16)
+        mask = jnp.array([True, True, False, True])
+        shared_tree = {
+            "w": weight,
+            "scale": jnp.ones(4, dtype=jnp.float32),
+            "mask": mask,
+            "unused": None,
+            "tag": jnp.int32(2),
+        }
+
+        def _body(row: jax.Array, sh: dict[str, Any]) -> jax.Array:
+            prod = row * sh["w"]
+            return jnp.where(sh["mask"], prod, jnp.zeros_like(prod))
+
+        def _loss(w: jax.Array, inp: jax.Array) -> jax.Array:
+            sh = {**shared_tree, "w": w}
+            return jnp.sum(map_in_chunks(_body, inp, batch_size=4, shared=sh).astype(jnp.float32))
+
+        expected_g = np.array([2048.0, 2048.0, 0.0, 2048.0], dtype=np.float32)
+
+        with jax.numpy_dtype_promotion("strict"), jax.debug_nans(True), jax.debug_infs(True):
+            # jit(grad)
+            g_jit = jax.jit(jax.grad(_loss))(weight, xs)
+            assert g_jit.dtype == jnp.bfloat16
+            np.testing.assert_array_equal(np.asarray(g_jit, dtype=np.float32), expected_g)
+
+            # vmap(grad) over an outer batch of problems
+            outer_xs = jnp.stack([xs, xs * jnp.asarray(2.0, dtype=jnp.bfloat16)], axis=0)
+            g_vmap = jax.vmap(lambda batch: jax.grad(_loss)(weight, batch))(outer_xs)
+            assert g_vmap.dtype == jnp.bfloat16
+            np.testing.assert_array_equal(
+                np.asarray(g_vmap, dtype=np.float32),
+                np.stack([expected_g, 2.0 * expected_g], axis=0),
+            )
+
+            # Outer lax.scan over batches
+            def _scan_step(carry: jax.Array, batch: jax.Array) -> tuple[jax.Array, jax.Array]:
+                g = jax.grad(_loss)(weight, batch).astype(jnp.float32)
+                return carry + g, g
+
+            scan_sum, scan_grads = jax.lax.scan(
+                _scan_step, jnp.zeros(4, dtype=jnp.float32), outer_xs
+            )
+            assert scan_grads.shape == (2, 4)
+            np.testing.assert_array_equal(np.asarray(scan_sum, dtype=np.float32), 3.0 * expected_g)
+
+            # nnx.jit and nnx.value_and_grad with shared as NNX state
+            class _SharedScale(nnx.Module):
+                def __init__(self) -> None:
+                    self.w = nnx.Param(jnp.ones(4, dtype=jnp.bfloat16))
+
+                def __call__(self, inp: jax.Array) -> jax.Array:
+                    graphdef, state = nnx.split(self)
+
+                    def _step(row: jax.Array, st: Any) -> jax.Array:
+                        mod = nnx.merge(graphdef, st)
+                        return row * mod.w[...]
+
+                    return map_in_chunks(_step, inp, batch_size=4, shared=state)
+
+            module = _SharedScale()
+
+            @nnx.jit
+            def _nnx_grad(mod: _SharedScale, inp: jax.Array) -> Any:
+                return nnx.grad(lambda m: jnp.sum(m(inp).astype(jnp.float32)))(mod)
+
+            nnx_grads = _nnx_grad(module, xs)
+            w_grad = nnx_grads["w"][...]
+            assert w_grad.dtype == jnp.bfloat16
+            np.testing.assert_array_equal(
+                np.asarray(w_grad, dtype=np.float32),
+                np.full(4, 2048.0, dtype=np.float32),
+            )
