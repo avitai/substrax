@@ -1076,3 +1076,21 @@ def test_scaled_norm_pair_ratio_stays_finite_on_overflow_and_extreme_exponent_ga
         condition=tiny_cond,
         what="frexp/ldexp ratio under extreme negative exponent gap",
     )
+
+    # Subnormal output below float32 smallest normal (~1.18e-38): jax.numpy.ldexp flushes
+    # underflowing results to 0.0, keeping absolute error bounded by finfo(float32).tiny.
+    p_sub = jnp.concatenate(
+        [jnp.array([2.0**64], dtype=jnp.float32), jnp.full(65535, np.float32(2.0**-72))]
+    )[None]
+    got_sub = _pair_ratio(p_sub, t_spike)[0]
+    with jax.enable_x64(True):
+        expected_sub = float(
+            _ratio64(
+                jnp.asarray(np.asarray(p_sub), dtype=jnp.float64),
+                jnp.asarray(np.asarray(t_spike), dtype=jnp.float64),
+            )[0]
+        )
+    tiny_normal = float(np.finfo(np.float32).tiny)
+    assert 0.0 < expected_sub < tiny_normal
+    assert float(got_sub) == 0.0
+    assert abs(float(got_sub) - expected_sub) <= tiny_normal
