@@ -847,23 +847,56 @@ def test_mixed_condition_number_row_blocks_match_dense() -> None:
 
 
 def test_mixed_condition_number_never_holds_the_dense_jacobian() -> None:
-    """Chunked row reduction uses strictly less peak RSS than one dense float64 Jacobian."""
+    """Chunked row reduction stays below one dense float64 Jacobian; unchunked exceeds it."""
     program = """
+import os
 import resource
+import sys
+from pathlib import Path
 import jax.numpy as jnp
 import numpy as np
 from substrax.testing import report
 from substrax.testing.accuracy import mixed_condition_number
 
+
+def _peak_kib() -> float:
+    if sys.platform == "linux":
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmHWM:"):
+                parts = line.split()
+                if len(parts) < 3 or parts[2] != "kB":
+                    raise RuntimeError(f"unexpected VmHWM line: {line!r}")
+                return float(parts[1])
+        raise RuntimeError("VmHWM not found in /proc/self/status")
+    if sys.platform == "darwin":
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    raise RuntimeError(f"unsupported platform for peak RSS measurement: {sys.platform}")
+
+
+batch_size_env = os.environ["SUBSTRAX_TEST_BATCH_SIZE"]
+batch_size = None if batch_size_env == "None" else int(batch_size_env)
 rng = np.random.default_rng(0)
 xs = [jnp.asarray(rng.standard_normal((16, 144)), jnp.float32) for _ in range(3)]
-base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-mixed_condition_number(lambda a, b, d: 0.2 * a + 0.5 * b + 0.3 * d, *xs, batch_size=64)
-report({"rise_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - base})
+base = _peak_kib()
+mixed_condition_number(lambda a, b, d: 0.2 * a + 0.5 * b + 0.3 * d, *xs, batch_size=batch_size)
+report({"rise_kib": _peak_kib() - base})
 """
-    rise_kib = run_python(program, timeout=300.0).check().report_as(dict[str, float])["rise_kib"]
     dense_jacobian_kib = 2304 * 6912 * 8 / 1024
-    assert rise_kib < dense_jacobian_kib
+
+    chunked_rise = (
+        run_python(program, env={"SUBSTRAX_TEST_BATCH_SIZE": "64"}, timeout=300.0)
+        .check()
+        .report_as(dict[str, float])["rise_kib"]
+    )
+    assert chunked_rise < dense_jacobian_kib
+
+    # Positive control: mapping all 2304 rows at once materializes the dense Jacobian.
+    unchunked_rise = (
+        run_python(program, env={"SUBSTRAX_TEST_BATCH_SIZE": "None"}, timeout=300.0)
+        .check()
+        .report_as(dict[str, float])["rise_kib"]
+    )
+    assert unchunked_rise > dense_jacobian_kib
 
 
 def test_mixed_condition_number_preserves_subnormal_sensitivity() -> None:
