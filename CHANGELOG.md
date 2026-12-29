@@ -47,6 +47,10 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Fixed
 
+- `tests/testing/test_accuracy.py`: read `VmHWM` from `/proc/self/status` on Linux (so child
+  peak memory does not inherit the parent's `ru_maxrss` across `execve`), converted macOS
+  `ru_maxrss` from bytes to KiB, and added a `batch_size=None` positive control to
+  `test_mixed_condition_number_never_holds_the_dense_jacobian` (#200).
 - `substrax.testing.accuracy`: unified input validation across `forward_error_ratio`,
   `backward_error_ratio`, `assert_error_against_baseline`, and `assert_ulp_against_reference`
   behind one shared pair validator so mismatched pytree structures, mismatched or broadcastable
