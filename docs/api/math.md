@@ -43,6 +43,13 @@ and Vasconcelos 2020, <https://doi.org/10.1145/3361746>); CPU and TPU keep
 `s_max` and the embedding uses roughly four times the memory of a square input, so callers reading
 only the smallest singular value of ill-conditioned matrices should keep `jnp.linalg.svd`.
 
+## Reduced QR Factorization
+
+`qr` computes reduced `jnp.linalg.qr` with a `custom_jvp` rule mirroring JAX's `_thin_qr_jvp` and
+`qr_jvp_rule` (`jax/_src/lax/linalg.py`) with explicit `jax.lax.Precision.HIGHEST` on every matrix
+product, preserving full `float32` precision on NVIDIA GPUs through `grad(jit(f))`,
+`grad(checkpoint(f))`, `lax.scan`, and higher-order derivatives.
+
 ```python
 import jax
 import jax.numpy as jnp

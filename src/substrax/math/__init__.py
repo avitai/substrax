@@ -21,6 +21,7 @@ from substrax.math.dtypes import (
     working_float_dtype,
 )
 from substrax.math.eigh import eigh
+from substrax.math.qr import qr
 from substrax.math.safe import (
     floor_at,
     frexp,
@@ -56,6 +57,7 @@ __all__ = [
     "pow2_divisor",
     "promote_dtype",
     "promote_dtypes",
+    "qr",
     "safe_arccos",
     "safe_arcsin",
     "safe_asinh",
