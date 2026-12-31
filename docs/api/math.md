@@ -26,6 +26,17 @@ to all orders away from the kink (including repeated active, repeated floored, a
 active/floored spectra) and remain finite at the kink. All matrix multiplications run under
 `jax.default_matmul_precision("float32")` (highest precision, no TF32/bfloat16 truncation).
 
+## Singular Values
+
+`singular_values` computes descending singular values accurately and in batches across GPU, CPU,
+and TPU backends via `jax.lax.platform_dependent`. On CUDA and ROCm it avoids the GPU Jacobi SVD
+solver (`gesvdj`) by embedding `A` into the Jordan-Wielandt cyclic symmetric (or Hermitian) matrix
+`[[0, A], [A^H, 0]]` and calling QR `jax.lax.linalg.eigh` (Marques, Demmel, and Vasconcelos 2020,
+<https://doi.org/10.1145/3361746>); CPU and TPU keep `jax.lax.linalg.svd(..., compute_uv=False)`.
+Error is relative to the largest singular value `s_max` and the embedding uses roughly four times
+the memory of a square input, so callers reading only the smallest singular value of
+ill-conditioned matrices should keep `jnp.linalg.svd`.
+
 ```python
 import jax
 import jax.numpy as jnp
