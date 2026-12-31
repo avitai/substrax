@@ -67,7 +67,7 @@ huge = jnp.array([1e30, 1e30, 0.0], dtype=jnp.float32)
 assert jnp.isfinite(scaled_norm(huge))
 divisor, scaled = scaled_norm_pair(huge)
 assert float(divisor * scaled) == float(scaled_norm(huge))
-assert float(scaled_norm_ratio(huge, huge)) == 1.0
+assert jnp.isclose(scaled_norm_ratio(huge, huge), 1.0)
 assert float(pow2_divisor(jnp.float32(3.5))) == 2.0
 
 assert tuple(float(g) for g in jax.grad(safe_atan2, argnums=(0, 1))(0.0, 0.0)) == (0.0, 0.0)

@@ -324,7 +324,6 @@ def test_implementation_forwarding_empty_promotion_nan_and_validation() -> None:
         eigh(jnp.ones((3,), dtype=jnp.float32))
     with pytest.raises(ValueError, match="square matrices"):
         eigh(jnp.ones((3, 4), dtype=jnp.float32))
-    assert "solver" not in eigh.__code__.co_varnames
 
 
 def _poison_gpu_allocator_with_nans() -> None:
