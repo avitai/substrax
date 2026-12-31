@@ -20,6 +20,7 @@ import jax.numpy as jnp
 from jax.typing import ArrayLike
 
 from substrax.math.dtypes import working_float_dtype
+from substrax.math.eigh import eigh
 
 
 _MIN_MATRIX_NDIM = 2
@@ -35,7 +36,7 @@ def _values_by_embedding(a: jax.Array) -> jax.Array:
         [jnp.swapaxes(a, -1, -2).conj(), jnp.zeros((*batch, n, n), dtype=a.dtype)],
         axis=-1,
     )
-    _, eigvals = jax.lax.linalg.eigh(
+    eigvals, _ = eigh(
         jnp.concatenate([top, bottom], axis=-2),
         implementation=jax.lax.linalg.EighImplementation.QR,
         symmetrize_input=False,
