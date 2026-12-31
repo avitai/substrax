@@ -7,6 +7,14 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.math`: added `singular_values(a)` returning descending singular values accurately and
+  in batches across GPU, CPU, and TPU via `jax.lax.platform_dependent`, using the Jordan-Wielandt
+  cyclic symmetric/Hermitian embedding `[[0, A], [A^H, 0]]` with QR `jax.lax.linalg.eigh` on CUDA
+  and ROCm (avoiding `gesvdj`, Marques, Demmel, and Vasconcelos 2020) and
+  `jax.lax.linalg.svd(..., compute_uv=False)` on CPU and TPU (#205).
+
 ## [0.1.56] - 2026-12-29
 
 ### Added
