@@ -26,16 +26,22 @@ to all orders away from the kink (including repeated active, repeated floored, a
 active/floored spectra) and remain finite at the kink. All matrix multiplications run under
 `jax.default_matmul_precision("float32")` (highest precision, no TF32/bfloat16 truncation).
 
-## Singular Values
+## Hermitian Eigendecomposition and Singular Values
+
+`eigh` wraps `jax.lax.linalg.eigh` with a zero-matrix shift guard so all-zero slices never reach
+cuSOLVER `syevd` / `heevd` unshifted (avoiding uninitialized workspace `NaN`s on NVIDIA GPUs,
+<https://github.com/cupy/cupy/issues/6539>) while preserving bitwise equality for nonzero inputs.
+It is shared by `singular_values` and the SPD matrix functions (`matrix_sqrtm`, `matrix_inv_sqrtm`,
+`matrix_log_spd`).
 
 `singular_values` computes descending singular values accurately and in batches across GPU, CPU,
 and TPU backends via `jax.lax.platform_dependent`. On CUDA and ROCm it avoids the GPU Jacobi SVD
 solver (`gesvdj`) by embedding `A` into the Jordan-Wielandt cyclic symmetric (or Hermitian) matrix
-`[[0, A], [A^H, 0]]` and calling QR `jax.lax.linalg.eigh` (Marques, Demmel, and Vasconcelos 2020,
-<https://doi.org/10.1145/3361746>); CPU and TPU keep `jax.lax.linalg.svd(..., compute_uv=False)`.
-Error is relative to the largest singular value `s_max` and the embedding uses roughly four times
-the memory of a square input, so callers reading only the smallest singular value of
-ill-conditioned matrices should keep `jnp.linalg.svd`.
+`[[0, A], [A^H, 0]]` and calling `eigh(..., implementation=EighImplementation.QR)` (Marques, Demmel,
+and Vasconcelos 2020, <https://doi.org/10.1145/3361746>); CPU and TPU keep
+`jax.lax.linalg.svd(..., compute_uv=False)`. Error is relative to the largest singular value
+`s_max` and the embedding uses roughly four times the memory of a square input, so callers reading
+only the smallest singular value of ill-conditioned matrices should keep `jnp.linalg.svd`.
 
 ```python
 import jax

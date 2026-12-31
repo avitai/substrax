@@ -58,6 +58,7 @@ from jax.scipy.linalg import expm as _expm
 from jax.typing import ArrayLike
 
 from substrax.math.dtypes import working_float_dtype
+from substrax.math.eigh import eigh
 
 
 _DEFAULT_EPS = 1e-8
@@ -508,7 +509,7 @@ def _apply_spd_spectral(matrix: ArrayLike, eps: float, kind: _SpectralKind, name
         dtype = working_float_dtype(arr)
         mat = arr if arr.dtype == dtype else arr.astype(dtype)
         sym_mat = _symmetrize(mat)
-        raw_vals, eigvecs = jnp.linalg.eigh(jax.lax.stop_gradient(sym_mat))
+        raw_vals, eigvecs = eigh(jax.lax.stop_gradient(sym_mat), symmetrize_input=False)
         return _floored_spectral(sym_mat, raw_vals, eigvecs, float(eps), kind)
 
 

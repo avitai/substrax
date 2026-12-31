@@ -20,6 +20,7 @@ from substrax.math.dtypes import (
     sanitize_masked_nonfinite,
     working_float_dtype,
 )
+from substrax.math.eigh import eigh
 from substrax.math.safe import (
     floor_at,
     frexp,
@@ -45,6 +46,7 @@ from substrax.math.svd import singular_values
 
 __all__ = [
     "as_bool_mask",
+    "eigh",
     "floor_at",
     "frexp",
     "masked_mean",
