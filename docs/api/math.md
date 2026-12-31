@@ -17,6 +17,39 @@ Every primitive follows three invariants:
 3. **Full transform compatibility.** Every function composes cleanly under `jax.jit`, `jax.vmap`,
    `jax.jvp`, `jax.grad`, `jax.hessian`, and Flax NNX tree mode (`nnx.jit(..., graph=False)`).
 
+```python
+import jax
+import jax.numpy as jnp
+
+from substrax.math import (
+    masked_mean,
+    pow2_divisor,
+    safe_atan2,
+    safe_divide,
+    safe_log,
+    safe_norm,
+    scaled_norm,
+    scaled_norm_pair,
+    scaled_norm_ratio,
+)
+
+zero = jnp.zeros(3)
+assert float(safe_norm(zero)) == 0.0
+assert jnp.all(jax.grad(safe_norm)(zero) == 0.0)
+
+huge = jnp.array([1e30, 1e30, 0.0], dtype=jnp.float32)
+assert jnp.isfinite(scaled_norm(huge))
+divisor, scaled = scaled_norm_pair(huge)
+assert float(divisor * scaled) == float(scaled_norm(huge))
+assert jnp.isclose(scaled_norm_ratio(huge, huge), 1.0)
+assert float(pow2_divisor(jnp.float32(3.5))) == 2.0
+
+assert tuple(float(g) for g in jax.grad(safe_atan2, argnums=(0, 1))(0.0, 0.0)) == (0.0, 0.0)
+assert float(safe_divide(1.0, 0.0)) == 0.0
+assert float(safe_log(0.0)) == 0.0
+assert float(jax.grad(safe_log)(0.0)) == 0.0
+```
+
 ## Symmetric Positive-Definite Matrix Functions
 
 `matrix_sqrtm`, `matrix_inv_sqrtm`, and `matrix_log_spd` apply an explicit **absolute** eigenvalue
@@ -54,33 +87,18 @@ product, preserving full `float32` precision on NVIDIA GPUs through `grad(jit(f)
 import jax
 import jax.numpy as jnp
 
-from substrax.math import (
-    masked_mean,
-    pow2_divisor,
-    safe_atan2,
-    safe_divide,
-    safe_log,
-    safe_norm,
-    scaled_norm,
-    scaled_norm_pair,
-    scaled_norm_ratio,
-)
+from substrax.math import qr
 
-zero = jnp.zeros(3)
-assert float(safe_norm(zero)) == 0.0
-assert jnp.all(jax.grad(safe_norm)(zero) == 0.0)
 
-huge = jnp.array([1e30, 1e30, 0.0], dtype=jnp.float32)
-assert jnp.isfinite(scaled_norm(huge))
-divisor, scaled = scaled_norm_pair(huge)
-assert float(divisor * scaled) == float(scaled_norm(huge))
-assert jnp.isclose(scaled_norm_ratio(huge, huge), 1.0)
-assert float(pow2_divisor(jnp.float32(3.5))) == 2.0
+@jax.jit
+def r_frobenius_sq(a: jax.Array) -> jax.Array:
+    _, r = qr(a)
+    return jnp.sum(r * r)
 
-assert tuple(float(g) for g in jax.grad(safe_atan2, argnums=(0, 1))(0.0, 0.0)) == (0.0, 0.0)
-assert float(safe_divide(1.0, 0.0)) == 0.0
-assert float(safe_log(0.0)) == 0.0
-assert float(jax.grad(safe_log)(0.0)) == 0.0
+
+a = jnp.array([[3.0, 1.0], [4.0, 2.0], [0.0, 1.0]], dtype=jnp.float32)
+grad_a = jax.grad(r_frobenius_sq)(a)
+assert jnp.allclose(grad_a, 2.0 * a, rtol=1e-6, atol=1e-6)
 ```
 
 ::: substrax.math
