@@ -9,6 +9,10 @@ and uses semantic versioning while the public API stabilizes.
 
 ### Added
 
+- `substrax.math`: added `qr(a)` wrapping reduced `jnp.linalg.qr` with a recursive `custom_jvp`
+  rule matching JAX's `_thin_qr_jvp` and `qr_jvp_rule` with explicit `jax.lax.Precision.HIGHEST`
+  on every matrix product so derivatives keep full precision under `grad(jit(f))`,
+  `grad(checkpoint(f))`, `lax.scan`, and Hessian-vector products on NVIDIA GPUs (#207).
 - `substrax.math`: added zero-matrix-safe `eigh(a, *, lower=True, symmetrize_input=True,
   implementation=None)` checking the triangle read by the solver, shifting zero slices by the
   identity before invoking `jax.lax.linalg.eigh`, and subtracting the solver's stopped-gradient
