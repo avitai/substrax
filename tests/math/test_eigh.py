@@ -10,20 +10,41 @@ import numpy as np
 import pytest
 
 from substrax.math import eigh, matrix_log_spd, matrix_sqrtm, singular_values
+from substrax.math.eigh import _eigh_with_solver  # pyright: ignore[reportPrivateUsage]
 from substrax.testing.accuracy import assert_forward_error, mixed_condition_number
 
 
-def _poison_zero_solver(mat: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Stand-in ``eigh`` solver that reproduces cuSOLVER ``syevd`` NaN on all-zero matrices."""
-    eigvals, eigvecs = jnp.linalg.eigh(mat, symmetrize_input=False)
-    zero_val = jnp.zeros((), dtype=mat.dtype)
-    is_zero = jnp.all(mat == zero_val, axis=(-2, -1), keepdims=True)
-    # Produce NaN via 0/0 only on all-zero slices so debug_nans passes when the guard shifts them.
-    denom = jnp.where(
-        is_zero, jnp.zeros((), dtype=eigvals.dtype), jnp.ones((), dtype=eigvals.dtype)
-    )
-    poison = jnp.zeros((), dtype=eigvals.dtype) / denom
-    return eigvals + poison[..., 0], eigvecs + poison.astype(eigvecs.dtype)
+def _make_poison_solver(*, lower: bool = True):
+    """Build a stand-in ``eigh`` solver reproducing both GPU cuSOLVER quirks on CPU.
+
+    - Returns ``NaN`` whenever the triangle the solver reads (lower or upper) is all zero
+      (cuSOLVER 11.7.5.82 ``syevd`` uninitialized workspace read, cupy#6539).
+    - Returns eigenvalues ``1 - 2**-24`` for the identity matrix (GPU Jacobi solver up to
+      size 32, where subtracting exact ``1`` would leave ``-5.96e-8``).
+    """
+
+    def _solver(mat: jax.Array) -> tuple[jax.Array, jax.Array]:
+        eigvals, eigvecs = jnp.linalg.eigh(mat, UPLO="L" if lower else "U", symmetrize_input=False)
+        zero_val = jnp.zeros((), dtype=mat.dtype)
+        tri = jnp.tril(mat) if lower else jnp.triu(mat)
+        is_zero = jnp.all(tri == zero_val, axis=(-2, -1), keepdims=True)
+        # Produce NaN via 0/0 only on zero-triangle slices so debug_nans passes when shifted.
+        denom = jnp.where(
+            is_zero, jnp.zeros((), dtype=eigvals.dtype), jnp.ones((), dtype=eigvals.dtype)
+        )
+        poison = jnp.zeros((), dtype=eigvals.dtype) / denom
+        eye = jnp.eye(mat.shape[-1], dtype=mat.dtype)
+        eye_tri = jnp.tril(eye) if lower else jnp.triu(eye)
+        is_eye = jnp.all(tri == eye_tri, axis=(-2, -1))
+        # Mimic GPU Jacobi returning 1 - 2**-24 on the identity in float32/complex64.
+        jacobi_bias = jnp.asarray(2.0**-24, dtype=eigvals.dtype)
+        eigvals = jnp.where(is_eye[..., None], eigvals - jacobi_bias, eigvals)
+        return eigvals + poison[..., 0], eigvecs + poison.astype(eigvecs.dtype)
+
+    return _solver
+
+
+_poison_zero_solver = _make_poison_solver(lower=True)
 
 
 def _draw_symmetric_f32_and_f64(
@@ -56,11 +77,35 @@ def _make_hermitian(re: jax.Array, im: jax.Array) -> jax.Array:
 
 
 def test_stand_in_solver_positive_control_returns_nan_on_zero_matrix() -> None:
-    """Positive control: the unguarded stand-in solver returns NaN on an all-zero matrix."""
+    """Positive control: unguarded solver gives NaN on zero triangles and drifts on I."""
     zeros = jnp.zeros((4, 4), dtype=jnp.float32)
     vals, vecs = _poison_zero_solver(zeros)
     assert bool(jnp.all(jnp.isnan(vals)))
     assert bool(jnp.all(jnp.isnan(vecs)))
+
+    upper_only = jnp.triu(jnp.ones((4, 4), dtype=jnp.float32), k=1)
+    assert bool(jnp.all(jnp.isnan(_make_poison_solver(lower=True)(upper_only)[0])))
+    lower_only = jnp.tril(jnp.ones((4, 4), dtype=jnp.float32), k=-1)
+    assert bool(jnp.all(jnp.isnan(_make_poison_solver(lower=False)(lower_only)[0])))
+
+    eye_vals, _ = _poison_zero_solver(jnp.eye(4, dtype=jnp.float32))
+    assert float(eye_vals[0]) == float(np.float32(1.0) - np.float32(2.0**-24))
+
+
+@pytest.mark.parametrize("lower", [True, False])
+def test_zero_read_triangle_with_nonzero_other_triangle_is_guarded(lower: bool) -> None:
+    """With ``symmetrize_input=False``, a zero read triangle is shifted even if other is nonzero."""
+    mat = (
+        jnp.triu(jnp.ones((4, 4), dtype=jnp.float32), k=1)
+        if lower
+        else jnp.tril(jnp.ones((4, 4), dtype=jnp.float32), k=-1)
+    )
+    poison = _make_poison_solver(lower=lower)
+    with jax.debug_nans(True), jax.debug_infs(True), jax.numpy_dtype_promotion("strict"):
+        vals, _ = jax.jit(
+            lambda x: _eigh_with_solver(x, lower=lower, symmetrize_input=False, solver=poison)
+        )(mat)
+    assert np.all(np.asarray(vals) == 0.0)
 
 
 @pytest.mark.parametrize("shape", [(3, 3), (8, 8), (2, 4, 4)])
@@ -71,7 +116,7 @@ def test_zero_matrix_with_poison_solver_under_jit_vmap_and_grad(shape: tuple[int
     eye = jnp.broadcast_to(jnp.eye(n, dtype=jnp.float32), shape)
 
     def _run(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-        return eigh(x, solver=_poison_zero_solver)
+        return _eigh_with_solver(x, solver=_poison_zero_solver)
 
     with jax.debug_nans(True), jax.debug_infs(True), jax.numpy_dtype_promotion("strict"):
         vals, vecs = jax.jit(_run)(zeros)
@@ -113,7 +158,7 @@ def test_nonzero_real_input_matches_jnp_eigh_and_float64_reference(shape: tuple[
         kappa_grad = mixed_condition_number(_ref_grad_fn, a64)
 
     def _run(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-        return eigh(x, solver=_poison_zero_solver)
+        return _eigh_with_solver(x, solver=_poison_zero_solver)
 
     with jax.debug_nans(True), jax.debug_infs(True), jax.numpy_dtype_promotion("strict"):
         got_vals_default, got_vecs_default = jax.jit(eigh)(a32)
@@ -149,7 +194,7 @@ def test_mixed_batch_of_zero_and_nonzero_matrices_under_jit_vmap_and_grad() -> N
         ref_trace_grad = jnp.broadcast_to(jnp.eye(4, dtype=jnp.float64), (4, 4, 4))
 
     def _run(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-        return eigh(x, solver=_poison_zero_solver)
+        return _eigh_with_solver(x, solver=_poison_zero_solver)
 
     with jax.debug_nans(True), jax.debug_infs(True), jax.numpy_dtype_promotion("strict"):
         got_vals, _ = jax.jit(_run)(batch32)
@@ -201,7 +246,7 @@ def test_complex_zero_nonzero_and_mixed_batch_under_jit_vmap_and_grad() -> None:
         kappa_grad = mixed_condition_number(_ref_grad_parts, re64, im64)
 
     def _run(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-        return eigh(x, solver=_poison_zero_solver)
+        return _eigh_with_solver(x, solver=_poison_zero_solver)
 
     with jax.debug_nans(True), jax.debug_infs(True), jax.numpy_dtype_promotion("strict"):
         got_vals, got_vecs = jax.jit(_run)(batch32)
@@ -236,9 +281,9 @@ def test_skew_symmetric_input_with_symmetrize_is_guarded() -> None:
     """A skew-symmetric matrix symmetrizes to zero and must still be shifted before solving."""
     skew = jnp.array([[0.0, 2.0, -1.0], [-2.0, 0.0, 3.0], [1.0, -3.0, 0.0]], dtype=jnp.float32)
     with jax.debug_nans(True), jax.debug_infs(True), jax.numpy_dtype_promotion("strict"):
-        vals, _ = jax.jit(lambda x: eigh(x, symmetrize_input=True, solver=_poison_zero_solver))(
-            skew
-        )
+        vals, _ = jax.jit(
+            lambda x: _eigh_with_solver(x, symmetrize_input=True, solver=_poison_zero_solver)
+        )(skew)
     assert np.all(np.asarray(vals) == 0.0)
 
 
@@ -279,12 +324,7 @@ def test_implementation_forwarding_empty_promotion_nan_and_validation() -> None:
         eigh(jnp.ones((3,), dtype=jnp.float32))
     with pytest.raises(ValueError, match="square matrices"):
         eigh(jnp.ones((3, 4), dtype=jnp.float32))
-    with pytest.raises(ValueError, match="cannot accept both"):
-        eigh(
-            jnp.eye(2, dtype=jnp.float32),
-            implementation=jax.lax.linalg.EighImplementation.QR,
-            solver=_poison_zero_solver,
-        )
+    assert "solver" not in eigh.__code__.co_varnames
 
 
 def _poison_gpu_allocator_with_nans() -> None:
@@ -350,3 +390,17 @@ def test_gpu_zero_matrix_after_nan_filled_memory() -> None:
             assert_forward_error(
                 log_m, np.log(eps) * eye, condition=1.0, what=f"gpu log_spd {size}"
             )
+
+    # Zero read triangle with nonzero unread triangle under symmetrize_input=False.
+    for lower in (True, False):
+        mat = (
+            jnp.triu(jnp.ones((40, 40), dtype=jnp.float32), k=1)
+            if lower
+            else jnp.tril(jnp.ones((40, 40), dtype=jnp.float32), k=-1)
+        )
+        jit_tri = jax.jit(lambda x, lo=lower: eigh(x, lower=lo, symmetrize_input=False)[0])
+        for _ in range(6):
+            _poison_gpu_allocator_with_nans()
+            vals = jit_tri(mat).block_until_ready()
+            assert bool(jnp.all(jnp.isfinite(vals)))
+            assert np.all(np.asarray(vals) == 0.0)

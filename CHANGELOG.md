@@ -10,9 +10,10 @@ and uses semantic versioning while the public API stabilizes.
 ### Added
 
 - `substrax.math`: added zero-matrix-safe `eigh(a, *, lower=True, symmetrize_input=True,
-  implementation=None, solver=None)` shifting all-zero slices by the identity before invoking
-  `jax.lax.linalg.eigh` and subtracting the shift from eigenvalues to prevent cuSOLVER
-  uninitialized workspace `NaN`s on NVIDIA GPUs, and routed `singular_values` and the SPD matrix
+  implementation=None)` checking the triangle read by the solver, shifting zero slices by the
+  identity before invoking `jax.lax.linalg.eigh`, and subtracting the solver's stopped-gradient
+  eigenvalues to prevent cuSOLVER 11.7.5.82 uninitialized workspace `NaN`s on NVIDIA GPUs while
+  returning exact zeros on small matrices, and routed `singular_values` and the SPD matrix
   functions (`matrix_sqrtm`, `matrix_inv_sqrtm`, `matrix_log_spd`) through it (#205).
 - `substrax.math`: added `singular_values(a)` returning descending singular values accurately and
   in batches across GPU, CPU, and TPU via `jax.lax.platform_dependent`, using the Jordan-Wielandt
