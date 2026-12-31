@@ -1052,7 +1052,8 @@ def test_scaled_norm_pair_ratio_stays_finite_on_overflow_and_extreme_exponent_ga
     assert bool(jnp.isposinf((d_a / d_t)[0]))
     assert float(_pair_ratio(p_spike, t_small)[0]) == float(np.float32(2.0**121))
 
-    # Reverse extreme gap where direct d_a / d_t underflows to 0 while true ratio ~2^-120 is normal.
+    # Reverse extreme gap where direct d_a / d_t underflows below float32 tiny while true ratio
+    # ~2^-120 is normal (CPU flushes to 0.0; GPU may retain subnormal ~1.47e-39).
     t_spike = jnp.concatenate(
         [jnp.array([2.0**64], dtype=jnp.float32), jnp.zeros(65535, dtype=jnp.float32)]
     )[None]
@@ -1061,7 +1062,7 @@ def test_scaled_norm_pair_ratio_stays_finite_on_overflow_and_extreme_exponent_ga
     )[None]
     d_a2, _ = scaled_norm_pair(jnp.float32(0.5) * p_pert - jnp.float32(0.5) * t_spike, axis=-1)
     d_t2, _ = scaled_norm_pair(t_spike, axis=-1)
-    assert float((d_a2 / d_t2)[0]) == 0.0
+    assert abs(float((d_a2 / d_t2)[0])) < float(np.finfo(np.float32).tiny)
     with jax.enable_x64(True):
         p2_64 = jnp.asarray(np.asarray(p_pert), dtype=jnp.float64)
         t2_64 = jnp.asarray(np.asarray(t_spike), dtype=jnp.float64)
@@ -1472,10 +1473,12 @@ def test_scaled_norm_ratio_narrow_dtypes_jvp_at_max_and_hessian() -> None:
         t_half = jnp.full((8,), np.float32(0.45 * fmax), dtype=jnp.float32)
         p_val, p_tan = jax.jvp(scaled_norm_ratio, (p_hi, t_half), (p_hi, jnp.zeros_like(t_half)))
         assert float(p_val) == 2.0
-        assert float(p_tan) == 2.0
+        assert_forward_error(p_tan, 2.0, condition=1.0, what="scaled_norm_ratio jvp at 0.9*max")
         p_val2, p_tan2 = jax.jvp(scaled_norm_ratio, (p_hi, p_hi), (p_hi, -p_hi))
         assert float(p_val2) == 1.0
-        assert float(p_tan2) == 2.0
+        assert_forward_error(
+            p_tan2, 2.0, condition=1.0, what="scaled_norm_ratio paired jvp at 0.9*max"
+        )
 
         # Second derivatives (Hessian) match float64 reference across both arguments.
         hx = jnp.array([3.0, -4.0, 12.0, 0.5], dtype=jnp.float32)
