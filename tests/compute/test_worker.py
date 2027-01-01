@@ -9,6 +9,7 @@ import dataclasses
 import json
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -159,16 +160,21 @@ def test_a_failed_task_does_not_stop_the_next(project: Path, outputs: Path) -> N
     assert not manifest.succeeded
 
 
-def test_a_task_past_its_timeout_is_killed_and_recorded(project: Path, outputs: Path) -> None:
+def test_a_task_past_its_timeout_is_killed_and_recorded(
+    project: Path,
+    outputs: Path,
+    expire_worker_clock: Callable[[Callable[[], bool]], None],
+) -> None:
     slow = _script(project, "slow", "import time\nprint('started', flush=True)\ntime.sleep(60)")
-    slow = Task(name=slow.name, argv=slow.argv, timeout_seconds=1.0)
+    stdout_log = outputs / "slow" / STDOUT_LOG
+    expire_worker_clock(lambda: stdout_log.exists() and stdout_log.stat().st_size > 0)
 
     manifest = run_job(_job(slow), project=project, outputs=outputs, echo=False)
 
     (outcome,) = manifest.tasks
     assert outcome.status is TaskStatus.TIMED_OUT
     assert outcome.seconds < 30
-    assert (outputs / "slow" / STDOUT_LOG).read_text(encoding="utf-8") == "started\n"
+    assert stdout_log.read_text(encoding="utf-8") == "started\n"
 
 
 def test_the_jobs_budget_caps_every_task_and_the_tasks_it_leaves_no_time_for(
