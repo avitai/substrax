@@ -1,65 +1,59 @@
 """A task timeout must not leave descendants holding the worker's pipes."""
 
+from __future__ import annotations
+
 import contextlib
 import json
 import os
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from substrax.compute import JobSpec, Task
 from substrax.compute.local import LocalBackend
+from substrax.compute.worker import run_job, TaskStatus
+from substrax.runtime import JaxRuntime
 from substrax.testing.waiting import wait_until
 
 
-def test_timeout_reaps_the_task_process_group(tmp_path: Path) -> None:
+def test_timeout_reaps_the_task_process_group(
+    tmp_path: Path,
+    expire_worker_clock: Callable[[Callable[[], bool]], None],
+) -> None:
     """An inherited stdout pipe must not extend the task's lifetime."""
     if os.name != "posix":
         pytest.skip("POSIX process groups")
     pid_file = tmp_path / "descendant.pid"
-    script = tmp_path / "check.py"
-    ready = tmp_path / "ready"
-    script.write_text(
-        "from pathlib import Path\n"
-        "from substrax.compute import JobSpec, Task\n"
-        "from substrax.compute.worker import run_job\n"
-        "from substrax.runtime import JaxRuntime\n"
-        f"root=Path({str(tmp_path)!r})\n"
-        'body="import subprocess,sys,time; from pathlib import Path; '
-        "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
-        f'Path({str(pid_file)!r}).write_text(str(p.pid)); time.sleep(60)"\n'
-        "job=JobSpec(name='tree',tasks=(Task(name='child',argv=('python','-c',body),"
-        "timeout_seconds=0.5),),timeout_seconds=20,runtime=JaxRuntime(platforms=('cpu',)))\n"
-        f"Path({str(ready)!r}).write_text('ready')\n"
-        "result=run_job(job,project=root,outputs=root/'outputs',echo=False)\n"
-        "assert result.tasks[0].status.value=='timed-out'\n",
-        encoding="utf-8",
+    tmp_pid = tmp_path / "descendant.pid.tmp"
+    body = (
+        "import os, subprocess, sys, time; from pathlib import Path; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"Path({str(tmp_pid)!r}).write_text(str(p.pid), encoding='utf-8'); "
+        f"os.replace({str(tmp_pid)!r}, {str(pid_file)!r}); "
+        "time.sleep(60)"
     )
-    process = subprocess.Popen(  # noqa: S603 - fixed local regression program
-        [sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    job = JobSpec(
+        name="tree",
+        tasks=(Task(name="child", argv=("python", "-c", body), timeout_seconds=60.0),),
+        timeout_seconds=120.0,
+        runtime=JaxRuntime(platforms=("cpu",)),
     )
+    expire_worker_clock(pid_file.exists)
     try:
-        # Import/instrumentation startup has its own bound; the task still gets
-        # 0.5 seconds and the pipe-drain assertion still gets 12 seconds.
-        wait_until(
-            lambda: ready.exists() or process.poll() is not None,
-            seconds=30,
-            what="the worker's imports, or its exit",
-        )
-        assert ready.exists(), "worker imports did not complete within the startup budget"
-        _stdout, stderr = process.communicate(timeout=12)
-        assert process.returncode == 0, stderr.decode()
+        result = run_job(job, project=tmp_path, outputs=tmp_path / "outputs", echo=False)
+        (outcome,) = result.tasks
         assert pid_file.exists(), "timeout must be exercised after the descendant starts"
+        assert outcome.status is TaskStatus.TIMED_OUT
+        assert outcome.seconds < 30.0
+        assert not _running(int(pid_file.read_text(encoding="utf-8")))
     finally:
-        if process.poll() is None:
-            process.kill()
-        process.communicate()
         if pid_file.exists():
             with contextlib.suppress(ProcessLookupError):
-                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
 
 
 @pytest.mark.parametrize("ignore_term", [False, True])
