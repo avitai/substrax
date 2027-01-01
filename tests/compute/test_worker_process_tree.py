@@ -49,7 +49,8 @@ def test_timeout_reaps_the_task_process_group(
         assert pid_file.exists(), "timeout must be exercised after the descendant starts"
         assert outcome.status is TaskStatus.TIMED_OUT
         assert outcome.seconds < 30.0
-        assert not _running(int(pid_file.read_text(encoding="utf-8")))
+        descendant = int(pid_file.read_text(encoding="utf-8"))
+        wait_until(lambda: not _running(descendant), seconds=3, what="the descendant's end")
     finally:
         if pid_file.exists():
             with contextlib.suppress(ProcessLookupError):
@@ -63,11 +64,14 @@ def test_local_cancel_stops_task_and_descendant(tmp_path: Path, ignore_term: boo
     if os.name != "posix":
         pytest.skip("POSIX local backend")
     marker = tmp_path / "pids.json"
+    tmp_marker = tmp_path / "pids.json.tmp"
     body = (
         "import json,os,signal,subprocess,sys,time; from pathlib import Path; "
         + ("signal.signal(signal.SIGTERM,signal.SIG_IGN); " if ignore_term else "")
         + "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
-        + f"Path({str(marker)!r}).write_text(json.dumps([os.getpid(),child.pid])); time.sleep(60)"
+        + f"Path({str(tmp_marker)!r}).write_text("
+        + "json.dumps([os.getpid(),child.pid]),encoding='utf-8'); "
+        + f"os.replace({str(tmp_marker)!r},{str(marker)!r}); time.sleep(60)"
     )
     backend = LocalBackend({"python": sys.executable, "state_dir": str(tmp_path / "state")})
     spec = JobSpec(
