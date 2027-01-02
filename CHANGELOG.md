@@ -7,6 +7,8 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+## [0.1.57] - 2027-01-02
+
 ### Added
 
 - `substrax.math`: added `qr(a)` wrapping reduced `jnp.linalg.qr` with a recursive `custom_jvp`
@@ -24,6 +26,20 @@ and uses semantic versioning while the public API stabilizes.
   cyclic symmetric/Hermitian embedding `[[0, A], [A^H, 0]]` with QR `substrax.math.eigh` on CUDA
   and ROCm (avoiding `gesvdj`, Marques, Demmel, and Vasconcelos 2020) and
   `jax.lax.linalg.svd(..., compute_uv=False)` on CPU and TPU (#205).
+
+### Fixed
+
+- `tests/compute`: expired the worker clock on the task event via a shared `expire_worker_clock`
+  fixture (`tests/compute/conftest.py`), atomically published PID files with `os.replace`, and
+  waited for descendant exit with `wait_until` so timeout and process-tree tests no longer race
+  interpreter startup on macOS (#209).
+- `tests/math/test_safe.py` and `docs/api/math.md`: relaxed two CPU-rounding assertions and the
+  `scaled_norm_ratio(huge, huge)` documentation example for GPU `float32` rounding (#205).
+
+### Security
+
+- `uv.lock`: re-locked `nbconvert`, `pyarrow`, and `mlflow` to resolve widened security advisories
+  (#203, #204).
 
 ## [0.1.56] - 2026-12-29
 
@@ -2130,7 +2146,8 @@ modules in their next releases.
   file, and `MLFlowLogger.log_model` (which pickled arbitrary objects through
   `mlflow.pyfunc`): no caller in artifex, opifex or their examples.
 
-[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.56...HEAD
+[Unreleased]: https://github.com/avitai/substrax/compare/v0.1.57...HEAD
+[0.1.57]: https://github.com/avitai/substrax/compare/v0.1.56...v0.1.57
 [0.1.56]: https://github.com/avitai/substrax/compare/v0.1.55...v0.1.56
 [0.1.55]: https://github.com/avitai/substrax/compare/v0.1.54...v0.1.55
 [0.1.54]: https://github.com/avitai/substrax/compare/v0.1.53...v0.1.54
