@@ -11,9 +11,11 @@ and uses semantic versioning while the public API stabilizes.
 
 - `substrax.math`: added position-based `safe_min(x, axis=None, keepdims=False)` and
   `safe_max(x, axis=None, keepdims=False)` selecting extrema via `argmin` / `argmax` followed by
-  `take_along_axis` so gradients stay finite under `jax.jit` instead of evaluating `0 / 0` from
+  `take_along_axis` so gradients stay finite and accurate under `jax.jit` instead of failing from
   equality-based `reduce_min` / `reduce_max` JVP masks (`jax-ml/jax#41706`, `jax-ml/jax#43431`),
-  matching `gradient_convention='first'` (`jax-ml/jax#43563`) at ties (#212).
+  which can return `NaN` (`0 / 0`) or a finite gradient with relative error `1.0`, matching
+  `gradient_convention='first'` (`jax-ml/jax#43563`) at ties, and raised the declared `numpy`
+  floor in `pyproject.toml` to `>=2.2` for `numpy.lib.array_utils.normalize_axis_tuple` (#212).
 - `substrax.testing.jaxpr`: added CPU-runnable `find_minmax_equality_gradients(jaxpr)`,
   `assert_no_minmax_equality_gradients(fn, *args, argnums=0, check_jit=True, what="")`, and
   `MinMaxEqualityGradient` to detect live `eq` comparisons against `reduce_min` / `reduce_max`

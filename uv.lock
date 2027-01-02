@@ -5763,7 +5763,7 @@ requires-dist = [
     { name = "nbclient", marker = "extra == 'notebooks'", specifier = ">=0.11.0" },
     { name = "nbconvert", marker = "extra == 'notebooks'", specifier = ">=7.17.2" },
     { name = "nbformat", marker = "extra == 'notebooks'", specifier = ">=5.11.1" },
-    { name = "numpy", specifier = ">=1.24,<2.6.0" },
+    { name = "numpy", specifier = ">=2.2,<2.6.0" },
     { name = "optax", specifier = ">=0.2.9" },
     { name = "orbax-checkpoint", specifier = ">=0.12.13" },
     { name = "pip-audit", marker = "extra == 'dev'", specifier = ">=2.7" },

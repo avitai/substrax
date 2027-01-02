@@ -52,13 +52,17 @@ assert float(jax.grad(safe_log)(0.0)) == 0.0
 
 ## Position-Based Extrema
 
-`safe_min` and `safe_max` compute minimum and maximum reductions along `axis` (an integer, a
-sequence of integers, or `None`, with optional `keepdims`) by selecting the extremum by position
+`safe_min` and `safe_max` compute minimum and maximum reductions along `axis` (any integer type,
+a sequence of integers, or `None`, with optional `keepdims`) by selecting the extremum by position
 (`argmin` / `argmax` followed by `take_along_axis`). In JAX up to 0.12.2, the JVP rule of
 `lax.reduce_min` and `lax.reduce_max` selects entries equal to the reduced extremum and divides
 by their count; under `jax.jit`, XLA can compute the reduced array in two fusions with different
-rounding so no entry matches and the rule evaluates `0 / 0`, producing `NaN` gradients
-(`jax-ml/jax#41706`, `jax-ml/jax#43431`).
+rounding so no entry matches (evaluating `0 / 0` and returning `NaN`) or the wrong entry matches
+(returning a finite gradient that is completely wrong; `jax-ml/jax#41706`, `jax-ml/jax#43431`).
+On an RTX 4090 with CUDA 12 and JAX 0.12.1, Chamfer distance with `jnp.min` returned `NaN` in
+4 of 60 runs (against 0 and max relative error `5.5e-8` with `safe_min`), while largest pairwise
+distance with `jnp.max` returned 0 `NaN`s yet reached relative error `1.0` (against `3.5e-8` with
+`safe_max`), so checking for `NaN` alone is not enough.
 
 Differentiating through the selected position avoids that equality check and matches
 `gradient_convention='first'` (`jax-ml/jax#43563`) and PyTorch `max(dim)`: at exact ties, the
