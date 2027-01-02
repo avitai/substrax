@@ -50,6 +50,45 @@ assert float(safe_log(0.0)) == 0.0
 assert float(jax.grad(safe_log)(0.0)) == 0.0
 ```
 
+## Position-Based Extrema
+
+`safe_min` and `safe_max` compute minimum and maximum reductions along `axis` (an integer, a
+sequence of integers, or `None`, with optional `keepdims`) by selecting the extremum by position
+(`argmin` / `argmax` followed by `take_along_axis`). In JAX up to 0.12.2, the JVP rule of
+`lax.reduce_min` and `lax.reduce_max` selects entries equal to the reduced extremum and divides
+by their count; under `jax.jit`, XLA can compute the reduced array in two fusions with different
+rounding so no entry matches and the rule evaluates `0 / 0`, producing `NaN` gradients
+(`jax-ml/jax#41706`, `jax-ml/jax#43431`).
+
+Differentiating through the selected position avoids that equality check and matches
+`gradient_convention='first'` (`jax-ml/jax#43563`) and PyTorch `max(dim)`: at exact ties, the
+gradient goes to the first extremum in row-major order along the reduced axes (a valid
+subgradient, not shared across ties). Values match `jnp.min` and `jnp.max`, including `NaN`
+propagation. Maxima used only to scale or centre an input do not need position-based selection:
+wrap the input in `jax.lax.stop_gradient` before taking `jnp.max`. Once the supported JAX floor
+includes `gradient_convention='first'`, `safe_min` and `safe_max` can be removed in its favour.
+
+```python
+import jax
+import jax.numpy as jnp
+
+from substrax.math import safe_max, safe_min
+
+
+@jax.jit
+def chamfer_row_min(x: jax.Array, y: jax.Array) -> jax.Array:
+    diff = x[:, None, :] - y[None, :, :]
+    sq_dist = jnp.sum(diff * diff, axis=-1)
+    return jnp.mean(safe_min(sq_dist, axis=1))
+
+
+x = jnp.array([[0.0, 0.0], [1.0, 0.0]], dtype=jnp.float32)
+y = jnp.array([[0.5, 0.0], [2.0, 0.0]], dtype=jnp.float32)
+grad_x = jax.grad(chamfer_row_min)(x, y)
+assert jnp.all(jnp.isfinite(grad_x))
+assert float(safe_max(jnp.array([1.0, 3.0, 2.0]))) == 3.0
+```
+
 ## Symmetric Positive-Definite Matrix Functions
 
 `matrix_sqrtm`, `matrix_inv_sqrtm`, and `matrix_log_spd` apply an explicit **absolute** eigenvalue
