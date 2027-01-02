@@ -4,14 +4,9 @@ In JAX up to 0.12.2, the JVP rule of ``lax.reduce_min`` and ``lax.reduce_max`` s
 entries equal to the reduced extremum and divides by their count. Under ``jax.jit`` on
 accelerators (and in some fusions on CPU/TPU; see ``jax-ml/jax#41706`` and
 ``jax-ml/jax#43431``), XLA can evaluate the reduced array twice in separate fusions with
-different rounding so no entry matches the reduced result (evaluating ``0 / 0`` and returning
-``NaN``) or the wrong entry matches (returning a finite gradient that is completely wrong).
-Measured on an RTX 4090 with CUDA 12 and JAX 0.12.1 across 60 runs (sizes 16, 32, 48, 64, 128,
-two seeds, six transform combinations, against ``float64``): Chamfer distance with ``jnp.min``
-returned ``NaN`` in 4 of 60 runs (against 0 and max relative error ``5.5e-8`` with
-:func:`safe_min`), while largest pairwise distance with ``jnp.max`` returned 0 ``NaN``s yet
-reached relative error ``1.0`` (against ``3.5e-8`` with :func:`safe_max`). Checking for ``NaN``
-alone is therefore not enough.
+different rounding so no entry matches the reduced result. The gradient can then be ``NaN``,
+infinite, or zero everywhere, affecting ``jit(grad)``, ``jacfwd(jit)``, ``grad(jit)``, and
+``grad(jit(checkpoint))``. A zero gradient is finite, so a check for ``NaN`` does not find it.
 
 :func:`safe_min` and :func:`safe_max` select the extremum by position via ``argmin`` or
 ``argmax`` followed by ``take_along_axis``, differentiating through the selected index rather
@@ -124,8 +119,10 @@ def safe_min(  # noqa: DOC502
 
     Computes ``argmin`` followed by ``take_along_axis`` instead of ``lax.reduce_min``, avoiding
     the equality-based gradient failure under XLA fusion (``jax-ml/jax#41706``,
-    ``jax-ml/jax#43431``), where mismatched rounding can produce ``NaN`` (``0 / 0``) or a finite
-    gradient that is completely wrong. Matches ``gradient_convention='first'``
+    ``jax-ml/jax#43431``), where mismatched rounding leaves no entry matching the reduced result
+    and the gradient can become ``NaN``, infinite, or zero everywhere (affecting ``jit(grad)``,
+    ``jacfwd(jit)``, ``grad(jit)``, and ``grad(jit(checkpoint))``; a zero gradient is finite, so
+    a check for ``NaN`` does not find it). Matches ``gradient_convention='first'``
     (``jax-ml/jax#43563``) and PyTorch ``min(dim)``: at exact ties, the subgradient routes
     entirely to the first extremum in row-major order along the reduced axes. Values match
     :func:`jax.numpy.min`, including ``NaN`` propagation. Remove in favour of
@@ -158,8 +155,10 @@ def safe_max(  # noqa: DOC502
 
     Computes ``argmax`` followed by ``take_along_axis`` instead of ``lax.reduce_max``, avoiding
     the equality-based gradient failure under XLA fusion (``jax-ml/jax#41706``,
-    ``jax-ml/jax#43431``), where mismatched rounding can produce ``NaN`` (``0 / 0``) or a finite
-    gradient that is completely wrong. Matches ``gradient_convention='first'``
+    ``jax-ml/jax#43431``), where mismatched rounding leaves no entry matching the reduced result
+    and the gradient can become ``NaN``, infinite, or zero everywhere (affecting ``jit(grad)``,
+    ``jacfwd(jit)``, ``grad(jit)``, and ``grad(jit(checkpoint))``; a zero gradient is finite, so
+    a check for ``NaN`` does not find it). Matches ``gradient_convention='first'``
     (``jax-ml/jax#43563``) and PyTorch ``max(dim)``: at exact ties, the subgradient routes
     entirely to the first extremum in row-major order along the reduced axes. Values match
     :func:`jax.numpy.max`, including ``NaN`` propagation. For maxima used only to scale or centre
