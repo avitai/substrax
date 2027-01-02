@@ -34,7 +34,7 @@ dependencies = [
   # flax floor to that release and drop this cap in the same change across every repository.
   "jax>=0.12.1,<0.12.2",
   "jaxlib>=0.12.1,<0.12.2",
-  "numpy>=1.24,<2.6.0",
+  "numpy>=2.2,<2.6.0",
   # substrax.optim builds optimizers over optax; 0.2.9 tracks jax 0.12+.
   "optax>=0.2.9",
   # Orbax V1 (orbax.checkpoint.v1) with Checkpointer.delete and active_processes requires 0.12.13+.

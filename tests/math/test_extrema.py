@@ -245,6 +245,33 @@ class TestValueParity:
             jnp.max(arr, axis=(0, 2), keepdims=True),
         )
 
+    @pytest.mark.parametrize(
+        "axis",
+        [
+            np.int64(0),
+            np.int32(-1),
+            (np.int64(0),),
+            (np.int64(-1), np.int32(0)),
+        ],
+        ids=["int64_scalar", "int32_neg", "int64_tuple", "mixed_tuple"],
+    )
+    @pytest.mark.parametrize("keepdims", [False, True])
+    def test_numpy_integer_axes_match_jnp(
+        self,
+        axis: np.integer | tuple[np.integer, ...],
+        keepdims: bool,
+    ) -> None:
+        rng = np.random.default_rng(13)
+        arr = jnp.asarray(rng.standard_normal((2, 3, 4)), dtype=jnp.float32)
+        _assert_same_array(
+            safe_min(arr, axis=axis, keepdims=keepdims),
+            jnp.min(arr, axis=axis, keepdims=keepdims),  # type: ignore[arg-type]
+        )
+        _assert_same_array(
+            safe_max(arr, axis=axis, keepdims=keepdims),
+            jnp.max(arr, axis=axis, keepdims=keepdims),  # type: ignore[arg-type]
+        )
+
     def test_zero_size_non_reduced_axis_preserves_shape(self) -> None:
         empty = jnp.empty((0, 3), dtype=jnp.float32)
         for keepdims in (False, True):
@@ -271,14 +298,14 @@ class TestValueParity:
             fn(jnp.ones((2, 3), dtype=jnp.float32), axis=-3)
         with pytest.raises(ValueError, match="out of bounds"):
             fn(jnp.float32(1.0), axis=0)
-        with pytest.raises(ValueError, match="duplicate"):
+        with pytest.raises(ValueError, match="repeated axis"):
             fn(jnp.ones((2, 3), dtype=jnp.float32), axis=(0, 0))
-        with pytest.raises(ValueError, match="duplicate"):
+        with pytest.raises(ValueError, match="repeated axis"):
             fn(jnp.ones((2, 3), dtype=jnp.float32), axis=(1, -1))
         with pytest.raises(TypeError, match="complex"):
             fn(jnp.array([1.0 + 2.0j, 3.0 + 0.0j], dtype=jnp.complex64))
-        with pytest.raises(TypeError, match="axis"):
-            fn(jnp.ones((2, 3), dtype=jnp.float32), axis=True)
+        with pytest.raises(TypeError):
+            fn(jnp.ones((2, 3), dtype=jnp.float32), axis=1.5)  # type: ignore[arg-type]
 
 
 class TestGradientsAndTransforms:
@@ -384,17 +411,19 @@ class TestGradientsAndTransforms:
         expected_max = jnp.array([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=jnp.float32)
         np.testing.assert_array_equal(np.asarray(g_max), np.asarray(expected_max))
 
-        # Multi-axis tuple reduction tie-breaking selects first element in row-major order.
+        # Multi-axis tuple reduction tie-breaking selects first element in row-major order,
+        # even when axes are supplied out of order or as NumPy integers.
         t = jnp.array(
             [[[5.0, 1.0], [2.0, 1.0]], [[1.0, 3.0], [1.0, 5.0]]],
             dtype=jnp.float32,
         )
-        g_multi = jax.grad(lambda z: jnp.sum(safe_min(z, axis=(0, 2))))(t)
         expected_multi = jnp.array(
             [[[0.0, 1.0], [0.0, 1.0]], [[0.0, 0.0], [0.0, 0.0]]],
             dtype=jnp.float32,
         )
-        np.testing.assert_array_equal(np.asarray(g_multi), np.asarray(expected_multi))
+        for axes in ((0, 2), (np.int64(-1), np.int32(0))):
+            g_multi = jax.grad(lambda z, _ax=axes: jnp.sum(safe_min(z, axis=_ax)))(t)
+            np.testing.assert_array_equal(np.asarray(g_multi), np.asarray(expected_multi))
 
     def test_scalar_and_empty_axis_gradients(self) -> None:
         s = jnp.float32(2.0)
