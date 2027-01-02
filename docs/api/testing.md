@@ -210,6 +210,42 @@ computes in float32. The caller's module keeps its dtype and values. A gradient 
 ignores what is differentiated passes a finite-difference check. A function with a
 `jax.custom_vjp` has no forward mode; check it with `modes=("rev",)`.
 
+## Checking jaxprs for equality-based min/max gradients
+
+Because whether JAX's equality-based `reduce_min`/`reduce_max` gradient rule evaluates `0 / 0`
+depends on XLA fusion choices on a specific accelerator, a CPU test of `jnp.min` or `jnp.max`
+passes even when a GPU run returns `NaN`. `substrax.testing.jaxpr` checks the traced jaxpr
+directly on CPU:
+
+```python
+import jax
+import jax.numpy as jnp
+
+from substrax.math import safe_min
+from substrax.testing.jaxpr import (
+    assert_no_minmax_equality_gradients,
+    find_minmax_equality_gradients,
+)
+
+
+def loss(x: jax.Array) -> jax.Array:
+    return jnp.sum(safe_min(x * x + 1.0, axis=-1))
+
+
+x = jnp.ones((4, 5), dtype=jnp.float32)
+assert find_minmax_equality_gradients(jax.make_jaxpr(jax.grad(loss))(x)) == []
+assert_no_minmax_equality_gradients(loss, x, what="loss")
+```
+
+`find_minmax_equality_gradients` accepts a `ClosedJaxpr` or `Jaxpr`, recurses into nested
+`jit`/`pjit`, `remat2`/`checkpoint`, `scan`, `cond`, `while`, and custom-AD sub-jaxprs, and runs
+inter-procedural backward liveness from the jaxpr outputs so dead comparisons left behind by
+`stop_gradient` scaling maxima (such as `pow2_divisor`) are ignored. Every live `eq` comparing a
+`reduce_min` or `reduce_max` result against its reduced operand is returned as a
+`MinMaxEqualityGradient(primitive, equation, context)`. `assert_no_minmax_equality_gradients`
+traces both `jax.grad(fn, argnums=...)` and `jax.grad(jax.jit(fn), argnums=...)` and fails with
+every finding. This module imports jax, so `substrax.testing` does not import it.
+
 ## Checking accuracy
 
 A tolerance picked for one test, or built from the tested method's own stopping tolerance, step
@@ -682,6 +718,8 @@ drawn per row give different samples); a case built otherwise is refused.
 ::: substrax.testing.jax_calls
 
 ::: substrax.testing.gradients
+
+::: substrax.testing.jaxpr
 
 ::: substrax.testing.accuracy
 

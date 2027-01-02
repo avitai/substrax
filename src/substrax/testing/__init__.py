@@ -18,8 +18,9 @@ tests that bound work by count instead of time; ``substrax.testing.jax_calls`` a
 dispatches and placements to those counts. ``substrax.testing.compiles`` records the XLA programs
 compiled inside a block and fails a block that compiled an unexpected number,
 ``substrax.testing.gradients`` checks a module's gradients against finite differences in float64,
-and ``substrax.testing.accuracy`` accepts a
-result by LAPACK's test ratios in units of its dtype's rounding (all three import jax, so the
+``substrax.testing.jaxpr`` inspects traced jaxprs on CPU for live equality-based ``reduce_min`` /
+``reduce_max`` gradients, and ``substrax.testing.accuracy`` accepts a
+result by LAPACK's test ratios in units of its dtype's rounding (all four import jax, so the
 package does not import them).
 ``substrax.testing.source_scans`` holds the contract checks a repository runs over its own source:
 import-time logging and environment writes, and documented meshes without axis types.

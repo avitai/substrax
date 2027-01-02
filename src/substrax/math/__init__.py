@@ -21,6 +21,7 @@ from substrax.math.dtypes import (
     working_float_dtype,
 )
 from substrax.math.eigh import eigh
+from substrax.math.extrema import safe_max, safe_min
 from substrax.math.qr import qr
 from substrax.math.safe import (
     floor_at,
@@ -65,6 +66,8 @@ __all__ = [
     "safe_divide",
     "safe_hypot",
     "safe_log",
+    "safe_max",
+    "safe_min",
     "safe_norm",
     "safe_root",
     "safe_sqrt",

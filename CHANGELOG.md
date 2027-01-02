@@ -7,6 +7,19 @@ and uses semantic versioning while the public API stabilizes.
 
 ## [Unreleased]
 
+### Added
+
+- `substrax.math`: added position-based `safe_min(x, axis=None, keepdims=False)` and
+  `safe_max(x, axis=None, keepdims=False)` selecting extrema via `argmin` / `argmax` followed by
+  `take_along_axis` so gradients stay finite under `jax.jit` instead of evaluating `0 / 0` from
+  equality-based `reduce_min` / `reduce_max` JVP masks (`jax-ml/jax#41706`, `jax-ml/jax#43431`),
+  matching `gradient_convention='first'` (`jax-ml/jax#43563`) at ties (#212).
+- `substrax.testing.jaxpr`: added CPU-runnable `find_minmax_equality_gradients(jaxpr)`,
+  `assert_no_minmax_equality_gradients(fn, *args, argnums=0, check_jit=True, what="")`, and
+  `MinMaxEqualityGradient` to detect live `eq` comparisons against `reduce_min` / `reduce_max`
+  results across nested `jit`, `remat2`, `scan`, `cond`, and `while` sub-jaxprs while ignoring
+  dead `stop_gradient` maxima, keeping `import substrax.testing` free of `jax` (#212).
+
 ## [0.1.57] - 2027-01-02
 
 ### Added
